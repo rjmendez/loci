@@ -35,6 +35,18 @@ def _backlog(inv_id, **kw):
     return json.loads(server.index_backlog(inv_id, **kw))
 
 
+def test_index_backlog_denies_a_non_member_and_serves_a_member(inv, monkeypatch):
+    monkeypatch.setattr(server, "_qdrant_upsert", lambda *a, **k: False)
+    res = _store(inv, "alice private finding")
+    server.investigation_share(inv, ["alice", "bob"])
+    denied = _backlog(inv, requesting_agent_id="mallory")
+    assert denied.get("error") == "permission_denied", denied
+    assert res["finding_id"] not in json.dumps(denied)
+    assert "pending_ids" not in denied
+    allowed = _backlog(inv, requesting_agent_id="bob")
+    assert allowed["pending_ids"] == [res["finding_id"]]
+
+
 def test_failed_index_write_is_reported_degraded_and_listed_pending(inv, monkeypatch):
     monkeypatch.setattr(server, "_qdrant_upsert", lambda *a, **k: False)
     res = _store(inv, "lost to the index")

@@ -3904,7 +3904,7 @@ def _index_backlog_report(investigation_id: str, list_limit: int = 50) -> dict:
 
 
 @mcp.tool()
-def index_backlog(investigation_id: str, limit: int = 50) -> str:
+def index_backlog(investigation_id: str, limit: int = 50, requesting_agent_id: Optional[str] = None) -> str:
     """
     Read-only: list findings that are stored on disk but may be missing from the search index.
 
@@ -3915,7 +3915,11 @@ def index_backlog(investigation_id: str, limit: int = 50) -> str:
     Args:
         investigation_id: Investigation to inspect.
         limit: Max pending ids to return (default 50).
+        requesting_agent_id: Caller; must be on the investigation ACL when it has one.
     """
+    _acl_denied = inv_store.acl_denied_json(investigation_id, requesting_agent_id)
+    if _acl_denied:
+        return _acl_denied
     try:
         return json.dumps(_index_backlog_report(investigation_id, max(1, int(limit))), indent=2)
     except Exception as exc:  # noqa: BLE001 - report, never raise from a read-only probe
