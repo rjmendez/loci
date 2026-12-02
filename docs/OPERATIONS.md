@@ -830,8 +830,13 @@ more than half of this host's points in one run unless `--force-prune` is also g
 
 ```bash
 $LOCI/scripts/loci_groom_cron.sh index          # dry run: reports coverage, writes nothing
-$LOCI/scripts/loci_groom_cron.sh index --apply  # upsert the missing findings
+$LOCI/scripts/loci_groom_cron.sh index --apply  # upsert missing hot/warm findings
 ```
+
+Index coverage and missing counts exclude intentional cold-tier findings; legacy
+findings without a tier remain eligible. The report retains total `on_disk` and
+collection-wide `indexed` counts, adds `eligible` and `cold` counts, and reports
+failed writes (including missing text) as `failed` with status `degraded`.
 
 Exit 3 means the pass refused or degraded; the reason is on stderr. See
 [Passive grooming tier](#passive-grooming-tier).

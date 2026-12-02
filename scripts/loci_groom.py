@@ -226,7 +226,8 @@ def pass_index(apply: bool = False, limit: Optional[int] = None, **_) -> dict:
 
     Findings reach Qdrant only via `_qdrant_upsert` at store time, while the
     startup TTL purge deletes by `created_at_ts`. Records past retention stay on
-    disk but disappear from search. This pass restores that reconciliation.
+    disk but disappear from search. Cold findings are intentionally JSONL-only;
+    coverage and missing counts concern only index-eligible findings.
     """
     on_disk = {}
     for f in iter_findings():
@@ -234,12 +235,16 @@ def pass_index(apply: bool = False, limit: Optional[int] = None, **_) -> dict:
         if fid:
             on_disk[str(fid)] = f
 
+    eligible = {fid: f for fid, f in on_disk.items() if f.get("tier") != "cold"}
     report = {
         "pass": "index",
         "on_disk": len(on_disk),
+        "eligible": len(eligible),
+        "cold": len(on_disk) - len(eligible),
         "indexed": 0,
         "missing": 0,
         "applied": 0,
+        "failed": 0,
         "status": "ok",
     }
 
@@ -256,11 +261,11 @@ def pass_index(apply: bool = False, limit: Optional[int] = None, **_) -> dict:
         return report
 
     # `_qdrant_upsert` stores the finding id verbatim as the point id.
-    missing = [f for fid, f in on_disk.items() if fid not in indexed]
+    missing = [f for fid, f in eligible.items() if fid not in indexed]
 
     report["indexed"] = len(indexed)
     report["missing"] = len(missing)
-    report["coverage"] = round(1.0 - len(missing) / max(len(on_disk), 1), 4)
+    report["coverage"] = round(1.0 - len(missing) / max(len(eligible), 1), 4)
 
     if not apply:
         report["sample_missing"] = [f.get("id") for f in missing[:5]]
@@ -269,12 +274,17 @@ def pass_index(apply: bool = False, limit: Optional[int] = None, **_) -> dict:
     for finding in missing[: (limit or len(missing))]:
         text = str(finding.get("text") or "")
         if not text:
+            report["failed"] += 1
             continue
         try:
-            qdrant_ops._qdrant_upsert(str(finding["id"]), text, finding)
-            report["applied"] += 1
+            if qdrant_ops._qdrant_upsert(str(finding["id"]), text, finding) is True:
+                report["applied"] += 1
+            else:
+                report["failed"] += 1
         except Exception:
-            continue
+            report["failed"] += 1
+    if report["failed"]:
+        report.update(status="degraded", detail="Some missing findings could not be indexed.")
     return report
 
 
