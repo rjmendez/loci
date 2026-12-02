@@ -98,7 +98,7 @@ class TestIndexPass(unittest.TestCase):
         # startup purge, which is the damage this pass exists to repair.
         fake_ops._retention_days.return_value = 0
         fake_ops._get_qdrant.return_value = (client, "loci_memory")
-        fake_ops._qdrant_upsert.side_effect = lambda pid, text, payload: client.upserts.append(pid)
+        fake_ops._qdrant_upsert.side_effect = lambda pid, text, payload: client.upserts.append(pid) or True
         with mock.patch.dict(sys.modules, {"qdrant_ops": fake_ops}), \
              mock.patch.object(groom, "MEMORY_DIR", tmp):
             return groom.pass_index(apply=apply, limit=limit), client
@@ -148,6 +148,104 @@ class TestIndexPass(unittest.TestCase):
                 report = groom.pass_index()
         self.assertEqual(report["status"], "degraded")
         self.assertEqual(report["applied"], 0)
+
+
+def test_index_excludes_cold_and_counts_only_successful_writes(monkeypatch):
+    rows = [
+        {"id": "cold-missing", "text": "cold", "tier": "cold"},
+        {"id": "warm", "text": "warm", "tier": "warm"},
+        {"id": "legacy", "text": "legacy"},
+        {"id": "hot", "text": "hot", "tier": "hot"},
+        {"id": "empty", "text": "", "tier": "warm"},
+        {"id": "cold-present", "text": "cold", "tier": "cold"},
+        {"id": "indexed", "text": "already indexed", "tier": "warm"},
+    ]
+    client = _Client(["indexed", "cold-present"])
+    calls = []
+
+    def upsert(pid, text, payload):
+        calls.append((pid, text, payload["id"]))
+        if pid == "hot":
+            raise OSError("fake backend failure")
+        return pid == "legacy"
+
+    fake_ops = mock.Mock()
+    fake_ops._retention_days.return_value = 0
+    fake_ops._get_qdrant.return_value = (client, "loci_memory")
+    fake_ops._qdrant_upsert.side_effect = upsert
+    monkeypatch.setitem(sys.modules, "qdrant_ops", fake_ops)
+    monkeypatch.setattr(groom, "iter_findings", lambda: iter(rows))
+
+    dry = groom.pass_index()
+    assert dry == {
+        "pass": "index", "on_disk": 7, "eligible": 5, "cold": 2,
+        "indexed": 2, "missing": 4, "applied": 0, "failed": 0,
+        "status": "ok", "coverage": 0.2,
+        "sample_missing": ["warm", "legacy", "hot", "empty"],
+    }
+    assert calls == []
+
+    report = groom.pass_index(apply=True)
+    assert report == {
+        "pass": "index", "on_disk": 7, "eligible": 5, "cold": 2,
+        "indexed": 2, "missing": 4, "applied": 1, "failed": 3,
+        "status": "degraded", "coverage": 0.2,
+        "detail": "Some missing findings could not be indexed.",
+    }
+    assert calls == [("warm", "warm", "warm"), ("legacy", "legacy", "legacy"),
+                     ("hot", "hot", "hot")]
+
+    calls.clear()
+    limited = groom.pass_index(apply=True, limit=2)
+    assert (limited["applied"], limited["failed"], limited["status"]) == (1, 1, "degraded")
+    assert calls == [("warm", "warm", "warm"), ("legacy", "legacy", "legacy")]
+
+
+def test_index_all_cold_is_fully_covered_without_writes(monkeypatch):
+    fake_ops = mock.Mock()
+    fake_ops._retention_days.return_value = 0
+    fake_ops._get_qdrant.return_value = (_Client([]), "loci_memory")
+    calls = []
+    fake_ops._qdrant_upsert.side_effect = lambda *args: calls.append(args) or True
+    monkeypatch.setitem(sys.modules, "qdrant_ops", fake_ops)
+    monkeypatch.setattr(groom, "iter_findings",
+                        lambda: iter([{"id": "cold", "text": "x", "tier": "cold"}]))
+    report = groom.pass_index(apply=True)
+    assert report == {
+        "pass": "index", "on_disk": 1, "eligible": 0, "cold": 1,
+        "indexed": 0, "missing": 0, "applied": 0, "failed": 0,
+        "status": "ok", "coverage": 1.0,
+    }
+    assert calls == []
+
+
+def test_index_cli_returns_degraded_for_false_upsert(monkeypatch, capsys):
+    fake_ops = mock.Mock()
+    fake_ops._retention_days.return_value = 0
+    fake_ops._get_qdrant.return_value = (_Client([]), "loci_memory")
+    calls = []
+    outcome = [True]
+
+    def upsert(pid, text, payload):
+        calls.append(pid)
+        return outcome[0]
+
+    fake_ops._qdrant_upsert.side_effect = upsert
+    monkeypatch.setitem(sys.modules, "qdrant_ops", fake_ops)
+    monkeypatch.setattr(groom, "iter_findings",
+                        lambda: iter([{"id": "warm", "text": "x", "tier": "warm"}]))
+    monkeypatch.setattr(groom, "load_env", lambda: {})
+    assert groom.main(["index", "--apply", "--json"]) == 0
+    success = json.loads(capsys.readouterr().out)[0]
+    assert (success["status"], success["applied"], success["failed"]) == ("ok", 1, 0)
+    assert calls == ["warm"]
+
+    outcome[0] = False
+    calls.clear()
+    assert groom.main(["index", "--apply", "--json"]) == 3
+    failure = json.loads(capsys.readouterr().out)[0]
+    assert (failure["status"], failure["applied"], failure["failed"]) == ("degraded", 0, 1)
+    assert calls == ["warm"]
 
 
 class TestVocabulary(unittest.TestCase):
