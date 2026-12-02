@@ -100,6 +100,7 @@ def _tools(inv, fid):
         ("investigation_queue_release", lambda w: T.investigation_queue_release(inv, "i1", "s1", requesting_agent_id=w)),
         ("investigation_queue_status", lambda w: T.investigation_queue_status(inv, requesting_agent_id=w)),
         ("investigation_queue_list", lambda w: T.investigation_queue_list(inv, requesting_agent_id=w)),
+        ("investigation_queue_heartbeat", lambda w: T.investigation_queue_heartbeat(inv, "s1", requesting_agent_id=w)),
         ("investigation_note", lambda w: T.investigation_note(inv, "hypothesis", "x", requesting_agent_id=w)),
         ("investigation_reflect", lambda w: T.investigation_reflect(inv, requesting_agent_id=w)),
         ("investigation_finding_provenance", lambda w: T.investigation_finding_provenance(fid, inv, requesting_agent_id=w)),

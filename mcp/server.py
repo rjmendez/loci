@@ -13361,6 +13361,7 @@ from investigation_tools import (  # noqa: E402,F401
     investigation_queue_enqueue, investigation_queue_claim,
     investigation_queue_complete, investigation_queue_release,
     investigation_queue_status, investigation_queue_list,
+    investigation_queue_heartbeat,
 )
 
 # Real tools are injected into the offload loop here (server.py may run as __main__, so it cannot resolve them itself).
