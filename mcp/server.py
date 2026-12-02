@@ -3831,6 +3831,101 @@ def _store_index(investigation_id: str, finding: dict, finding_type: str,
     return {"mnemo_stored": mnemo_stored, "qdrant_stored": qdrant_stored}
 
 
+INDEX_RECEIPTS_NAME = "index_receipts.jsonl"
+
+
+def _index_state(qdrant_stored) -> str:
+    """Name what a store's qdrant_stored receipt means: indexed, degraded, or tier-skipped."""
+    if qdrant_stored is True:
+        return "indexed"
+    if qdrant_stored is False:
+        return "degraded"
+    return "not_attempted"
+
+
+def _record_index_receipt(investigation_id: str, finding: dict, qdrant_stored) -> bool:
+    """Append the store's index outcome to ``index_receipts.jsonl`` (append-only, fail-open).
+
+    The finding is already durable in findings.jsonl; this log is what lets a later reader
+    tell which findings never reached the index. Returns False when the receipt itself
+    could not be written, which the store response reports instead of hiding.
+    """
+    try:
+        _append_jsonl(_inv_dir(investigation_id) / INDEX_RECEIPTS_NAME, {
+            "finding_id": finding["id"], "ts": _now(), "tier": finding.get("tier"),
+            "index_state": _index_state(qdrant_stored),
+        })
+        return True
+    except Exception as exc:  # noqa: BLE001 - the receipt must never fail the store
+        logger.warning("index receipt write failed for %s: %r", finding.get("id"), exc)
+        return False
+
+
+def _index_backlog_report(investigation_id: str, list_limit: int = 50) -> dict:
+    """Classify every finding by its latest index receipt. Read-only; never verified against Qdrant.
+
+    ``pending`` is the warm/hot, non-retracted findings whose receipt says degraded or that have
+    no receipt (legacy or crashed write). Cold and retracted findings are counted apart because
+    policy does not require them in the index.
+    """
+    rows = [f for f in _read_jsonl(_inv_dir(investigation_id) / "findings.jsonl")
+            if isinstance(f, dict) and f.get("id")]
+    findings = {f["id"]: f for f in rows}
+    latest: dict[str, str] = {}
+    for rec in _read_jsonl(_inv_dir(investigation_id) / INDEX_RECEIPTS_NAME):
+        if isinstance(rec, dict) and rec.get("finding_id"):
+            latest[rec["finding_id"]] = rec.get("index_state") or "unknown"
+    retracted = _load_retracted_ids(investigation_id)
+    counts = {"indexed_per_receipt": 0, "degraded": 0, "no_receipt": 0, "cold_not_eligible": 0,
+              "retracted_excluded": 0}
+    pending: list[str] = []
+    for fid, f in findings.items():
+        if fid in retracted:
+            counts["retracted_excluded"] += 1
+        elif f.get("tier") == "cold":
+            counts["cold_not_eligible"] += 1
+        elif latest.get(fid) == "indexed":
+            counts["indexed_per_receipt"] += 1
+        elif latest.get(fid) == "degraded":
+            counts["degraded"] += 1
+            pending.append(fid)
+        else:
+            counts["no_receipt"] += 1
+            pending.append(fid)
+    return {
+        "investigation_id": investigation_id,
+        "total_findings": len(findings),
+        "counts": counts,
+        "pending_count": len(pending),
+        "pending_ids": pending[:list_limit],
+        "truncated": len(pending) > list_limit,
+        "basis": "receipt log only; not verified against Qdrant vector content. no_receipt is unknown, not failed.",
+    }
+
+
+@mcp.tool()
+def index_backlog(investigation_id: str, limit: int = 50, requesting_agent_id: Optional[str] = None) -> str:
+    """
+    Read-only: list findings that are stored on disk but may be missing from the search index.
+
+    Uses each finding's latest index receipt (written by investigation_store). Reports
+    degraded and no-receipt findings as pending, and counts cold and retracted findings apart.
+    Does not query Qdrant and does not repair anything.
+
+    Args:
+        investigation_id: Investigation to inspect.
+        limit: Max pending ids to return (default 50).
+        requesting_agent_id: Caller; must be on the investigation ACL when it has one.
+    """
+    _acl_denied = inv_store.acl_denied_json(investigation_id, requesting_agent_id)
+    if _acl_denied:
+        return _acl_denied
+    try:
+        return json.dumps(_index_backlog_report(investigation_id, max(1, int(limit))), indent=2)
+    except Exception as exc:  # noqa: BLE001 - report, never raise from a read-only probe
+        return json.dumps({"error": f"index_backlog_failed: {exc!r}", "investigation_id": investigation_id})
+
+
 def _store_conflicts(investigation_id: str, finding: dict) -> tuple:
     """Detect conflicts with existing findings. Fail-open: never blocks a store.
 
@@ -4080,6 +4175,7 @@ def investigation_store(
     _record_memory_cited(investigation_id, finding)
     _store_status = _store_index(investigation_id, finding, finding_type, text, source, confidence, tier)
     mnemo_stored = _store_status["mnemo_stored"]
+    receipt_logged = _record_index_receipt(investigation_id, finding, _store_status["qdrant_stored"])
     conflict_detected, conflicting_finding_id, conflict_id = _store_conflicts(investigation_id, finding)
 
     _session_hints_push(investigation_id, {
@@ -4100,6 +4196,8 @@ def investigation_store(
         "mnemo_stored": mnemo_stored,
         "qdrant_stored": _store_status["qdrant_stored"],
         "degraded_reason": (None if _store_status["qdrant_stored"] is not False else "rag_index_write_failed"),
+        "index_state": _index_state(_store_status["qdrant_stored"]),
+        "index_receipt_logged": receipt_logged,
         "conflict_detected": conflict_detected,
         "tier": tier,
     }
