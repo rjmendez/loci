@@ -1653,6 +1653,38 @@ def _normalize_derived_from(derived_from: str | list[str] | None) -> list[str]:
     return out
 
 
+_PARENT_PREFIX_RE = re.compile(r"^[0-9a-f][0-9a-f-]{7,}$")
+
+
+def _resolve_parent_ids(refs: list[str], existing_ids) -> tuple[list[str], list[str], dict[str, list[str]]]:
+    """Resolve derived_from refs to full finding ids.
+
+    An exact id wins. Otherwise a hex ref of 8+ chars resolves when it is the prefix of
+    exactly one stored id. Returns (resolved, unknown, ambiguous); ambiguous maps a ref
+    to its matching ids and is never guessed.
+    """
+    ids = sorted(existing_ids)
+    known = set(ids)
+    resolved: list[str] = []
+    unknown: list[str] = []
+    ambiguous: dict[str, list[str]] = {}
+    for ref in refs:
+        if ref in known:
+            full = ref
+        else:
+            matches = [i for i in ids if _PARENT_PREFIX_RE.match(ref.lower()) and i.lower().startswith(ref.lower())]
+            if len(matches) > 1:
+                ambiguous[ref] = matches[:5]
+                continue
+            if not matches:
+                unknown.append(ref)
+                continue
+            full = matches[0]
+        if full not in resolved:
+            resolved.append(full)
+    return resolved, unknown, ambiguous
+
+
 
 
 _NEGATION_RE = re.compile(r"\b(?:no|not|never|none|without|cannot|can't|didn't|isn't|aren't|won't)\b", re.I)
@@ -3694,7 +3726,9 @@ def _store_build_finding(investigation_id, finding_type, text, source, confidenc
     derived = _normalize_derived_from(derived_from)
     if derived:
         existing_ids = {f["id"] for f in _read_jsonl(_inv_dir(investigation_id) / "findings.jsonl") if "id" in f}
-        unknown = [pid for pid in derived if pid not in existing_ids]
+        derived, unknown, ambiguous = _resolve_parent_ids(derived, existing_ids)
+        if ambiguous:
+            return None, json.dumps({"error": f"derived_from prefix is ambiguous: {ambiguous}. Use a longer id."})
         if unknown:
             return None, json.dumps({"error": f"derived_from contains unknown parent id(s): {unknown}. Verify the parent findings exist before linking."})
         finding["derived_from"] = derived
@@ -3925,7 +3959,9 @@ def _resolve_write_provenance(investigation_id: str, evidence_provenance_tier: O
         return None, json.dumps({"error": "evidence_provenance_tier=deterministic_derived needs derived_from: ids of "
                                           "stored findings it is derived from. Without them, store as model_asserted."})
     known = {f["id"] for f in _read_jsonl(_inv_dir(investigation_id) / "findings.jsonl") if "id" in f}
-    missing = [r for r in refs if r not in known]
+    _, missing, ambiguous = _resolve_parent_ids(refs, known)
+    if ambiguous:
+        return None, json.dumps({"error": f"derived_from prefix is ambiguous: {ambiguous}. Use a longer id."})
     if missing:
         return None, json.dumps({"error": f"derived_from names no stored finding in this investigation: {missing[:5]}"})
     return raw, None

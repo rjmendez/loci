@@ -99,6 +99,45 @@ class StoreProvenanceGateTest(unittest.TestCase):
     def test_derived_claim_citing_a_stored_finding_passes(self) -> None:
         self.assertEqual(self._resolve("deterministic_derived", ["f-real-1"]), ("deterministic_derived", None))
 
+    def test_resolve_parent_ids_expands_unique_short_prefix(self) -> None:
+        ids = {"d45d0cb8-4750-4369-a05a-c543728971f0", "67e2984f-0d05-40e7-bbf6-46b58a05a008"}
+        self.assertEqual(server._resolve_parent_ids(["d45d0cb8"], ids),
+                         (["d45d0cb8-4750-4369-a05a-c543728971f0"], [], {}))
+
+    def test_resolve_parent_ids_rejects_ambiguous_prefix(self) -> None:
+        ids = {"abcd1234-0000-0000-0000-000000000001", "abcd1234-0000-0000-0000-000000000002"}
+        resolved, unknown, ambiguous = server._resolve_parent_ids(["abcd1234"], ids)
+        self.assertEqual((resolved, unknown), ([], []))
+        self.assertEqual(ambiguous, {"abcd1234": sorted(ids)})
+
+    def test_resolve_parent_ids_unknown_and_too_short_prefix(self) -> None:
+        ids = {"d45d0cb8-4750-4369-a05a-c543728971f0"}
+        self.assertEqual(server._resolve_parent_ids(["ffffffff", "d45d0cb"], ids),
+                         ([], ["ffffffff", "d45d0cb"], {}))
+
+    def test_resolve_parent_ids_exact_id_beats_prefix_collision(self) -> None:
+        ids = {"abcd1234", "abcd1234-0000-0000-0000-000000000001"}
+        self.assertEqual(server._resolve_parent_ids(["abcd1234"], ids), (["abcd1234"], [], {}))
+
+    def test_derived_claim_citing_short_prefix_passes_and_ambiguous_is_refused(self) -> None:
+        (self.root / "findings.jsonl").write_text(
+            json.dumps({"id": "aaaa1111-0000-0000-0000-000000000001"}) + "\n"
+            + json.dumps({"id": "bbbb2222-0000-0000-0000-000000000001"}) + "\n"
+            + json.dumps({"id": "bbbb2222-0000-0000-0000-000000000002"}) + "\n", encoding="utf-8")
+        self.assertEqual(self._resolve("deterministic_derived", ["aaaa1111"]), ("deterministic_derived", None))
+        tier, err = self._resolve("deterministic_derived", ["bbbb2222"])
+        self.assertIsNone(tier)
+        self.assertIn("ambiguous", json.loads(err)["error"])
+
+    def test_build_finding_stores_full_parent_id_for_short_prefix(self) -> None:
+        (self.root / "findings.jsonl").write_text(
+            json.dumps({"id": "cccc3333-0000-0000-0000-000000000009"}) + "\n", encoding="utf-8")
+        finding, err = server._store_build_finding(
+            "inv", "observed", "t", "s", "high", None, "cccc3333", None, None, None, None, None, None,
+            None, "warm", "open", None, None, None)
+        self.assertIsNone(err)
+        self.assertEqual(finding["derived_from"], ["cccc3333-0000-0000-0000-000000000009"])
+
     def test_unknown_tier_is_refused(self) -> None:
         tier, err = self._resolve("definitely_true")
         self.assertIsNone(tier)
