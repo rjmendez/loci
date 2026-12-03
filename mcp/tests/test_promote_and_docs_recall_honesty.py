@@ -56,6 +56,37 @@ def test_promote_retry_after_failure_indexes_and_reports_ok(store, monkeypatch):
     assert len(calls) == 1
 
 
+def test_hot_to_hot_retry_after_failed_promote_reindexes(store, monkeypatch):
+    fid = _store_cold("hot-retry")
+    monkeypatch.setattr(server, "_qdrant_upsert", lambda *a, **k: False)
+    first = json.loads(server.memory_promote("hot-retry", fid, "hot"))
+    assert (first["old_tier"], first["new_tier"], first["ok"], first["qdrant_indexed"]) == ("cold", "hot", False, False)
+    calls = []
+    monkeypatch.setattr(server, "_qdrant_upsert", lambda *a, **k: calls.append(a[0]) or True)
+    r = json.loads(server.memory_promote("hot-retry", fid, "hot"))
+    assert r == {"finding_id": fid, "old_tier": "hot", "new_tier": "hot", "ok": True, "qdrant_indexed": True}
+    assert calls == [fid]
+
+
+def test_hot_to_hot_with_failing_upsert_stays_degraded_and_retryable(store, monkeypatch):
+    fid = _store_cold("hot-still-down")
+    monkeypatch.setattr(server, "_qdrant_upsert", lambda *a, **k: False)
+    server.memory_promote("hot-still-down", fid, "hot")
+    r = json.loads(server.memory_promote("hot-still-down", fid, "hot"))
+    assert (r["old_tier"], r["ok"], r["qdrant_indexed"], r["degraded"], r["retryable"]) == ("hot", False, False, True, True)
+
+
+def test_hot_to_warm_does_not_reindex(store, monkeypatch):
+    fid = _store_cold("hot-demote")
+    monkeypatch.setattr(server, "_qdrant_upsert", lambda *a, **k: True)
+    assert json.loads(server.memory_promote("hot-demote", fid, "hot"))["ok"] is True
+    calls = []
+    monkeypatch.setattr(server, "_qdrant_upsert", lambda *a, **k: calls.append(a) or True)
+    r = json.loads(server.memory_demote("hot-demote", fid, "warm"))
+    assert r == {"finding_id": fid, "old_tier": "hot", "new_tier": "warm", "ok": True}
+    assert calls == []
+
+
 def test_promote_with_landed_upsert_is_ok(store, monkeypatch):
     fid = _store_cold("promote-ok")
     monkeypatch.setattr(server, "_qdrant_upsert", lambda *a, **k: True)
