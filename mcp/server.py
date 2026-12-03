@@ -11245,12 +11245,13 @@ def _change_finding_tier(investigation_id: str, finding_id: str, new_tier: str) 
                     logger.warning("Qdrant delete failed (demote to cold) — JSONL updated: %s", exc)
                     result.update(ok=False, qdrant_removed=False, degraded=True,
                                   error=f"tier recorded as cold but the Qdrant point was not removed: {exc}")
-        elif old_tier == "hot":
-            # hot -> hot/warm: the point is already indexed; nothing to re-assert.
+        elif old_tier == "hot" and new_tier != "hot":
+            # hot -> warm: the point is already indexed; nothing to re-assert.
             pass
         else:
-            # cold -> warm/hot re-indexes; warm -> hot and a same-tier retry
-            # re-assert the point (upsert is idempotent).
+            # cold -> warm/hot re-indexes; warm -> hot and any same-tier retry
+            # (including hot -> hot after a failed promote) re-assert the point
+            # (upsert is idempotent).
             indexed = bool(_qdrant_upsert(finding_id, text, target))
             result["qdrant_indexed"] = indexed
             if not indexed:
