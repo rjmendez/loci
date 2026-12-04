@@ -33,6 +33,37 @@ Almost all durable work follows this shape:
 
 After a restart, recover context with `investigation_load(id, last_n_findings=...)` rather than starting cold.
 
+### Interviews and evidence handoffs
+
+For a session retrospective, ask for a completed delta, exact source/artifact
+references, and concrete episodes where a method worked or an assumption failed.
+Separate implemented changes from proposed improvements. A useful proposal names
+the failure it addresses, a measurable acceptance case, a positive twin and the
+lanes that would supply or consume its evidence.
+
+Treat a peer report as attributed evidence, not independent validation or human
+approval. Open the primary receipt before promoting a claim. Record source
+revision, unit/boot or host identity, event interval, method, exact result and
+evidence class: source inspection, host/synthetic, device observation, or acoustic
+validation. An installed hash, live process, accepted packet and correct acoustic
+response are different claims; one cannot stand in for the next.
+
+Store concrete observations separately from inferred lessons and link the
+synthesis using `derived_from`. Give the librarian full finding IDs and artifact
+references; send the PM the dependencies and unresolved questions. A finished
+document should state the completed result, not turn proposals into capabilities.
+
+Inspect the store response as well as `stored`: where returned, retain
+`mnemo_stored`, `qdrant_stored` and degradation details. Persistence and successful
+retrieval are separate outcomes. A failed indexing receipt does not authorize
+deletion, collection recreation, or an unrequested repair.
+
+These practices draw on evidence-linked retrospectives in `bma360-coordination`:
+`3672ce9d-2a2f-4862-ad5b-8a6692971397` (librarian),
+`e3bf289e-56e4-4bbf-924a-f0005ede5707` (tooling), and
+`fdad78b3-7f5f-4b9a-bfd5-a0282d77188c` (audio).
+They are methodology lessons, not present deployment or retrieval-health claims.
+
 ### Choosing a finding type
 
 - `observed` — something you directly saw (command output, a file's contents, a measurement).
@@ -88,6 +119,23 @@ When the task touches code:
 3. **`finding_code_context(finding_id)`** — the code a finding references, with callers/callees.
 4. **`investigation_code_briefing(id)`** — the code story of the whole investigation.
 5. **`related_investigations_via_code(id)`** — who else touched these symbols.
+
+An empty graph or search result does not prove dead code, missing wiring or an
+absent capability. Check reported degradation, scope and source revision, then
+inspect pinned source, call sites and entrypoints. An ingestion count is not proof
+of complete coverage or removal of older chunks.
+
+If an exact finding ID search returns unrelated rows, verify the IDs rather than
+accepting the top-ranked result. Load an authorized investigation window and
+inspect the exact finding; if `findings_omitted` is present, the window is partial.
+Report an unresolved lookup rather than inferring that the record does not exist.
+Do not change the caller identity or ACL to obtain a denied record.
+
+Per-collection revision/stale-chunk readback, negative-result coverage metadata
+and an automated claim ledger were proposed in the librarian retrospective above.
+This guide does not claim those features are implemented. Evaluate future
+retrieval changes with known-answer cases, exact expected finding IDs, and measured
+before/after results.
 
 ## Entities and prior cases
 
