@@ -10,7 +10,6 @@ sys.path.insert(0, str(REPO / "mcp"))
 
 import agent_output_prefilter as A  # noqa: E402
 import embed_ops  # noqa: E402
-import llm_local  # noqa: E402
 sys.path.insert(0, str(REPO / "mcp" / "tests"))
 from _fake_openai import FakeOpenAI, chat_reply, embed_reply  # noqa: E402
 
