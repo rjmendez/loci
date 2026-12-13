@@ -8722,9 +8722,9 @@ def _assess_degradation(transport: dict | None, main_state: dict | None, gen: di
 def _gen_residency(url: str, model: str) -> dict | None:
     """Is the generation model loaded, and on the GPU? One bounded GET of /api/ps; None when it cannot be read."""
     try:
-        import ollama_admin
-        body = ollama_admin.ps(url, timeout=1.0)
-        if body is None:
+        import backends
+        ok, body = backends._http_probe(url, "/api/ps", timeout=1.0)
+        if not ok or not isinstance(body, dict):
             return None
         for m in body.get("models") or []:
             if str(m.get("name") or m.get("model") or "") == model:
