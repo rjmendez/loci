@@ -216,21 +216,18 @@ def _write_jsonl(path: str, rows: Iterable[dict]) -> int:
 
 
 def _local_judge() -> Tuple[Callable[[str], str], str]:
-    """The local judge model straight through the resident Ollama gen endpoint (``backends.ollama_gen_url``).
+    """The local judge model straight through ``llm_gateway``.
     ``llm_local.generate`` is not used: it refuses the judge task unless a tmux offload session is running."""
-    import urllib.request
-    import backends
+    import llm_gateway
     import model_pool
-    model = os.environ.get("LOCI_PILOT_JUDGE_MODEL") or model_pool.rank_role("verify").candidates[0].name
-    url = backends.ollama_gen_url().rstrip("/") + "/api/generate"
+    model = (os.environ.get("LOCI_PILOT_JUDGE_MODEL") or llm_gateway.role_model("verify")
+             or model_pool.rank_role("verify").candidates[0].name)
+    target = llm_gateway.chat_target(model)
 
     def call(prompt: str) -> str:
-        body = json.dumps({"model": model, "prompt": prompt, "stream": False, "format": "json",
-                           "options": {"temperature": 0, "num_predict": 24}}).encode("utf-8")
-        req = urllib.request.Request(url, data=body, headers={"Content-Type": "application/json"})
         try:
-            with urllib.request.urlopen(req, timeout=120) as resp:
-                return str(json.loads(resp.read().decode("utf-8")).get("response") or "")
+            return llm_gateway.chat(target, prompt, max_tokens=24, temperature=0, json_mode=True, think=False,
+                                    timeout=120).content
         except (OSError, ValueError):
             return ""
     return call, model

@@ -2,7 +2,7 @@
 
 The embedding path (embed_ops.py) is rock-solid; generation on the local GPU is the
 newer, colder tier. This module is the single low-level `generate()` call that talks to
-the Ollama /api/generate endpoint. It is deliberately dependency-light so sibling modules
+the OpenAI-compatible endpoint llm_gateway resolves. It is deliberately dependency-light so sibling modules
 can import `llm_local.generate` lazily as the injectable `gen_fn` without hard-requiring it.
 
 Substrate facts this is built against (session grounding):
@@ -33,24 +33,7 @@ from typing import Optional
 
 _LOG = logging.getLogger("loci-mcp.llm_local")
 
-# GENERATION vars only, read at CALL time: OLLAMA_BASE_URL is the EMBEDDING endpoint, and loci_groom.load_env() rewrites it after import.
-def _gen_env() -> str:
-    return (os.environ.get("LOCI_OLLAMA_GEN_URL")
-            or os.environ.get("OLLAMA_GEN_URL") or "")
-
-
-def _resolve_ollama() -> str:
-    """The GENERATION endpoint, which is not necessarily the embedding one.
-
-    This used to call backends.ollama_url() and inherit whichever Ollama answered
-    a reachability probe first. That instance serves only nomic-embed-text here,
-    so every generate() call failed against a server that was demonstrably up.
-    """
-    try:
-        import backends
-        return backends.ollama_gen_url()
-    except Exception:
-        return ""
+import llm_gateway
 
 # A cold model load is ~70s even with keep_alive, so 120s covers a cold load plus generation.
 _TIMEOUT = float(os.environ.get("OLLAMA_GEN_TIMEOUT", "120"))
@@ -63,16 +46,6 @@ _DEFAULT_DEADLINE_S = 150.0
 _MIN_ATTEMPT_S = 5.0
 # When GPU is loaded, cap Ollama per-attempt timeout so the cloud tier can be reached within budget.
 _GPU_LOADED_OLLAMA_TIMEOUT_S = float(os.environ.get("LOCI_GPU_LOADED_OLLAMA_TIMEOUT_S", "30"))
-
-
-def _placement(model: str) -> dict:
-    """Request options that put ``model`` on its pool home card (``main_gpu``), or {}. Fail-open."""
-    try:
-        import model_pool
-        return model_pool.options_for(model)
-    except Exception as exc:
-        _LOG.debug("llm_local: placement skipped: %r", exc)
-        return {}
 
 
 def _lease_inflight(model: str):
@@ -114,93 +87,6 @@ def _deadline_s() -> float:
         return _DEFAULT_DEADLINE_S
     return value if value > 0 else _DEFAULT_DEADLINE_S
 
-
-def _looks_embedding_model(model: str) -> bool:
-    tag = (model or "").strip().lower()
-    return bool(tag) and ("embed" in tag or "embedding" in tag)
-
-
-def _auto_max_bytes() -> int:
-    """Size cap for automatic picks; shares LOCI_OLLAMA_AUTO_MAX_GB with backends."""
-    try:
-        import backends
-        return backends._auto_pick_max_bytes()
-    except Exception:
-        return 10 * 10**9
-
-
-def _discover_generation_model(base: str, exclude: str = "", timeout: Optional[float] = None) -> str:
-    """Best-effort local model discovery for deployment-specific installs.
-
-    If the configured generation model is invalid for this machine (for example
-    an embedding tag or one that is not installed), pick a locally-installed
-    non-embedding model that fits one GPU (size <= LOCI_OLLAMA_AUTO_MAX_GB, default
-    10): a resident one if any qualifies, else the first listed. Never picks an
-    oversized tag; a tag without a size qualifies only if /api/ps shows it resident under the cap; a load that big wedged the NVIDIA driver (2026-09-24, 09-27).
-    Fail-open: any error, or no eligible tag, returns ''.
-    """
-    try:
-        import requests
-        t = _TIMEOUT if timeout is None else timeout
-        r = requests.get(f"{base}/api/tags", timeout=t)
-        r.raise_for_status()
-        payload = r.json() if hasattr(r, "json") else {}
-        models = payload.get("models") if isinstance(payload, dict) else []
-        if not isinstance(models, list):
-            return ""
-        blocked = {exclude.strip().lower()} if exclude else set()
-        cap = _auto_max_bytes()
-        running = None  # name.lower() -> /api/ps size; fetched at most once
-
-        def _resident():
-            nonlocal running
-            if running is None:
-                running = {}
-                try:
-                    pr = requests.get(f"{base}/api/ps", timeout=t)
-                    pr.raise_for_status()
-                    for m in (pr.json().get("models") or []):
-                        key = str((m or {}).get("name") or (m or {}).get("model") or "").lower()
-                        if key:
-                            running[key] = (m or {}).get("size")
-                except Exception:
-                    running = {}
-            return running
-
-        eligible = []
-        for item in models:
-            name = str((item or {}).get("name") or "").strip()
-            if not name:
-                continue
-            if name.lower() in blocked:
-                continue
-            if _looks_embedding_model(name):
-                continue
-            size = (item or {}).get("size")
-            if isinstance(size, (int, float)):
-                if size > cap:
-                    continue
-            else:
-                # No size in /api/tags: trust only a resident tag whose /api/ps size is under the cap.
-                ps_size = _resident().get(name.lower())
-                if not isinstance(ps_size, (int, float)) or ps_size > cap:
-                    _LOG.debug("llm_local discovery: skipping %r, no size and not resident under cap", name)
-                    continue
-                size = ps_size
-            eligible.append((name, size))
-        if not eligible:
-            return ""
-        chosen = eligible[0]
-        if len(eligible) > 1:
-            live = _resident()
-            chosen = next((e for e in eligible if e[0].lower() in live), chosen)
-        size = chosen[1]
-        _LOG.warning("llm_local model substitution: configured=%r missing or unusable, using %r (size=%s)",
-                     exclude, chosen[0],
-                     f"{size / 2**30:.1f} GiB" if isinstance(size, (int, float)) else "unknown")
-        return chosen[0]
-    except Exception:
-        return ""
 
 def _flag_on(name: str) -> bool:
     return os.environ.get(name, "").strip().lower() in {"1", "true", "yes", "on"}
@@ -434,13 +320,13 @@ def _generate(prompt: str,
         model: Ollama model tag. Defaults to the verified-good qwen2.5:3b [substrate].
         fmt: if 'json', request structured JSON output AND validate the body parses as
              JSON; a non-JSON body downgrades the result to ok=False.
-        max_tokens: mapped to Ollama options.num_predict. NOTE for think=True callers:
+        max_tokens: cap on the reply. NOTE for think=True callers:
              on thinking-capable models this budget is SHARED between the hidden
              reasoning trace and the visible answer (live-verified 2026-09-16 against
              gemma4:26b/qwen3.8: num_predict=220 with think=True spent the whole budget
              on `thinking` and returned an EMPTY `response`). Pass a materially larger
              max_tokens (~1000+) whenever think=True, or the answer will come back blank.
-        temperature: mapped to Ollama options.temperature.
+        temperature: sampling temperature.
         keep_alive: pins the model resident to avoid the ~70s cold load [substrate].
                     Always included in the request body — this is the critical bit.
         think: opt-in reasoning mode for thinking-capable models (default False, matching
@@ -502,12 +388,12 @@ def _generate(prompt: str,
         """
         return {"text": "", "ok": False, "model": model, "why": why}
 
-    base = _gen_env() or _resolve_ollama()   # gen env wins; else backends
     if not prompt:
         return fail("empty prompt")
-    if not base:
-        return fail("no Ollama endpoint resolved (OLLAMA_BASE_URL unset and backends "
-                    "returned nothing)")
+    target = llm_gateway.chat_target(model)
+    if not target.base:
+        return fail("no LLM endpoint resolved (no [llm].url / LOCI_LITELLM_PROXY_URL for this model, "
+                    "and no Ollama URL)")
 
     started = time.monotonic()
     budget = _deadline_s()
@@ -526,7 +412,7 @@ def _generate(prompt: str,
         return out
 
     # GPU load-aware routing: read shared load signal (written by loci-gpu-load sidecar).
-    # When the GPU is saturated every role gets a capped Ollama timeout so the cloud tier can be reached within budget.
+    # When the GPU is saturated every role gets a capped local timeout so the cloud tier can be reached within budget.
     _gpu_load = _read_gpu_load()
     if _gpu_load is not None and _gpu_load.is_loaded():
         per_request = min(per_request, _GPU_LOADED_OLLAMA_TIMEOUT_S)
@@ -535,98 +421,31 @@ def _generate(prompt: str,
             per_request, _gpu_load.max_util_pct, _gpu_load.max_vram_pct,
         )
 
-    if _looks_embedding_model(model):
-        discovered = _discover_generation_model(base, exclude=model, timeout=attempt_timeout())
-        if discovered:
-            _LOG.info("llm_local reroute: embedding-tag model '%s' replaced with '%s'",
-                      model, discovered)
-            model = discovered
-
-    body = {
-        "model": model,
-        "prompt": prompt,
-        "stream": False,
-        "keep_alive": keep_alive,  # critical: keep the model resident [substrate]
-        # Reasoning-mode models (e.g. Qwen3-family "thinking" variants) route their entire
-        # JSON answer into a separate `thinking` field and leave `response` empty when
-        # fmt="json" is set, which silently degraded every caller (compress_text,
-        # classify_text, verify_finding) to ok=False against such a model. Disabling
-        # thinking (the default) keeps the answer in `response`. Harmless no-op for
-        # non-thinking models (verified live) and ignored outright by Ollama builds that
-        # predate the option. Callers that explicitly opt into think=True accept the
-        # response-may-land-in-`thinking` risk; the fallback below still recovers it.
-        "think": bool(think),
-        "options": {
-            "num_predict": max_tokens,
-            "temperature": temperature,
-            **_placement(model),
-        },
-    }
-    if fmt == "json":
-        body["format"] = "json"
-
     try:
-        import requests
-        _LOG.info("llm_local request tier=ollama model=%s fmt=%s max_tokens=%s",
-                  model, fmt or "", max_tokens)
+        _LOG.info("llm_local request model=%s proxied=%s fmt=%s max_tokens=%s",
+                  model, target.proxied, fmt or "", max_tokens)
         with _lease_inflight(model):
-            r = requests.post(f"{base}/api/generate", json=body, timeout=attempt_timeout())
-        r.raise_for_status()
-        payload = r.json()
-        text = (payload.get("response") or "")
-        if not text.strip():
-            # Defensive fallback: some models/builds still route JSON output into
-            # `thinking` even with think=False sent. Recover the answer from there rather
-            # than scoring a false failure. Mirrors scripts/ab_eval_local_model.py.
-            thinking = payload.get("thinking")
-            if isinstance(thinking, str) and thinking.strip():
-                text = thinking
+            # keep_alive pins the model resident [substrate]. think=False keeps the whole answer in the content; a
+            # model that still answers only in its reasoning field is recovered by the client.
+            text = llm_gateway.chat(target, prompt, max_tokens=max_tokens, temperature=temperature,
+                                    timeout=attempt_timeout(), json_mode=fmt == "json",
+                                    think=bool(think), keep_alive=keep_alive).content
     except Exception as exc:
-        _LOG.warning("llm_local ollama failed model=%s error=%s", model, exc)
-        last_error = f"ollama {type(exc).__name__}: {exc}"
+        _LOG.warning("llm_local local call failed model=%s error=%s", model, exc)
+        why = f"llm {type(exc).__name__}: {exc}"
         if remaining() < _MIN_ATTEMPT_S:
-            return deadline_fail(last_error)
-        discovered = _discover_generation_model(base, exclude=model, timeout=attempt_timeout())
-        if discovered and remaining() >= _MIN_ATTEMPT_S:
-            retry_body = dict(body)
-            retry_body["model"] = discovered
-            try:
-                _LOG.info("llm_local retry tier=ollama model=%s", discovered)
-                with _lease_inflight(discovered):
-                    r = requests.post(f"{base}/api/generate", json=retry_body, timeout=attempt_timeout())
-                r.raise_for_status()
-                payload = r.json()
-                text = (payload.get("response") or "")
-                if not text.strip():
-                    thinking = payload.get("thinking")
-                    if isinstance(thinking, str) and thinking.strip():
-                        text = thinking
-                model = discovered
-            except Exception as retry_exc:
-                last_error = f"ollama retry {type(retry_exc).__name__}: {retry_exc}"
-                payload = None
-                text = ""
-        else:
-            payload = None
-            text = ""
-        if not text:
-            if remaining() < _MIN_ATTEMPT_S:
-                return deadline_fail(last_error)
-            route = (_supervisor_route(prompt, fmt=fmt, max_tokens=max_tokens, timeout=attempt_timeout())
-                     if model_was_unspecified else None)
-            if remaining() < _MIN_ATTEMPT_S:
-                return deadline_fail(last_error)
-            cloud = _try_cloud_tier(prompt, fmt=fmt, max_tokens=max_tokens,
-                                    temperature=temperature, route=route, model=model)
-            if cloud is not None:
-                _LOG.info("llm_local fallback tier=%s model=%s",
-                          cloud.get("tier", "unknown"), cloud.get("model", ""))
-                return cloud
-            why = f"ollama {type(exc).__name__}: {exc}"
-            if not discovered:
-                why += (f" (configured model {model!r} unavailable; no eligible fallback "
-                        f"under the {_auto_max_bytes() / 10**9:g} GB one-GPU cap)")
-            return fail(why[:300])
+            return deadline_fail(why)
+        route = (_supervisor_route(prompt, fmt=fmt, max_tokens=max_tokens, timeout=attempt_timeout())
+                 if model_was_unspecified else None)
+        if remaining() < _MIN_ATTEMPT_S:
+            return deadline_fail(why)
+        cloud = _try_cloud_tier(prompt, fmt=fmt, max_tokens=max_tokens,
+                                temperature=temperature, route=route, model=model)
+        if cloud is not None:
+            _LOG.info("llm_local fallback tier=%s model=%s",
+                      cloud.get("tier", "unknown"), cloud.get("model", ""))
+            return cloud
+        return fail(why[:300])
 
     if fmt == "json":
         # ok=True only if the body actually parses as JSON.
@@ -725,8 +544,8 @@ def _supervisor_route(prompt: str, *, fmt: Optional[str], max_tokens: int,
     except Exception:
         return None
 
-    base = _gen_env() or _resolve_ollama()
-    if not base:
+    target = llm_gateway.chat_target(supervisor_model)
+    if not target.base:
         return _heuristic_route(prompt)
 
     instruction = (
@@ -735,22 +554,11 @@ def _supervisor_route(prompt: str, *, fmt: Optional[str], max_tokens: int,
         "\"reason\":\"short\"}. Pick cloud provider only when local first-tier would"
         " likely degrade for this prompt."
     )
-    body = {
-        "model": supervisor_model,
-        "prompt": f"{instruction}\n\nPrompt:\n{prompt[:5000]}",
-        "stream": False,
-        "keep_alive": "30m",
-        "think": False,
-        "format": "json",
-        "options": {"num_predict": min(max_tokens, 220), "temperature": 0.0, **_placement(supervisor_model)},
-    }
     try:
-        import requests
         cap = min(_TIMEOUT, 45)
-        r = requests.post(f"{base}/api/generate", json=body,
-                          timeout=cap if timeout is None else min(cap, timeout))
-        r.raise_for_status()
-        text = (r.json() or {}).get("response") or ""
+        text = llm_gateway.chat(target, f"{instruction}\n\nPrompt:\n{prompt[:5000]}",
+                                max_tokens=min(max_tokens, 220), temperature=0.0, json_mode=True, think=False,
+                                keep_alive="30m", timeout=cap if timeout is None else min(cap, timeout)).content
         parsed = json.loads(text)
         provider = str(parsed.get("provider", "")).strip().lower()
         role = str(parsed.get("role", "")).strip().lower()

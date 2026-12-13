@@ -1,4 +1,7 @@
-"""Lightweight LiteLLM proxy client for Loci MCP."""
+"""The one OpenAI-compatible client Loci uses: ``/v1/chat/completions`` and ``/v1/embeddings``.
+
+The LiteLLM proxy by default; ``base_url`` points it at any other OpenAI-compatible server (Ollama's ``/v1``).
+Stdlib only. Where Loci's own calls go is decided in ``mcp/llm_gateway.py``."""
 import json, os, time, urllib.request, urllib.error
 from dataclasses import dataclass, field
 from typing import List, Dict, Any, Optional
@@ -13,25 +16,74 @@ class LiteLLMResponse:
     def to_dict(self) -> Dict[str, Any]:
         return {"model": self.model, "content": self.content, "usage": {"prompt_tokens": self.prompt_tokens, "completion_tokens": self.completion_tokens, "total_tokens": self.total_tokens}, "latency_ms": round(self.latency_ms, 1)}
 
-def call_litellm_proxy(model: str, messages: List[Dict[str, str]], max_tokens: int = 1024, temperature: float = 0.0, metadata: Optional[Dict[str, Any]] = None, extra_body: Optional[Dict[str, Any]] = None) -> LiteLLMResponse:
-    url = f"{LITELLM_PROXY_URL.rstrip('/')}/v1/chat/completions"
-    body: Dict[str, Any] = {"model": model, "messages": messages, "max_tokens": max_tokens, "temperature": temperature}
+CLIENT_NAME = "loci-mcp"    # sent as x-loci-client, which the proxy's callbacks read
+
+
+class LLMHTTPError(ValueError):
+    """The endpoint answered with an HTTP error status."""
+
+    def __init__(self, status_code: int, detail: str):
+        super().__init__(f"LiteLLM proxy error {status_code}: {detail}")
+        self.status_code = status_code
+
+
+def endpoint_url(base_url: str, path: str) -> str:
+    """``base_url`` + ``/v1/...``; a base that already ends in ``/v1`` is accepted."""
+    base = base_url.rstrip("/")
+    if base.endswith("/v1"):
+        base = base[:-3]
+    return f"{base}{path}"
+
+
+def post_json(url: str, body: Dict[str, Any], *, api_key: Optional[str] = None, timeout: Optional[float] = None,
+              headers: Optional[Dict[str, str]] = None) -> Dict[str, Any]:
+    """POST JSON, parse the JSON reply. ``api_key=None`` means the proxy key; ``""`` sends none."""
+    payload = json.dumps(body).encode("utf-8")
+    hdrs = {"Content-Type": "application/json", "Content-Length": str(len(payload)), "x-loci-client": CLIENT_NAME}
+    key = LITELLM_API_KEY if api_key is None else api_key
+    if key:
+        hdrs["Authorization"] = f"Bearer {key}"
+    hdrs.update(headers or {})
+    req = urllib.request.Request(url, data=payload, headers=hdrs, method="POST")
+    try:
+        with urllib.request.urlopen(req, timeout=LITELLM_TIMEOUT_S if timeout is None else timeout) as resp:
+            return json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as e:
+        raise LLMHTTPError(e.code, e.read().decode("utf-8", errors="replace")) from e
+
+
+def create_embeddings(model: str, inputs: List[str], *, base_url: Optional[str] = None, api_key: Optional[str] = None,
+                      timeout: Optional[float] = None, metadata: Optional[Dict[str, Any]] = None,
+                      headers: Optional[Dict[str, str]] = None) -> List[List[float]]:
+    """One vector per input, in input order. Raises on an HTTP error or a short or malformed reply."""
+    body: Dict[str, Any] = {"model": model, "input": list(inputs)}
+    if metadata:
+        body["metadata"] = metadata
+    raw = post_json(endpoint_url(base_url or LITELLM_PROXY_URL, "/v1/embeddings"), body, api_key=api_key,
+                    timeout=timeout, headers=headers)
+    data = raw.get("data") or []
+    if len(data) != len(inputs):
+        raise ValueError(f"{len(data)} vector(s) for {len(inputs)} input(s)")
+    return [list(d["embedding"]) for d in sorted(data, key=lambda d: d.get("index", 0))]
+
+
+def call_litellm_proxy(model: str, messages: List[Dict[str, str]], max_tokens: Optional[int] = 1024,
+                       temperature: Optional[float] = 0.0, metadata: Optional[Dict[str, Any]] = None,
+                       extra_body: Optional[Dict[str, Any]] = None, base_url: Optional[str] = None,
+                       api_key: Optional[str] = None, timeout: Optional[float] = None) -> LiteLLMResponse:
+    """One chat completion. ``max_tokens=None`` / ``temperature=None`` leave the server's default."""
+    body: Dict[str, Any] = {"model": model, "messages": messages}
+    if max_tokens is not None:
+        body["max_tokens"] = max_tokens
+    if temperature is not None:
+        body["temperature"] = temperature
     if metadata:
         body["metadata"] = metadata
     if extra_body:
         body.update({k: v for k, v in extra_body.items() if k not in body})
-    payload = json.dumps(body).encode("utf-8")
-    headers = {"Content-Type": "application/json", "Content-Length": str(len(payload))}
-    if LITELLM_API_KEY:
-        headers["Authorization"] = f"Bearer {LITELLM_API_KEY}"
-    req = urllib.request.Request(url, data=payload, headers=headers, method="POST")
     t0 = time.monotonic()
-    try:
-        with urllib.request.urlopen(req, timeout=LITELLM_TIMEOUT_S) as resp:
-            raw = json.loads(resp.read().decode("utf-8"))
-    except urllib.error.HTTPError as e:
-        body = e.read().decode("utf-8", errors="replace")
-        raise ValueError(f"LiteLLM proxy error {e.code}: {body}") from e
+    raw = post_json(endpoint_url(base_url or LITELLM_PROXY_URL, "/v1/chat/completions"), body,
+                    api_key=api_key, timeout=timeout)
     latency_ms = (time.monotonic() - t0) * 1000
     
     # Extract content robustly across multiple response shapes
@@ -60,7 +112,7 @@ def call_litellm_proxy(model: str, messages: List[Dict[str, str]], max_tokens: i
                 
                 # Try 3: reasoning_content field
                 if not content:
-                    reasoning = message.get("reasoning_content")
+                    reasoning = message.get("reasoning_content") or message.get("reasoning")
                     if isinstance(reasoning, str) and reasoning.strip():
                         content = reasoning
             

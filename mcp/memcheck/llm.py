@@ -14,11 +14,11 @@ fan out), while staying:
 
 Config follows loci's ``.env`` conventions (no new required vars):
 
-  Embeddings  OLLAMA_BASE_URL (no ``/v1`` suffix; ``/v1/embeddings`` appended),
+  Embeddings  llm_gateway: the proxy, else OLLAMA_BASE_URL's ``/v1/embeddings``,
               EMBED_MODEL / MNEMOSYNE_EMBEDDING_MODEL (default ``nomic-embed-text``).
   LLM         provider auto-detected: ANTHROPIC_API_KEY → anthropic,
               GITHUB_COPILOT_OAUTH_TOKEN → copilot, else local Ollama
-              (``/api/generate`` at OLLAMA_BASE_URL). Model from MEMCHECK_LLM_MODEL,
+              (llm_gateway: the proxy, else Ollama's ``/v1``). Model from MEMCHECK_LLM_MODEL,
               falling back to SWR_LLM_MODEL, default ``llama3.2:latest``.
 """
 
@@ -32,6 +32,7 @@ import sys as _sys
 # mcp/ is this file's grandparent; vecmath lives there.
 _sys.path.insert(0, _os.path.dirname(_os.path.dirname(_os.path.abspath(__file__))))
 from vecmath import cosine as _vecmath_cosine  # noqa: E402
+import llm_gateway  # noqa: E402
 import os
 import urllib.request
 
@@ -224,7 +225,6 @@ def call_llm(
     timeout: float = 60.0,
     max_tokens: int = 1024,
     model: str | None = None,
-    options: dict | None = None,
 ) -> str | None:
     """Single-shot completion against the resolved provider. None on any failure.
 
@@ -259,8 +259,7 @@ def call_llm(
             elif provider == "openrouter":
                 out = _call_openrouter(prompt, json_mode, timeout, max_tokens)
             else:
-                out = _call_ollama(prompt, json_mode, timeout, model=model,
-                                   options=options)
+                out = _call_ollama(prompt, json_mode, timeout, model=model)
         except Exception as exc:  # noqa: BLE001 — fail-open, but say which one
             _log.warning("call_llm provider=%s raised, trying next: %r", provider, exc)
             continue
@@ -271,36 +270,23 @@ def call_llm(
     return None
 
 
-def _placement(model: str) -> dict:
-    """Request options that put ``model`` on its pool home card, or {} (a different option set reloads a loaded model)."""
-    try:
-        import model_pool
-        return model_pool.options_for(model)
-    except Exception:
-        return {}
-
-
 def _call_ollama(prompt: str, json_mode: bool, timeout: float,
-                 model: str | None = None, options: dict | None = None) -> str | None:
+                 model: str | None = None) -> str | None:
+    """The local tier: the proxy's local model, else an Ollama tag."""
     model = model or _llm_model()
-    payload: dict = {"model": model, "prompt": prompt, "stream": False}
-    if json_mode:
-        payload["format"] = "json"
-    # qwen extended-thinking is noisy for a yes/no judge — disable when present.
-    if "qwen" in model.lower():
-        payload["think"] = False
-    placement = _placement(model)
-    if options or placement:
-        payload["options"] = {**(options or {}), **placement}
-    data = _post_json(f"{_ollama_gen_base()}/api/generate", payload, {}, timeout)
-    if not data:
+    target = llm_gateway.chat_target(model, _ollama_gen_base)
+    try:
+        # qwen extended-thinking is noisy for a yes/no judge — disable when present.
+        resp = llm_gateway.chat(target, prompt, timeout=timeout, json_mode=json_mode,
+                                think=False if "qwen" in model.lower() else None)
+    except Exception as exc:  # noqa: BLE001 — fail-open boundary
+        _log.debug("local llm call to %s failed, degrading to None: %r", target.base, exc)
         return None
-    _warn_if_truncated(prompt, data, model)
-    text = (data.get("response") or "").strip()
-    return text or None
+    _warn_if_truncated(prompt, resp.prompt_tokens, model)
+    return resp.content.strip() or None
 
 
-def _warn_if_truncated(prompt: str, data: dict, model: str) -> None:
+def _warn_if_truncated(prompt: str, prompt_tokens: int, model: str) -> None:
     """Say so when the server silently dropped part of the prompt.
 
     Ollama truncates a prompt that exceeds the LOADED context window and returns
@@ -318,7 +304,7 @@ def _warn_if_truncated(prompt: str, data: dict, model: str) -> None:
     is generous — this must not cry wolf on ordinary prompts.
     """
     try:
-        evaluated = int(data.get("prompt_eval_count") or 0)
+        evaluated = int(prompt_tokens or 0)
     except (TypeError, ValueError):
         return
     if evaluated <= 0:
@@ -390,28 +376,23 @@ def _call_copilot(prompt: str, timeout: float, max_tokens: int) -> str | None:
 
 
 def embed_texts(texts: list[str], *, timeout: float = 60.0, batch: int = 16) -> list[list[float]]:
-    """Embed texts via the local nomic endpoint. Returns [] on any failure.
+    """Embed texts through llm_gateway (nomic). Returns [] on any failure.
 
-    Mirrors ground_gate.py: OLLAMA_BASE_URL + ``/v1/embeddings``, EMBED_MODEL.
+    Mirrors ground_gate.py: EMBED_MODEL, inputs cut to 2000 chars.
     Output is NOT normalized — use ``cosine`` which normalizes per-pair.
     """
     if not texts:
         return []
-    url = f"{_ollama_base()}/v1/embeddings"
+    target = llm_gateway.embed_target(_ollama_base(), _embed_model())
     out: list[list[float]] = []
     for i in range(0, len(texts), batch):
         chunk = [t[:2000] for t in texts[i : i + batch]]
-        data = _post_json(url, {"model": _embed_model(), "input": chunk}, {}, timeout)
-        if not data or "data" not in data:
-            # fail-open: partial embeds are useless for pairwise cosine
-            _log.warning("embed_texts: %s returned no data for batch %d — "
-                         "returning no vectors", url, i // batch)
-            return []
         try:
-            out.extend(d["embedding"] for d in data["data"])
-        except (KeyError, TypeError) as exc:
-            _log.warning("embed_texts: malformed embedding payload from %s: %r — "
-                         "returning no vectors", url, exc)
+            out.extend(llm_gateway.embed(target, chunk, timeout=timeout))
+        except Exception as exc:  # noqa: BLE001
+            # fail-open: partial embeds are useless for pairwise cosine
+            _log.warning("embed_texts: %s failed for batch %d: %r — returning no vectors",
+                         target.base, i // batch, exc)
             return []
     return out
 

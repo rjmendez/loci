@@ -14,6 +14,8 @@ _MCP_DIR = Path(__file__).resolve().parent.parent
 if str(_MCP_DIR) not in sys.path:
     sys.path.insert(0, str(_MCP_DIR))
 
+sys.path.insert(0, str(__import__("pathlib").Path(__file__).resolve().parent))
+from _fake_openai import FakeOpenAI, chat_reply  # noqa: E402
 import backends  # noqa: E402
 import llm_local as L  # noqa: E402
 import offload_lane  # noqa: E402
@@ -72,7 +74,7 @@ def env(monkeypatch):
     monkeypatch.setattr(backends, "tmux_offload_expensive_roles", lambda: set())
     monkeypatch.setattr(backends, "tmux_offload_require_mapped_session", lambda: False)
     monkeypatch.setattr(backends, "_config", lambda: {"offload_lane": {"copilot": {"command": CMD}}})
-    monkeypatch.setattr(L, "_gen_env", lambda _v="http://fake-ollama:11434": _v)
+    monkeypatch.setenv("LOCI_OLLAMA_GEN_URL", "http://fake-ollama:11434")
     monkeypatch.setattr(backends, "ollama_gen_model", lambda: "qwen2.5:3b")
     yield runner, clock
     offload_lane.reset_cache()
@@ -95,20 +97,9 @@ def _tmux_recorder(monkeypatch, live):
 
 
 def _fake_ollama(monkeypatch):
-    """The normal fallback path: requests.post is a recording stub answering 'ollama'."""
+    """The normal fallback path: a fake server answering 'ollama'. Returns the URLs it was asked."""
     posts = []
-
-    class _R:
-        def raise_for_status(self):
-            pass
-
-        def json(self):
-            return {"response": "ollama"}
-
-    def post(url, json=None, timeout=None):
-        posts.append(url)
-        return _R()
-    monkeypatch.setitem(sys.modules, "requests", types.SimpleNamespace(post=post, get=lambda *a, **k: _R()))
+    FakeOpenAI(monkeypatch, lambda url, body: (posts.append(url), chat_reply("ollama"))[1])
     return posts
 
 

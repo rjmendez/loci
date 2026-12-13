@@ -32,6 +32,20 @@
 [embed]
 # model = "nomic-embed-text"
 
+# Loci's own generation and embedding calls use one OpenAI-compatible client (mcp/llm_gateway.py). With no `url`
+# here they go to Ollama's /v1 (the [ollama] endpoints above). With a LiteLLM proxy, the names in `local_models`
+# go to the proxy and any other model (an Ollama tag) still goes to Ollama. Listing a name in `local_models` states
+# that it never reaches a cloud model: do not list a group with a cloud fallback.
+[llm]
+# url = "http://127.0.0.1:4000"       # env LOCI_LITELLM_PROXY_URL wins
+# api_key = "..."                     # env LOCI_LITELLM_API_KEY wins
+# local_models = ["loci-local", "embedding"]
+# [llm.models]                        # per role; env LOCI_LLM_MODEL_<ROLE> wins
+# gen = "loci-local"                  # default with a proxy
+# verify = "loci-local"               # default with a proxy
+# embed = "embedding"                 # default with a proxy, only while EMBED_MODEL is nomic-embed-text
+# guardian = ""                       # unset roles (guardian, redteam, decide) stay on the Ollama model pool
+
 [models]
 # Optional ranked model pool (docs/OPERATIONS.md, "Model pool"). `python mcp/model_pool.py init`
 # prints a draft from what your generation endpoint has installed.
