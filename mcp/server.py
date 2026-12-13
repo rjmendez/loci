@@ -172,8 +172,12 @@ def _extract_entities(text: str) -> dict:
     out["urls"] = [u for u in _URL_RE.findall(text)]
     return out
 
+# The tool allowlist restricts a remote client, so a value the launcher exported must not be replaced by a .env file.
+_exported_tool_allowlist = os.environ.get("LOCI_MCP_TOOL_ALLOWLIST", "")
 load_dotenv(Path(__file__).resolve().parent.parent / ".env")
 load_dotenv(Path(__file__).resolve().parent / ".env", override=True)
+if _exported_tool_allowlist.strip():
+    os.environ["LOCI_MCP_TOOL_ALLOWLIST"] = _exported_tool_allowlist
 
 # The .env files above are two of the three places a backend endpoint lives; the third
 # is ~/.loci/backends.toml, kept outside the tree so the Qdrant key is not committable.
@@ -13537,12 +13541,17 @@ def _apply_tool_allowlist() -> None:
                          "LOCI_MCP_TOOL_ALLOWLIST")
     for name in sorted(registered - allowed):
         mcp.remove_tool(name)
+    # offload_tool_loop calls tools itself, so it gets only the allowed ones too.
+    offload_loop.bind_tools({n: f for n, f in offload_loop._TOOLS.items() if n in allowed}, lambda: MEMORY_DIR)
     _tool_allowlist = allowed
     logger.info("LOCI_MCP_TOOL_ALLOWLIST: serving %d of %d tools", len(allowed), len(registered))
 
 
+# Applied at import, after the last registration, so launchers that skip main() (server.mcp.run(), `fastmcp run`) are limited too.
+_apply_tool_allowlist()
+
+
 def main() -> None:
-    _apply_tool_allowlist()
     # Warm-ping so the first RAG/dedup call doesn't eat the ~9s nomic cold-load; non-blocking, fail-open.
     try:
         import embed_ops
