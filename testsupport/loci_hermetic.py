@@ -66,6 +66,12 @@ _REMOVED = (
     "OLLAMA_URL",
     "OLLAMA_GEN_URL",
     "LOCI_OLLAMA_GEN_URL",
+    "LOCI_LITELLM_PROXY_URL",       # set = Loci sends its own model calls there
+    "LOCI_LITELLM_API_KEY",
+    "LOCI_LLM_LOCAL_MODELS",
+    "LOCI_LLM_MODEL_GEN",
+    "LOCI_LLM_MODEL_VERIFY",
+    "LOCI_LLM_MODEL_EMBED",
     "QDRANT_API_KEY",
     "QDRANT_KEY",
     "EMBED_API_KEY",
@@ -78,6 +84,8 @@ _REMOVED = (
     "LOCI_MCP_TOKEN",
     "HERMES_MCP_TOKEN",
     "HERMES_MEMORY_DIR",
+    "LOCI_TRAJECTORY_DIR",  # policy/trajectory/adherence stores then default under LOCI_HOME
+    "LOCI_ADHERENCE_DIR",
     "LOCI_MEMORY_MD_DIR",
     "LOCI_EVENT_LOG",
     "RERANK_HTTP_URL",
@@ -261,6 +269,9 @@ def install() -> dict:
         "HOME": str(home),
         "USERPROFILE": str(home),
         "HERMES_HOME": str(home / ".hermes"),
+        # State root for the policy, trajectory and adherence stores (loci.policy.loci_home()):
+        # a default-constructed PolicyBackend()/AdherenceStore() lands here, never in ~/.loci.
+        "LOCI_HOME": str(root / "loci-home"),
         "LOCI_CONFIG": str(root / "no-such-backends.toml"),
         "LOCI_MEMORY_DIR": str(root / "memory-sessions"),
         "MNEMOSYNE_DATA_DIR": str(root / "mnemosyne"),

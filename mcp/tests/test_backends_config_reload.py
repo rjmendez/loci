@@ -1,8 +1,7 @@
 """backends.toml is re-read when it changes, so every Loci process sees the same config.
 
 2026-10-06: the config was parsed once per process. After a model was pinned to a GPU in backends.toml the MCP server,
-the CLI tools and the scheduled tasks disagreed about whether Ollama requests carried ``main_gpu``, and Ollama reloads
-a loaded model whenever two callers disagree on it: about 15 s per call, in pairs. A pin has to reach a running
+the CLI tools and the scheduled tasks disagreed about a model's GPU pin. A pin has to reach a running
 process without a restart.
 """
 import os
@@ -154,26 +153,30 @@ class TestRecheckInterval:
 POOL = '[[models.pool]]\nname = "m:1"\nroles = ["gen"]\n'
 
 
-class TestAPinReachesARunningProcess:
-    """The incident: a pin written to backends.toml must change what an already-running process sends to Ollama."""
+def _pin():
+    return {e.name: e.gpu for e in model_pool.entries()}["m:1"]
 
-    def test_adding_a_pin_changes_the_requests_options(self, cfg):
+
+class TestAPinReachesARunningProcess:
+    """A pin written to backends.toml must change what an already-running process reads."""
+
+    def test_adding_a_pin_is_seen(self, cfg):
         _write(cfg, POOL, mtime_ns=1_000_000_000)
-        assert model_pool.options_for("m:1") == {}
+        assert _pin() is None
         _write(cfg, POOL + "gpu = 1\n", mtime_ns=2_000_000_000)
-        assert model_pool.options_for("m:1") == {"main_gpu": 1}
+        assert _pin() == 1
 
     def test_removing_a_pin_takes_it_back_out(self, cfg):
         _write(cfg, POOL + "gpu = 0\n", mtime_ns=1_000_000_000)
-        assert model_pool.options_for("m:1") == {"main_gpu": 0}
+        assert _pin() == 0
         _write(cfg, POOL, mtime_ns=2_000_000_000)
-        assert model_pool.options_for("m:1") == {}
+        assert _pin() is None
 
     def test_two_readers_of_one_file_agree(self, cfg):
-        """Two callers (the server and a CLI tool) read the same file after an edit and send the same thing."""
+        """A running process and a freshly started one read the same pin after an edit."""
         _write(cfg, POOL, mtime_ns=1_000_000_000)
-        first = model_pool.options_for("m:1")
+        assert _pin() is None
         _write(cfg, POOL + "gpu = 1\n", mtime_ns=2_000_000_000)
-        assert model_pool.options_for("m:1") == {"main_gpu": 1} and first == {}
+        assert _pin() == 1
         B._config.cache_clear()                                 # a freshly started process
-        assert model_pool.options_for("m:1") == {"main_gpu": 1}
+        assert _pin() == 1

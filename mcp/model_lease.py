@@ -36,11 +36,12 @@ import os
 import subprocess
 import threading
 import time
-import urllib.request
 import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable, Iterable, Optional
+
+import ollama_admin
 
 logger = logging.getLogger("loci-mcp.model_lease")
 
@@ -78,8 +79,17 @@ def inflight(model: str):
 
 
 def inflight_models() -> set[str]:
+    """Models in use, a proxy group expanded to the Ollama tags behind it (what ``/api/ps`` reports)."""
     with _lock:
-        return set(_inflight)
+        names = set(_inflight)
+    try:
+        import llm_gateway
+        for name in list(names):
+            names |= llm_gateway.backing_tags(name)
+    except Exception as exc:
+        logger.warning("model_lease: proxy tags unavailable, protecting every model: %r", exc)
+        names.add("*")
+    return names
 
 
 # --------------------------------------------------------------------------------- types
@@ -138,7 +148,7 @@ def plan(resident: list[dict], need_gb: float, priority: str, pool_entries: list
         if entry is not None and (entry.pinned or not entry.evictable):
             out.protected.append((name, "pinned"))
             continue
-        if name in busy:
+        if name in busy or "*" in busy:
             out.protected.append((name, "in use by a Loci call"))
             continue
         roles = primary_for.get(name, [])
@@ -166,22 +176,9 @@ def _base_url() -> str:
         return ""
 
 
-def _http_json(url: str, body: Optional[dict] = None, timeout: float = 5.0) -> Optional[dict]:
-    try:
-        data = json.dumps(body).encode() if body is not None else None
-        req = urllib.request.Request(url, data=data, method="POST" if data is not None else "GET",
-                                     headers={"Content-Type": "application/json"} if data is not None else {})
-        with urllib.request.urlopen(req, timeout=timeout) as resp:  # noqa: S310 - operator-configured URL
-            raw = resp.read().decode("utf-8", "replace")
-        return json.loads(raw) if raw.strip() else {}
-    except Exception as exc:
-        logger.debug("model_lease: %s failed: %r", url, exc)
-        return None
-
-
 def resident_detail(base_url: str) -> Optional[list[dict]]:
     """Resident models with their VRAM use in GB, or None when Ollama is unreachable."""
-    data = _http_json(base_url + "/api/ps", timeout=5.0)
+    data = ollama_admin.ps(base_url, timeout=5.0)
     if data is None:
         return None
     out = []
@@ -214,35 +211,14 @@ def _is_embed(name: str) -> bool:
         return "embed" in name.lower()
 
 
-def _placement(name: str) -> dict:
-    try:
-        import model_pool
-        return model_pool.options_for(name)
-    except Exception:
-        return {}
-
-
 def unload(base_url: str, name: str) -> bool:
     """Ask Ollama to drop ``name`` now (keep_alive 0). True when the request was accepted."""
-    if _is_embed(name):
-        r = _http_json(base_url + "/api/embed", {"model": name, "input": "x", "keep_alive": 0}, _UNLOAD_TIMEOUT_S)
-    else:
-        r = _http_json(base_url + "/api/generate", {"model": name, "prompt": "", "stream": False,
-                                                    "keep_alive": 0}, _UNLOAD_TIMEOUT_S)
-    return r is not None
+    return ollama_admin.set_keep_alive(base_url, name, 0, embedding=_is_embed(name), timeout=_UNLOAD_TIMEOUT_S)
 
 
 def load(base_url: str, name: str, keep_alive: str = _RESTORE_KEEP_ALIVE) -> bool:
     """Load ``name`` back into memory (a zero-token request). True when Ollama accepted it."""
-    if _is_embed(name):
-        r = _http_json(base_url + "/api/embed", {"model": name, "input": "warm", "keep_alive": keep_alive},
-                       _LOAD_TIMEOUT_S)
-    else:
-        # Same options as the model's normal calls, or Ollama would reload it on the first one.
-        r = _http_json(base_url + "/api/generate", {"model": name, "prompt": "", "stream": False,
-                                                    "keep_alive": keep_alive,
-                                                    "options": {"num_predict": 0, **_placement(name)}}, _LOAD_TIMEOUT_S)
-    return r is not None
+    return ollama_admin.set_keep_alive(base_url, name, keep_alive, embedding=_is_embed(name), timeout=_LOAD_TIMEOUT_S)
 
 
 # --------------------------------------------------------------------------------- ledger

@@ -22,6 +22,7 @@ not live in the repo.
 | `QDRANT_API_KEY` | _(none)_ | all Qdrant-touching scripts |
 | `OLLAMA_URL` | _(none, required)_ | most embedding + generation scripts (memgas_hierarchy.py, ebbinghaus_consolidation.py, amem_consolidation.py, agentHER_relabeler.py, skillops_maintenance.py, exif_skill_discovery.py, score_trace_collector.py, eval/harness.py) |
 | `OLLAMA_BASE_URL` | _(none in code; `backends.ollama_url()` probes `http://localhost:11434`)_ | the **embedding** endpoint for 16 non-test files: `mcp/{qdrant_ops,embed_ops,backends,memcheck/llm}.py`, `scripts/hooks/{pre_llm_grounding,session_end_sync}.py`, `scripts/{loci_groom,glymphatic_sweep,gpu_warm}.py`, all of `mlops/`, `deep_think_loci/grounding/` |
+| `LOCI_LITELLM_PROXY_URL` | _(none; Ollama's `/v1`)_ | LiteLLM proxy for Loci's own generation and embedding calls (`[llm].url`). Key: `LOCI_LITELLM_API_KEY`. Only `[llm].local_models` names are sent to it (`backends.toml.example`) |
 | `LOCI_OLLAMA_GEN_URL` / `OLLAMA_GEN_URL` | _(none; falls back to `backends.ollama_gen_url()` → `ollama_url()`)_ | the **generation** endpoint, resolved separately from embeddings (`mcp/llm_local.py`). `OLLAMA_BASE_URL` deliberately does **not** feed it |
 | `LOCI_OLLAMA_GEN_MODEL` | auto (`qwen2.5:3b` if present, else first local non-embedding tag, else `qwen2.5:3b`) | the generation model tag on `gen_url` (`mcp/backends.py:ollama_gen_model`). Explicit env/config still wins. This auto-fallback prevents hardcoded defaults from silently pointing at missing local tags. |
 | `LOCI_OLLAMA_AUTO_MAX_GB` | `10` | size cap (decimal GB, as `ollama list` reports) for models the `mcp/backends.py` resolvers pick *automatically* from the local inventory. Larger installed tags are skipped: Ollama splits a model bigger than one GPU across cards, and on 11-12 GB cards those loads time out and stall its scheduler for every other model, embeddings included. Explicit env/config model names are never filtered. |
@@ -130,6 +131,33 @@ Benchmark gate before promoting defaults:
 - `role_sessions={...}` optional role→session map
 - `expensive_roles=[]` optional expensive-role set
 - `require_mapped_session=false` (strict fail-closed toggle)
+
+#### Command offload lanes
+
+A session name in `role_sessions` may name a command lane instead of a tmux session
+(`mcp/offload_lane.py`, readers in `backends.offload_lane`). With no `[offload_lane.<name>]`
+table nothing changes. Example, serving the `triage` role with the bma-offload tool:
+
+```toml
+[tmux_offload]
+enabled = true
+role_sessions = { triage = "copilot" }
+
+[offload_lane.copilot]
+command = ["python", "<path to>/offload.py"]
+allow_cloud = false
+ask_args = ["--no-loci"]
+```
+
+- Available when `<command> health` exits 0 within `health_timeout_s` (default 30). Success and failure are both cached for `cache_ttl_s` (60), and concurrent callers share one probe.
+- The command runs in its own process group and sees only an allow-listed environment (PATH, system/temp/home dirs, `OFFLOAD_*`) plus any names in `env_passthrough`. On timeout the whole process tree is killed.
+- `ask_args` (default empty) are appended after `ask --prompt -`; use `["--no-loci"]` with offload.py so the lane prompt does not call back into Loci.
+- A zero-exit JSON object without an `answer` key (for example `{"error": ...}`) is a failure and falls back.
+- Dispatch runs `<command> ask --prompt -` with the prompt on stdin, `--local-only` appended unless `allow_cloud = true`, hard `timeout_s` (180), output capped at `max_chars` (20000). A JSON `{"answer": ...}` stdout is unwrapped.
+- Fail open: timeout, non-zero exit, empty output or (for `fmt=json`) a non-JSON reply returns to the normal Ollama/cloud tiers. A served call reports `tier: "command-lane"`.
+- `require_mapped_session = true` still refuses with the same text when the lane's health fails.
+- `loci_health` no longer lists an expected companion (`LOCI_TMUX_COMPANION_SESSIONS`, default `claude,copilot`) as missing when a healthy command lane has that name; it reports `tmux_companion_command_lanes` instead. It reads the lane's cached health only (up to 5 TTLs old) and never runs the command, so the lane shows as missing until a dispatch has probed it.
+- The command must read the prompt from stdin when given `--prompt -`.
 
 ### Opt-in heavier Ollama generation tags
 

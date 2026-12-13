@@ -9,18 +9,11 @@ import pytest
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
+sys.path.insert(0, str(__import__("pathlib").Path(__file__).resolve().parent))
+from _fake_openai import FakeOpenAI, embed_reply  # noqa: E402
 import qdrant_ops as Q  # noqa: E402
 
 
-class _Resp:
-    def __init__(self, payload):
-        self._payload = payload
-
-    def raise_for_status(self):
-        return None
-
-    def json(self):
-        return self._payload
 
 
 @pytest.fixture(autouse=True, scope="module")
@@ -42,25 +35,6 @@ def _reset_transport_state(monkeypatch):
     monkeypatch.setattr(Q, "_endpoint_ready", lambda _url: True)
 
 
-def _install_requests(monkeypatch, side_effects):
-    timeout_type = type("Timeout", (Exception,), {})
-    conn_type = type("ConnectionError", (Exception,), {})
-    queue = list(side_effects)
-
-    def fake_post(_url, json=None, headers=None, timeout=None):  # noqa: ARG001
-        item = queue.pop(0)
-        if isinstance(item, Exception):
-            raise item
-        return item
-
-    fake_requests = types.SimpleNamespace(
-        post=fake_post,
-        exceptions=types.SimpleNamespace(Timeout=timeout_type, ConnectionError=conn_type),
-    )
-    monkeypatch.setitem(sys.modules, "requests", fake_requests)
-    return timeout_type, conn_type
-
-
 def test_embed_retries_timeout_then_recovers(monkeypatch):
     monkeypatch.setattr(Q, "_OLLAMA_BASE", "http://embed.local:11434")
     monkeypatch.setattr(Q, "_EMBED_RETRY_ATTEMPTS", 2)
@@ -68,15 +42,11 @@ def test_embed_retries_timeout_then_recovers(monkeypatch):
     monkeypatch.setattr(Q, "_TRANSPORT_BACKOFF_CAP_S", 0.02)
     sleep_calls = []
     monkeypatch.setattr(Q.time, "sleep", lambda s: sleep_calls.append(s))
-
-    timeout_type, _ = _install_requests(monkeypatch, [])
-    _install_requests(
-        monkeypatch,
-        [timeout_type("timed out"), _Resp({"data": [{"embedding": [0.1, 0.2]}]})],
-    )
+    fake = FakeOpenAI(monkeypatch, TimeoutError("timed out"), embed_reply([[0.1, 0.2]]))
 
     out = Q._embed("hello")
     assert out == [0.1, 0.2]
+    assert [c["url"] for c in fake.calls] == ["http://embed.local:11434/v1/embeddings"] * 2
     assert sleep_calls and sleep_calls[0] <= 0.02
     assert Q._transport_breakers["embed"]["timeouts"] == 0
 
@@ -86,34 +56,25 @@ def test_embed_brownout_opens_and_short_circuits(monkeypatch):
     monkeypatch.setattr(Q, "_EMBED_RETRY_ATTEMPTS", 1)
     monkeypatch.setattr(Q, "_TRANSPORT_BROWNOUT_THRESHOLD", 2)
     monkeypatch.setattr(Q, "_TRANSPORT_BROWNOUT_SECONDS", 60.0)
-
-    timeout_type, _ = _install_requests(monkeypatch, [])
-    calls = {"n": 0}
-
-    def fake_post(_url, json=None, headers=None, timeout=None):  # noqa: ARG001
-        calls["n"] += 1
-        raise timeout_type("timed out")
-
-    fake_requests = types.SimpleNamespace(
-        post=fake_post,
-        exceptions=types.SimpleNamespace(Timeout=timeout_type, ConnectionError=type("ConnectionError", (Exception,), {})),
-    )
-    monkeypatch.setitem(sys.modules, "requests", fake_requests)
+    fake = FakeOpenAI(monkeypatch, TimeoutError("timed out"))
 
     assert Q._embed("a") is None
     assert Q._embed("b") is None
-    assert calls["n"] == 2
-    # Brownout now open; this must not hit requests.post again.
+    assert len(fake.calls) == 2
+    # Brownout now open; this must not reach the server again.
     assert Q._embed("c") is None
-    assert calls["n"] == 2
+    assert len(fake.calls) == 2
 
 
 def test_embed_readiness_gate_blocks_high_cost_call(monkeypatch):
     monkeypatch.setattr(Q, "_OLLAMA_BASE", "http://embed.local:11434")
-    monkeypatch.setattr(Q, "_endpoint_ready", lambda _url: False)
-    requests_mock = types.SimpleNamespace(post=lambda *a, **k: _Resp({}))  # pragma: no cover - must not be called
-    monkeypatch.setitem(sys.modules, "requests", requests_mock)
+    ready = [False]
+    monkeypatch.setattr(Q, "_endpoint_ready", lambda _url: ready[0])
+    fake = FakeOpenAI(monkeypatch, embed_reply([[1.0]]))
     assert Q._embed("hello") is None
+    assert fake.calls == []
+    ready[0] = True
+    assert Q._embed("hello") == [1.0]
 
 
 def test_query_retry_helper_retries_then_returns(monkeypatch):

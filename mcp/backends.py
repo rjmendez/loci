@@ -33,9 +33,12 @@ import functools
 import os
 import socket
 import subprocess
+import threading
 import time
 from pathlib import Path
 from urllib.parse import urlparse
+
+from retry_latch import RetryLatch
 
 logger = logging.getLogger("loci-mcp.backends")
 
@@ -166,16 +169,23 @@ def _http_status(url: str, path: str = "", timeout: float = 1.0,
 _SIZE_UNITS = {"B": 1, "KB": 10**3, "MB": 10**6, "GB": 10**9, "TB": 10**12}
 
 
-@functools.lru_cache(maxsize=1)
-def _ollama_list() -> dict[str, "int | None"]:
-    """Best-effort local Ollama inventory: tag -> size in bytes (None if unparsed). Never raises."""
-    try:
-        p = subprocess.run(["ollama", "list"], capture_output=True, text=True,
-                           timeout=_OLLAMA_LIST_TIMEOUT, check=False)
-    except Exception:
-        return {}
+# `ollama list` result cache. A SUCCESSFUL listing is kept for _OLLAMA_LIST_TTL_S; a FAILED one is never
+# cached as an empty inventory (that once made ollama_gen_model() fall to the 3B fallback for the whole
+# process life): the next call inside the short backoff window returns {} without spawning, and after it
+# the listing is retried. Failures log at WARNING (rate-limited) and are visible through ollama_list_health().
+_OLLAMA_LIST_TTL_S = float(os.environ.get("LOCI_OLLAMA_LIST_TTL_S", "300"))
+_ollama_list_latch = RetryLatch("ollama_list", base_s=5.0, cap_s=60.0, permanent_types=())
+_ollama_list_lock = threading.Lock()
+_ollama_list_cache: "tuple[float, dict[str, int | None]] | None" = None   # (monotonic stamp, inventory)
+_ollama_list_clock = time.monotonic
+
+
+def _ollama_list_run() -> dict[str, "int | None"]:
+    """One `ollama list`. Raises on any failure (missing binary, timeout, non-zero exit)."""
+    p = subprocess.run(["ollama", "list"], capture_output=True, text=True,
+                       timeout=_OLLAMA_LIST_TIMEOUT, check=False)
     if p.returncode != 0:
-        return {}
+        raise RuntimeError(f"ollama list exited {p.returncode}: {(p.stderr or '').strip()[:120]}")
     models: dict[str, "int | None"] = {}
     for line in (p.stdout or "").splitlines():
         s = line.strip()
@@ -193,9 +203,45 @@ def _ollama_list() -> dict[str, "int | None"]:
     return models
 
 
-@functools.lru_cache(maxsize=1)
+def _ollama_list() -> dict[str, "int | None"]:
+    """Best-effort local Ollama inventory: tag -> size in bytes (None if unparsed). Never raises.
+
+    Returns {} while `ollama list` is failing, but never remembers that as the answer."""
+    global _ollama_list_cache
+    with _ollama_list_lock:
+        now = _ollama_list_clock()
+        cached = _ollama_list_cache
+        if cached is not None and now - cached[0] < _OLLAMA_LIST_TTL_S:
+            return dict(cached[1])
+        if not _ollama_list_latch.allow():
+            return {}
+        try:
+            models = _ollama_list_run()
+        except Exception as exc:
+            _ollama_list_latch.failure(exc)
+            return {}
+        _ollama_list_latch.success()
+        _ollama_list_cache = (now, models)
+        return dict(models)
+
+
+def _ollama_list_cache_clear() -> None:
+    global _ollama_list_cache
+    with _ollama_list_lock:
+        _ollama_list_cache = None
+    _ollama_list_latch.reset()
+
+
+_ollama_list.cache_clear = _ollama_list_cache_clear   # type: ignore[attr-defined]  # _reset_cache() contract
+
+
+def ollama_list_health() -> dict:
+    """State of the `ollama list` probe for loci_health: ok / last_error / next_retry_in_s."""
+    return _ollama_list_latch.state()
+
+
 def _ollama_local_tags() -> set[str]:
-    """Best-effort local Ollama tag inventory. Never raises."""
+    """Best-effort local Ollama tag inventory. Never raises. Not cached on its own (it would pin a failure)."""
     return set(_ollama_list())
 
 
@@ -317,6 +363,16 @@ def _pool_pick(role: str) -> str:
         return ""
 
 
+def _proxy_model(role: str) -> str:
+    """The LiteLLM proxy model for ``role``, or "" when no proxy is configured or the role stays on Ollama."""
+    try:
+        import llm_gateway
+        return llm_gateway.role_model(role)
+    except Exception as exc:
+        logger.warning("backends: proxy model for %r unavailable: %r", role, exc)
+        return ""
+
+
 def ollama_gen_model() -> str:
     """Generation model tag. Env LOCI_OLLAMA_GEN_MODEL (a per-process override, never config) -> the model pool
     ('gen') -> an installed local non-embedding model under the one-GPU cap -> a last-resort default."""
@@ -324,13 +380,19 @@ def ollama_gen_model() -> str:
     env = os.environ.get("LOCI_OLLAMA_GEN_MODEL")
     if env:
         return env
-    return _pool_pick("gen") or _first_non_embedding_local() or ONE_GPU_FALLBACK_MODEL
+    return _proxy_model("gen") or ollama_gen_tag()
+
+
+def ollama_gen_tag() -> str:
+    """``ollama_gen_model()`` without the proxy: a tag Ollama itself serves, for callers that speak to Ollama."""
+    return (os.environ.get("LOCI_OLLAMA_GEN_MODEL") or _pool_pick("gen") or _first_non_embedding_local()
+            or ONE_GPU_FALLBACK_MODEL)
 
 
 def ollama_verify_model() -> str:
     """Model for verify_finding's adversarial reasoning. Env -> the model pool ('verify') -> ollama_gen_model()."""
     env = os.environ.get("LOCI_OLLAMA_VERIFY_MODEL")
-    return env or _pool_pick("verify") or ollama_gen_model()
+    return env or _proxy_model("verify") or _pool_pick("verify") or ollama_gen_model()
 
 
 def swarm_escalate_model() -> str:
@@ -355,7 +417,7 @@ def ollama_guardian_model() -> str:
     env = os.environ.get("LOCI_OLLAMA_GUARDIAN_MODEL")
     if env:
         return env
-    return _pool_pick("guardian") or _first_matching_local(("guard",)) or "granite3-guardian:2b"
+    return _proxy_model("guardian") or _pool_pick("guardian") or _first_matching_local(("guard",)) or "granite3-guardian:2b"
 
 
 def ollama_redteam_model() -> str:
@@ -366,7 +428,7 @@ def ollama_redteam_model() -> str:
     env = os.environ.get("LOCI_OLLAMA_REDTEAM_MODEL")
     if env:
         return env
-    return _pool_pick("redteam") or _first_matching_local(("heretic", "abliterated")) or ONE_GPU_REDTEAM_FALLBACK_MODEL
+    return _proxy_model("redteam") or _pool_pick("redteam") or _first_matching_local(("heretic", "abliterated")) or ONE_GPU_REDTEAM_FALLBACK_MODEL
 
 
 def _role_env(prefix: str, role: str) -> str:
@@ -606,6 +668,45 @@ def tmux_offload_require_mapped_session() -> bool:
                        _cfg("tmux_offload", "require_mapped_session", False)),
         default=False,
     )
+
+
+def offload_lane(name: str) -> "dict | None":
+    """Command offload lane ``[offload_lane.<name>]``, or None when not configured.
+
+    ``command`` (non-empty list of strings) is required. Defaults: ``allow_cloud=false``
+    (the dispatcher passes --local-only), ``health_timeout_s=30``, ``timeout_s=180``,
+    ``cache_ttl_s=60``, ``max_chars=20000``, ``ask_args=[]`` (extra args after
+    ``ask --prompt -``, e.g. ``["--no-loci"]``), ``env_passthrough=[]`` (extra env vars the
+    command may see; the rest of the environment is dropped).
+    """
+    lanes = _config().get("offload_lane")
+    raw = lanes.get(name) if isinstance(lanes, dict) else None
+    if not isinstance(raw, dict):
+        return None
+    cmd = raw.get("command")
+    if not isinstance(cmd, list) or not cmd or not all(isinstance(c, str) and c for c in cmd):
+        return None
+
+    def _str_list(v) -> list:
+        return [x for x in v if isinstance(x, str) and x] if isinstance(v, list) else []
+
+    def _num(key: str, default: float) -> float:
+        try:
+            v = float(raw.get(key, default))
+        except (TypeError, ValueError):
+            return default
+        return v if v > 0 else default
+
+    return {
+        "command": list(cmd),
+        "allow_cloud": _boolish(raw.get("allow_cloud", False), default=False),
+        "health_timeout_s": _num("health_timeout_s", 30.0),
+        "timeout_s": _num("timeout_s", 180.0),
+        "cache_ttl_s": _num("cache_ttl_s", 60.0),
+        "max_chars": int(_num("max_chars", 20000)),
+        "ask_args": _str_list(raw.get("ask_args")),
+        "env_passthrough": _str_list(raw.get("env_passthrough")),
+    }
 
 
 def memory_dir() -> str:
