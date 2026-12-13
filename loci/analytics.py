@@ -37,7 +37,9 @@ def is_available() -> bool:
 
 
 def _source(glob: str) -> str:
-    return f"read_ndjson_auto('{glob}', union_by_name=true, filename=true)"
+    # One torn line in one investigation must not fail every search (ignore_errors), and column types are taken from
+    # all rows, not a sample: a late non-UUID id failed the whole query (sample_size=-1).
+    return f"read_ndjson_auto('{glob}', union_by_name=true, filename=true, sample_size=-1, ignore_errors=true)"
 
 
 def _is_no_files(exc: Exception) -> bool:
@@ -72,6 +74,12 @@ def _created_expr(cols: set[str]) -> str | None:
 def _not_access_row() -> str:
     # findings.jsonl also holds record_type='access' rows (a read log, not findings)
     return "COALESCE(record_type, '') <> 'access'"
+
+
+def _is_record(have: set[str]) -> str | None:
+    """SQL excluding the all-NULL row that ignore_errors leaves in place of an unreadable line."""
+    present = [f'"{c}" IS NOT NULL' for c in ("id", "text") if c in have]
+    return f"({' OR '.join(present)})" if present else None
 
 
 def cross_investigation_search(
@@ -112,6 +120,8 @@ def cross_investigation_search(
         params: list[Any] = []
         if "record_type" in have:
             conditions.append(_not_access_row())
+        if record := _is_record(have):
+            conditions.append(record)
 
         # A filter on a column no file has matches nothing, rather than raising.
         if min_confidence is not None:
@@ -212,7 +222,8 @@ def cross_investigation_stats(
         open_ = "COUNT(*) FILTER (WHERE resolution = 'open')" if "resolution" in have else "CAST(0 AS BIGINT)"
         resolved = ("COUNT(*) FILTER (WHERE resolution = 'resolved')" if "resolution" in have
                     else "CAST(0 AS BIGINT)")
-        where = f"WHERE {_not_access_row()}" if "record_type" in have else ""
+        filters = [f for f in (_not_access_row() if "record_type" in have else None, _is_record(have)) if f]
+        where = f"WHERE {' AND '.join(filters)}" if filters else ""
         # COUNT(DISTINCT filename) counts distinct investigation directories
         # because each investigation contributes exactly one findings.jsonl.
         sql = f"""
