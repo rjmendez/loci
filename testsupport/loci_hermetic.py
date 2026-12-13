@@ -66,6 +66,12 @@ _REMOVED = (
     "OLLAMA_URL",
     "OLLAMA_GEN_URL",
     "LOCI_OLLAMA_GEN_URL",
+    "LOCI_LITELLM_PROXY_URL",       # set = Loci sends its own model calls there
+    "LOCI_LITELLM_API_KEY",
+    "LOCI_LLM_LOCAL_MODELS",
+    "LOCI_LLM_MODEL_GEN",
+    "LOCI_LLM_MODEL_VERIFY",
+    "LOCI_LLM_MODEL_EMBED",
     "QDRANT_API_KEY",
     "QDRANT_KEY",
     "EMBED_API_KEY",

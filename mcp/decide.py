@@ -3,7 +3,7 @@
 A decision model (OpenThai-SystemOne, 0.8B) does not write text. Given a context and typed questions
 (``choice``: pick an option, ``noul``: yes/no, ``score``: a position on an ordered scale) it answers with
 probabilities over the options in one forward pass. Ollama 0.35+ serves that at ``/v1/systemone``; older
-servers can run the same GGUF through ``/api/chat``, which is what this module does. It reproduces
+servers can run the same GGUF through ``/v1/chat/completions``, which is what this module does. It reproduces
 ollama/ollama v0.35.1 ``decision/systemone.go``: one chat prompt per question holding the compact JSON of
 ``{"context", "schema"}`` (the schema of EVERY question, in order) plus ``Requested field: "<name>"``, scored
 on the next-token probabilities of the answer letters ``A``..``Z`` that label the options.
@@ -25,10 +25,11 @@ but it neither opens nor resets the breaker. Every fallback and breaker event is
 counters, so degraded operation is reported, not silent. Each limit is a module constant, overridable by the
 ``LOCI_DECIDE_*`` environment variables (read when ``Limits`` is built) or by constructing ``Limits`` with arguments.
 The model comes from the pool role ``decide`` (``LOCI_DECIDE_MODEL`` overrides), the card from the pool's
-``gpu`` key, the server from ``backends.ollama_gen_url()``. Calls are logged for the pool's outcome log.
+endpoint from ``llm_gateway.chat_target``. Calls are logged for the pool's outcome log.
 """
 from __future__ import annotations
 
+import functools
 import json
 import logging
 import math
@@ -327,6 +328,13 @@ def _resolve_model(model: str) -> str:
     if env:
         return env
     try:
+        import llm_gateway
+        proxied = llm_gateway.role_model(ROLE)
+        if proxied:
+            return proxied
+    except Exception as exc:
+        _LOG.debug("decide: proxy model skipped: %r", exc)
+    try:
         import model_pool
         return model_pool.pick(ROLE)
     except Exception as exc:
@@ -334,30 +342,16 @@ def _resolve_model(model: str) -> str:
         return ""
 
 
-def _resolve_base(base_url: str) -> str:
+def _resolve_target(base_url: str, model: str):
+    import llm_gateway
     if base_url:
-        return base_url.rstrip("/")
-    try:
-        import backends
-        return (backends.ollama_gen_url() or "").rstrip("/")
-    except Exception as exc:
-        _LOG.debug("decide: base url skipped: %r", exc)
-        return ""
+        return llm_gateway.Target(base_url.rstrip("/"), model)
+    return llm_gateway.chat_target(model)
 
 
-def _placement(model: str) -> dict:
-    try:
-        import model_pool
-        return model_pool.options_for(model)
-    except Exception:
-        return {}
-
-
-def _http_post(url: str, body: dict, timeout: float) -> dict:
-    import requests
-    r = requests.post(url, json=body, timeout=timeout)
-    r.raise_for_status()
-    return r.json()
+def _http_post(url: str, body: dict, timeout: float, api_key: str = "") -> dict:
+    import llm_gateway
+    return llm_gateway.litellm_client.post_json(url, body, api_key=api_key, timeout=timeout)
 
 
 def _record(model: str, ok: bool, started: float, prompt_chars: int) -> None:
@@ -417,24 +411,27 @@ def _ask(out: dict, compiled: dict, lim: Limits, tally: dict, model: str, base_u
     budget = timeout if timeout and timeout > 0 else lim.timeout
     deadline = lim.clock() + budget
     mdl = _resolve_model(model)
-    base = _resolve_base(base_url)
+    target = _resolve_target(base_url, mdl)
     if not mdl:
         out["error"] = f"no decision model: add a pool entry with roles = [\"{ROLE}\"] or set {MODEL_ENV}"
         return
-    if not base:
-        out["error"] = "no Ollama URL configured"
+    if not target.base:
+        out["error"] = "no LLM endpoint configured"
         return
     out["model"] = mdl
-    sender = post or _http_post
-    options = {"temperature": 0, "num_predict": 1, **_placement(mdl)}
+    import llm_gateway
+    sender = post or (functools.partial(_http_post, api_key=target.api_key) if target.api_key else _http_post)
+    url = llm_gateway.litellm_client.endpoint_url(target.base, "/v1/chat/completions")
     errors = []
     for f in compiled["fields"]:
         user = compiled["prompts"][f["name"]]
-        # think=False: without it this server renders a thinking-mode prompt (an open <think> tag), not the closed
-        # empty think block the model was trained on, and the letter probabilities fall five-fold.
-        body = {"model": mdl, "stream": False, "think": False, "keep_alive": keep_alive, "logprobs": True,
-                "top_logprobs": TOP_LOGPROBS, "options": options,
+        # reasoning_effort none (think=False): without it Ollama renders a thinking-mode prompt (an open <think> tag),
+        # not the closed empty think block the model was trained on, and the letter probabilities fall five-fold.
+        body = {"model": mdl, "stream": False, "reasoning_effort": "none", "keep_alive": keep_alive,
+                "logprobs": True, "top_logprobs": TOP_LOGPROBS, "temperature": 0, "max_tokens": 1,
                 "messages": [{"role": "user", "content": user}]}
+        if target.metadata:
+            body["metadata"] = target.metadata
         remaining = deadline - lim.clock()
         if remaining <= 0:
             tally["timed_out"] = True
@@ -443,10 +440,10 @@ def _ask(out: dict, compiled: dict, lim: Limits, tally: dict, model: str, base_u
             continue
         t0 = time.monotonic()
         try:
-            resp = sender(f"{base}/api/chat", body, remaining)
+            resp = sender(url, body, remaining)
             if lim.clock() > deadline:      # a late answer is not used: the budget is the contract
                 raise TimeoutError(f"answer arrived after the {budget:g}s call budget")
-            first = (resp.get("logprobs") or [{}])[0]
+            first = (((resp.get("choices") or [{}])[0].get("logprobs") or {}).get("content") or [{}])[0]
             tops = first.get("top_logprobs") or []
             lps = [float(e["logprob"]) for e in tops if isinstance(e, dict) and "logprob" in e]
             floor = min(lps) if len(tops) >= TOP_LOGPROBS and lps else None   # a short list means nothing was cut off

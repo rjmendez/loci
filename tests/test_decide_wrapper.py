@@ -47,11 +47,11 @@ GUARD = 10                               # seconds a blocked test thread waits b
 
 def _resp(letters):
     top = [{"token": k, "logprob": v} for k, v in letters.items()]
-    return {"message": {"content": ""}, "logprobs": [{"token": " ", "logprob": -3.0, "top_logprobs": top}]}
+    return {"choices": [{"logprobs": {"content": [{"token": " ", "logprob": -3.0, "top_logprobs": top}]}}]}
 
 
 YES = _resp({"A": -4.0, "B": -0.05})
-NO_LETTERS = {"message": {"content": ""}, "logprobs": [{"token": " ", "logprob": -3.0, "top_logprobs": []}]}
+NO_LETTERS = {"choices": [{"logprobs": {"content": [{"token": " ", "logprob": -3.0, "top_logprobs": []}]}}]}
 
 
 class Clock:
@@ -102,7 +102,6 @@ def _isolated(monkeypatch):
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setattr(D, "_LIMITS", D.Limits())
     monkeypatch.setattr(D, "_record", lambda *a, **k: None)         # the pool's outcome log is not under test
-    monkeypatch.setattr(D, "_placement", lambda model: {})
 
 
 # ------------------------------------------------------------------------------------------ the 5 s budget
@@ -438,5 +437,5 @@ def test_the_module_instance_serves_a_call_that_names_no_limits(monkeypatch):
     monkeypatch.setattr(D, "_LIMITS", limits)
     server = Server()
     res = D.decide(STATE, Q, model="m:1", base_url="http://ollama", post=server)
-    assert res["ok"] is True and server.calls == [("http://ollama/api/chat", 5.0)]
+    assert res["ok"] is True and server.calls == [("http://ollama/v1/chat/completions", 5.0)]
     assert D.stats()["calls"] == 1 and D.stats()["ok"] == 1

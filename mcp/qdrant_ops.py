@@ -19,6 +19,7 @@ import time
 from typing import Optional
 from urllib.parse import urlparse
 
+import llm_gateway
 from inv_store import _CONFIDENCE_RANK
 from retry_latch import RetryLatch
 
@@ -605,7 +606,7 @@ if not os.environ.get("QDRANT_URL"):
         "QDRANT_URL is not set — Qdrant semantic search disabled. "
         "Set QDRANT_URL in your .env to enable vector search."
     )
-if not _OLLAMA_BASE and not _EMBED_API_KEY:
+if not _OLLAMA_BASE and not _EMBED_API_KEY and not llm_gateway.proxy_url():
     logger.warning(
         "OLLAMA_BASE_URL and EMBED_API_KEY are both unset — embedding disabled. "
         "Set OLLAMA_BASE_URL for local Ollama or EMBED_API_KEY for a cloud provider."
@@ -623,41 +624,33 @@ def _embed_auth_headers() -> dict:
 
 
 def _embed(text: str, use_cache: bool = True) -> list[float] | None:
-    """Single-text embed via OpenAI-compat /v1/embeddings.
-    Works with Ollama (EMBED_API_KEY unset) and cloud providers (set EMBED_API_KEY).
+    """Single-text embed through llm_gateway: the proxy, else OLLAMA_BASE_URL's /v1
+    (Ollama with EMBED_API_KEY unset, or a cloud provider with it set).
 
     ``use_cache=False`` neither reads nor fills the in-process cache, so the result
     reflects the embedder right now (health probes; see ``_embed_uncached``)."""
     cached = _embed_cache.get(text) if use_cache else None
     if cached is not None:
         return cached
-    if not _OLLAMA_BASE:
+    target = llm_gateway.embed_target(_OLLAMA_BASE, _EMBED_MODEL, _embed_auth_headers())
+    if not target.base:
         return None
     open_now, remaining = _breaker_is_open("embed")
     if open_now:
         logger.warning("embed brownout active; skipping request for %.2fs", remaining)
         _health_note("embed", False)
         return None
-    if not _endpoint_ready(_OLLAMA_BASE):
-        logger.warning("embed readiness gate blocked request: endpoint unreachable (%s)", _OLLAMA_BASE)
+    if not _endpoint_ready(target.base):
+        alt = llm_gateway.fallback_target(target, "readiness probe failed")
+        if alt is not None and _endpoint_ready(alt.base):
+            target = alt
+    if not _endpoint_ready(target.base):
+        logger.warning("embed readiness gate blocked request: endpoint unreachable (%s)", target.base)
         _health_note("embed", False)
-        return None
-    try:
-        import requests as _req
-    except Exception as exc:
-        logger.warning("embed failed: requests unavailable (%s)", exc)
         return None
 
     def _one_attempt():
-        r = _req.post(
-            f"{_OLLAMA_BASE.rstrip('/')}/v1/embeddings",
-            json={"model": _EMBED_MODEL, "input": [text]},
-            headers=_embed_auth_headers(),
-            timeout=10,
-        )
-        r.raise_for_status()
-        data = r.json().get("data", [])
-        return list(data[0]["embedding"]) if data else None
+        return llm_gateway.embed(target, [text], timeout=10)[0]
 
     try:
         result = _query_points_with_retry(_one_attempt, attempts=_EMBED_RETRY_ATTEMPTS, op="embed")
@@ -1012,7 +1005,7 @@ def probe_collection(query_vec, client, name: str, limit: int = 3) -> dict:
     if our_dim is None:
         out["status"] = "error"
         out["detail"] = "no embedder — dense vector unavailable"
-        if _OLLAMA_BASE or _EMBED_API_KEY:
+        if _OLLAMA_BASE or _EMBED_API_KEY or llm_gateway.proxy_url():
             out["remediation"] = (
                 "The embedder (OLLAMA_BASE_URL / EMBED_API_KEY) is configured but returned "
                 "no vector: it is down, timing out, or the embed brownout breaker is open. "

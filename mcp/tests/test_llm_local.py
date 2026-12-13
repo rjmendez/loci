@@ -1,6 +1,6 @@
 """Tests for llm_local — the local (Ollama) generation primitive.
 
-No live Ollama: requests.post is monkeypatched with a fake response object. Covers the
+No live server: the HTTP transport is faked (_fake_openai). Covers the
 happy path, HTTP-error fail-open, JSON-format validation, and that keep_alive + format
 are actually placed in the posted payload.
 """
@@ -10,46 +10,15 @@ import os
 import sys
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
+sys.path.insert(0, os.path.dirname(__file__))
 
 import llm_local as L  # noqa: E402
-
-
-class _FakeResp:
-    """Minimal stand-in for a requests.Response."""
-
-    def __init__(self, payload, raise_exc=None):
-        self._payload = payload
-        self._raise = raise_exc
-
-    def raise_for_status(self):
-        if self._raise is not None:
-            raise self._raise
-
-    def json(self):
-        return self._payload
-
-
-def _install_post(monkeypatch, resp=None, exc=None, capture=None):
-    """Patch llm_local's `import requests` so requests.post returns `resp` / raises `exc`,
-    optionally recording the posted json into `capture`."""
-    import types
-
-    def fake_post(url, json=None, timeout=None):  # noqa: A002 - mirror requests' kwarg
-        if capture is not None:
-            capture["url"] = url
-            capture["json"] = json
-            capture["timeout"] = timeout
-        if exc is not None:
-            raise exc
-        return resp
-
-    fake_requests = types.SimpleNamespace(post=fake_post)
-    monkeypatch.setitem(sys.modules, "requests", fake_requests)
+from _fake_openai import FakeOpenAI, chat_reply  # noqa: E402
 
 
 def _ensure_base(monkeypatch):
     # generate() short-circuits when no base URL is configured; give it one.
-    monkeypatch.setattr(L, "_gen_env", lambda _v="http://fake-ollama:11434": _v)
+    monkeypatch.setenv("LOCI_OLLAMA_GEN_URL", "http://fake-ollama:11434")
 
 
 @pytest.fixture(autouse=True)
@@ -62,7 +31,7 @@ def _pin_gen_model(monkeypatch):
 
 def test_happy_path_ok_true(monkeypatch):
     _ensure_base(monkeypatch)
-    _install_post(monkeypatch, resp=_FakeResp({"response": "hello world"}))
+    FakeOpenAI(monkeypatch, chat_reply("hello world"))
     r = L.generate("say hi")
     assert r["ok"] is True
     assert r["text"] == "hello world"
@@ -71,16 +40,17 @@ def test_happy_path_ok_true(monkeypatch):
 
 def test_http_error_fails_open(monkeypatch):
     _ensure_base(monkeypatch)
-    _install_post(monkeypatch, resp=_FakeResp({}, raise_exc=RuntimeError("500 boom")))
+    FakeOpenAI(monkeypatch, 500)
     r = L.generate("say hi")
     assert r["ok"] is False
     assert r["text"] == ""
     assert r["model"] == "qwen2.5:3b"
+    assert "500: boom" in r["why"]
 
 
 def test_exception_never_raises(monkeypatch):
     _ensure_base(monkeypatch)
-    _install_post(monkeypatch, exc=TimeoutError("timed out"))
+    FakeOpenAI(monkeypatch, TimeoutError("timed out"))
     r = L.generate("say hi")  # must not raise
     assert r["ok"] is False
     assert r["text"] == ""
@@ -91,7 +61,7 @@ def test_exception_never_raises(monkeypatch):
 
 def test_json_fmt_invalid_body_not_ok(monkeypatch):
     _ensure_base(monkeypatch)
-    _install_post(monkeypatch, resp=_FakeResp({"response": "not-json {oops"}))
+    FakeOpenAI(monkeypatch, chat_reply("not-json {oops"))
     r = L.generate("give me json", fmt="json")
     assert r["ok"] is False          # body did not parse as JSON
     assert r["text"] == "not-json {oops"  # text preserved for debugging
@@ -99,7 +69,7 @@ def test_json_fmt_invalid_body_not_ok(monkeypatch):
 
 def test_json_fmt_valid_body_ok(monkeypatch):
     _ensure_base(monkeypatch)
-    _install_post(monkeypatch, resp=_FakeResp({"response": '{"a": 1}'}))
+    FakeOpenAI(monkeypatch, chat_reply('{"a": 1}'))
     r = L.generate("give me json", fmt="json")
     assert r["ok"] is True
     assert json.loads(r["text"]) == {"a": 1}
@@ -107,125 +77,69 @@ def test_json_fmt_valid_body_ok(monkeypatch):
 
 def test_payload_includes_keep_alive_and_format(monkeypatch):
     _ensure_base(monkeypatch)
-    cap = {}
-    _install_post(monkeypatch, resp=_FakeResp({"response": "{}"}), capture=cap)
+    fake = FakeOpenAI(monkeypatch, chat_reply("{}"))
     L.generate("p", fmt="json", max_tokens=99, temperature=0.5, keep_alive="1h")
-    body = cap["json"]
+    body = fake.calls[0]["body"]
     assert body["keep_alive"] == "1h"          # critical: model stays resident
-    assert body["format"] == "json"
-    assert body["stream"] is False
-    assert body["options"]["num_predict"] == 99
-    assert body["options"]["temperature"] == 0.5
-    assert cap["url"].endswith("/api/generate")
+    assert body["response_format"] == {"type": "json_object"}
+    assert body["max_tokens"] == 99
+    assert body["temperature"] == 0.5
+    assert fake.calls[0]["url"] == "http://fake-ollama:11434/v1/chat/completions"
 
 
 def test_payload_omits_format_when_not_json(monkeypatch):
     _ensure_base(monkeypatch)
-    cap = {}
-    _install_post(monkeypatch, resp=_FakeResp({"response": "hi"}), capture=cap)
+    fake = FakeOpenAI(monkeypatch, chat_reply("hi"))
     L.generate("p")
-    assert "format" not in cap["json"]
-    assert cap["json"]["keep_alive"] == "30m"  # default pin
+    assert "response_format" not in fake.calls[0]["body"]
+    assert fake.calls[0]["body"]["keep_alive"] == "30m"  # default pin
 
 
-def test_payload_includes_think_false_always(monkeypatch):
-    """think:false must be sent regardless of fmt -- production classify/compress/verify
-    calls all use fmt in different ways, and any of them can hit a thinking-capable model."""
+def test_thinking_is_off_unless_asked_for(monkeypatch):
+    """Production classify/compress/verify calls can all hit a thinking-capable model."""
     _ensure_base(monkeypatch)
-    cap = {}
-    _install_post(monkeypatch, resp=_FakeResp({"response": "hi"}), capture=cap)
+    fake = FakeOpenAI(monkeypatch, chat_reply("hi"))
     L.generate("p")
-    assert cap["json"]["think"] is False
+    L.generate("p", think=True)
+    assert fake.calls[0]["body"]["reasoning_effort"] == "none"
+    assert "reasoning_effort" not in fake.calls[1]["body"]
 
 
-def test_falls_back_to_thinking_field_when_response_empty(monkeypatch):
-    """Mirrors the ab_eval_local_model.py harness fix: a thinking-capable model can still
-    route its JSON answer into `thinking` even with think=False sent."""
+def test_falls_back_to_reasoning_field_when_content_empty(monkeypatch):
+    """A thinking-capable model can route its JSON answer into reasoning even with thinking off."""
     _ensure_base(monkeypatch)
-    _install_post(monkeypatch, resp=_FakeResp({"response": "", "thinking": '{"a": 1}'}))
+    FakeOpenAI(monkeypatch, chat_reply("", reasoning='{"a": 1}'))
     r = L.generate("give me json", fmt="json")
     assert r["ok"] is True
     assert json.loads(r["text"]) == {"a": 1}
 
 
-def test_prefers_response_over_thinking_when_both_present(monkeypatch):
+def test_prefers_content_over_reasoning_when_both_present(monkeypatch):
     _ensure_base(monkeypatch)
-    _install_post(monkeypatch, resp=_FakeResp({"response": '{"a": 2}', "thinking": "reasoning trace"}))
+    FakeOpenAI(monkeypatch, chat_reply('{"a": 2}', reasoning="reasoning trace"))
     r = L.generate("give me json", fmt="json")
     assert json.loads(r["text"]) == {"a": 2}
 
 
 def test_no_base_url_fails_open(monkeypatch):
-    """No endpoint at all -- which means stubbing the RESOLVER too.
-
-    This set only _OLLAMA and passed because _resolve_ollama() fell back to an
-    endpoint that happened to be incapable of generating. Once generation was
-    pointed at a host that works, the test failed -- correctly, because it had
-    been asserting "the resolved backend is broken", not "there is no backend".
-    """
-    monkeypatch.setattr(L, "_gen_env", lambda: "")
-    monkeypatch.setattr(L, "_resolve_ollama", lambda: "")
+    """No endpoint at all: no proxy and no Ollama URL."""
+    import backends
+    monkeypatch.setattr(backends, "ollama_gen_url", lambda: "")
+    fake = FakeOpenAI(monkeypatch, chat_reply("never"))
     r = L.generate("say hi")
     assert r["ok"] is False and r["text"] == ""
-    assert "no Ollama endpoint" in r["why"]
+    assert "no LLM endpoint" in r["why"]
+    assert fake.calls == []
 
 
-def test_embedding_model_config_is_replaced_by_local_generation_model(monkeypatch):
-    _ensure_base(monkeypatch)
-    import backends
-    monkeypatch.setattr(backends, "ollama_gen_model", lambda: "nomic-embed-text:latest")
-
-    import types
-    cap = {}
-
-    class _TagsResp:
-        def raise_for_status(self):
-            return None
-
-        def json(self):
-            return {"models": [{"name": "nomic-embed-text:latest"}, {"name": "qwen2.5:3b", "size": 2 * 10**9}]}
-
-    def fake_post(url, json=None, timeout=None):  # noqa: A002
-        cap["model"] = json.get("model")
-        return _FakeResp({"response": "hi"})
-
-    fake_requests = types.SimpleNamespace(get=lambda *a, **k: _TagsResp(), post=fake_post)
-    monkeypatch.setitem(sys.modules, "requests", fake_requests)
-
-    r = L.generate("say hi")
-    assert r["ok"] is True
-    assert r["model"] == "qwen2.5:3b"
-    assert cap["model"] == "qwen2.5:3b"
-
-
-def test_generate_retries_with_discovered_model_after_initial_model_failure(monkeypatch):
+def test_a_failing_model_is_not_swapped_for_another(monkeypatch):
     _ensure_base(monkeypatch)
     import backends
     monkeypatch.setattr(backends, "ollama_gen_model", lambda: "bad-model:1")
-
-    import types
-    calls = {"post": []}
-
-    class _TagsResp:
-        def raise_for_status(self):
-            return None
-
-        def json(self):
-            return {"models": [{"name": "nomic-embed-text:latest"}, {"name": "qwen2.5:3b", "size": 2 * 10**9}]}
-
-    def fake_post(url, json=None, timeout=None):  # noqa: A002
-        calls["post"].append(json.get("model"))
-        if len(calls["post"]) == 1:
-            raise RuntimeError("model not found")
-        return _FakeResp({"response": "ok"})
-
-    fake_requests = types.SimpleNamespace(get=lambda *a, **k: _TagsResp(), post=fake_post)
-    monkeypatch.setitem(sys.modules, "requests", fake_requests)
-
+    fake = FakeOpenAI(monkeypatch, 404, chat_reply("from a substitute"))
     r = L.generate("say hi")
-    assert r["ok"] is True
-    assert r["model"] == "qwen2.5:3b"
-    assert calls["post"] == ["bad-model:1", "qwen2.5:3b"]
+    assert r["ok"] is False and r["model"] == "bad-model:1"
+    assert [c["body"]["model"] for c in fake.calls] == ["bad-model:1"]
 
 
 def test_tmux_offload_policy_prioritizes_expensive_role(monkeypatch):
@@ -277,9 +191,7 @@ def test_tmux_offload_strict_mode_fails_closed_when_session_missing(monkeypatch)
 def test_timeout_kwarg_default_and_override(monkeypatch):
     """generate() posts with _TIMEOUT unless the caller passes its own deadline."""
     _ensure_base(monkeypatch)
-    cap = {}
-    _install_post(monkeypatch, resp=_FakeResp({"response": "hi"}), capture=cap)
+    fake = FakeOpenAI(monkeypatch, chat_reply("hi"))
     L.generate("say hi")
-    assert cap["timeout"] == L._TIMEOUT
     L.generate("say hi", timeout=7)
-    assert cap["timeout"] == 7.0
+    assert [c["timeout"] for c in fake.calls] == [L._TIMEOUT, 7.0]

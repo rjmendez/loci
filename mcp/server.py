@@ -8776,6 +8776,7 @@ def loci_health() -> str:
                          counts when it answers that GET with a 4xx
       ollama_gen_reachable: the generation endpoint (ollama_gen_url), same rule
       ollama_gen_model_present: (optional) the configured gen model is listed there
+      llm_proxy:         (only with [llm].url / LOCI_LITELLM_PROXY_URL) the LiteLLM proxy's status
       qdrant_reachable:  the resolved Qdrant endpoint answers GET /readyz
                          (each is a short TCP gate followed by a bounded HTTP request)
       embed_model:       configured embedding model
@@ -8875,6 +8876,18 @@ def loci_health() -> str:
                 out["model_pool"] = model_pool.summary()
         except Exception as exc:
             logger.debug("loci_health: model pool probe failed: %r", exc)
+        # With a proxy, generation goes there: probe it, and do not expect its group names among Ollama's tags.
+        try:
+            import llm_gateway
+            _proxy = llm_gateway.proxy_url()
+            if _proxy:
+                from loci.litellm_client import check_proxy_health
+                out["llm_proxy"] = check_proxy_health(_proxy, llm_gateway.proxy_key(), timeout=_HTTP_T)
+                explicit_backend["llm_proxy"] = True
+                if _gen_model in llm_gateway.local_models():
+                    _gen_model = ""
+        except Exception as exc:
+            logger.debug("loci_health: proxy probe failed: %r", exc)
         _tags = http_answers.get("ollama_gen_reachable")
         if (out.get("ollama_gen_reachable") and _gen_model and isinstance(_tags, dict)
                 and isinstance(_tags.get("models"), list)):
@@ -8904,6 +8917,8 @@ def loci_health() -> str:
                 failures.append(f"{label}: configured/enabled but unreachable")
             else:
                 optional_down.append(label)
+        if out.get("llm_proxy") and out["llm_proxy"].get("status") != "ok":
+            failures.append(f"llm_proxy: {out['llm_proxy'].get('status')}")
         if out.get("ladybug") == "latched":
             failures.append(
                 "ladybug: graph store latched (permanent init failure"
@@ -8948,9 +8963,9 @@ def loci_health() -> str:
         if main_state is not None:
             out["main_collection"] = main_state
         gen = None
-        if out.get("ollama_gen_reachable"):
+        if out.get("ollama_gen_reachable") and not (out.get("llm_proxy") or {}).get("reachable"):
             import backends
-            gen = _gen_residency(backends.ollama_gen_url(0.5), backends.ollama_gen_model())
+            gen = _gen_residency(backends.ollama_gen_url(0.5), backends.ollama_gen_tag())
             if gen is not None:
                 out["gen_residency"] = gen
         d10_errors = 0
@@ -11601,7 +11616,7 @@ def investigation_reason(
     if not (question or "").strip():
         return json.dumps({"error": "question is required."})
     if not _llm.llm_available():
-        return json.dumps({"error": "No LLM endpoint available. Set OLLAMA_BASE_URL "
+        return json.dumps({"error": "No LLM endpoint available. Set [llm].url, OLLAMA_BASE_URL "
                                     "or a provider key (ANTHROPIC_API_KEY / GITHUB_COPILOT_OAUTH_TOKEN)."})
 
     n = max(1, min(int(perspectives or 3), len(_REASON_MANDATES)))

@@ -5,7 +5,7 @@ Two defects an adversarial review of the tier census surfaced:
 1. call_llm had no model parameter. The model resolved from _llm_model(), a
    process-global, so all four memcheck consumers shared one — making any
    per-consumer routing unexpressible in the code it targeted. _call_ollama also
-   sent no options dict, so num_ctx and num_predict were unsettable.
+   sent no options dict (the OpenAI-compatible route has none to send).
 
 2. Ollama silently truncates a prompt that exceeds the LOADED context window and
    returns done_reason="stop" with no error. Observed: prompt_eval_count=4095
@@ -18,22 +18,24 @@ Two defects an adversarial review of the tier census surfaced:
 import unittest
 from unittest import mock
 
+import pytest
+
+import llm_gateway
 from memcheck import llm
+from _fake_openai import FakeOpenAI, chat_reply
 
 
 class PerCallModelAndOptionsTest(unittest.TestCase):
 
     def _capture(self, **kw):
-        seen = {}
-
-        def fake_post(url, payload, headers, timeout):
-            seen.update(payload)
-            return {"response": "ok", "prompt_eval_count": 999999}
-
-        with mock.patch.object(llm, "_post_json", side_effect=fake_post), \
-             mock.patch.object(llm, "_provider_order", return_value=["ollama"]):
-            llm.call_llm("hello", **kw)
-        return seen
+        with pytest.MonkeyPatch.context() as mp:
+            fake = FakeOpenAI(mp, chat_reply("ok"))
+            mp.setattr(llm_gateway, "proxy_url", lambda: "")
+            mp.setattr(llm, "_ollama_gen_base", lambda: "http://gen.invalid:1")
+            mp.setattr(llm, "_provider_order", lambda: ["ollama"])
+            assert llm.call_llm("hello", **kw) == "ok"
+        assert [c["url"] for c in fake.calls] == ["http://gen.invalid:1/v1/chat/completions"]
+        return fake.calls[0]["body"]
 
     def test_model_defaults_to_the_configured_one(self):
         with mock.patch.object(llm, "_llm_model", return_value="configured:7b"):
@@ -44,24 +46,20 @@ class PerCallModelAndOptionsTest(unittest.TestCase):
         with mock.patch.object(llm, "_llm_model", return_value="configured:7b"):
             self.assertEqual(self._capture(model="other:3b")["model"], "other:3b")
 
-    def test_options_reach_the_payload(self):
-        seen = self._capture(options={"num_ctx": 16384})
-        self.assertEqual(seen["options"], {"num_ctx": 16384})
-
-    def test_no_options_means_no_options_key(self):
-        """Sending an empty options dict would still force server-side defaults."""
-        self.assertNotIn("options", self._capture())
+    def test_no_native_ollama_options_are_sent(self):
+        self.assertNotIn("options", self._capture(model="other:3b"))
 
     def test_qwen_thinking_is_disabled_for_an_explicit_qwen_model(self):
         with mock.patch.object(llm, "_llm_model", return_value="llama:8b"):
-            self.assertIs(self._capture(model="qwen3:14b")["think"], False)
+            self.assertEqual(self._capture(model="qwen3:14b")["reasoning_effort"], "none")
+            self.assertNotIn("reasoning_effort", self._capture())
 
 
 class TruncationDetectionTest(unittest.TestCase):
 
     def _warn(self, prompt, evaluated):
         with mock.patch.object(llm, "_log") as log:
-            llm._warn_if_truncated(prompt, {"prompt_eval_count": evaluated}, "m")
+            llm._warn_if_truncated(prompt, evaluated, "m")
         return [c for c in log.warning.call_args_list]
 
     def test_a_truncated_prompt_warns(self):
@@ -80,12 +78,12 @@ class TruncationDetectionTest(unittest.TestCase):
 
     def test_a_missing_count_is_not_a_warning(self):
         with mock.patch.object(llm, "_log") as log:
-            llm._warn_if_truncated("x" * 24000, {}, "m")
+            llm._warn_if_truncated("x" * 24000, 0, "m")
         log.warning.assert_not_called()
 
     def test_a_garbage_count_does_not_raise(self):
         with mock.patch.object(llm, "_log") as log:
-            llm._warn_if_truncated("x" * 100, {"prompt_eval_count": "many"}, "m")
+            llm._warn_if_truncated("x" * 100, "many", "m")
         log.warning.assert_not_called()
 
 
@@ -98,8 +96,7 @@ class TruncationSignatureEdgesTest(unittest.TestCase):
 
     def _warn(self, prompt_chars, evaluated):
         with mock.patch.object(llm, "_log") as log:
-            llm._warn_if_truncated("x" * prompt_chars,
-                                   {"prompt_eval_count": evaluated}, "m")
+            llm._warn_if_truncated("x" * prompt_chars, evaluated, "m")
         return log.warning.call_args_list
 
     def test_a_short_prompt_that_merely_lands_near_a_window_does_not_warn(self):
