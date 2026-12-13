@@ -172,8 +172,12 @@ def _extract_entities(text: str) -> dict:
     out["urls"] = [u for u in _URL_RE.findall(text)]
     return out
 
+# The tool allowlist restricts a remote client, so a value the launcher exported must not be replaced by a .env file.
+_exported_tool_allowlist = os.environ.get("LOCI_MCP_TOOL_ALLOWLIST", "")
 load_dotenv(Path(__file__).resolve().parent.parent / ".env")
 load_dotenv(Path(__file__).resolve().parent / ".env", override=True)
+if _exported_tool_allowlist.strip():
+    os.environ["LOCI_MCP_TOOL_ALLOWLIST"] = _exported_tool_allowlist
 
 # The .env files above are two of the three places a backend endpoint lives; the third
 # is ~/.loci/backends.toml, kept outside the tree so the Qdrant key is not committable.
@@ -11961,6 +11965,9 @@ def memory_hints_resource(investigation_id: str) -> str:
     Fail-open: returns a JSON error payload on any exception rather than
     raising, so resource reads never crash the server.
     """
+    # The resource returns the same data as the memory_hints tool, so the tool allowlist covers it too.
+    if _tool_allowlist is not None and "memory_hints" not in _tool_allowlist:
+        return json.dumps({"error": "memory_hints is not in LOCI_MCP_TOOL_ALLOWLIST"})
     try:
         manifest = _load_manifest(investigation_id)
         if not manifest:
@@ -13503,6 +13510,45 @@ def policy_adherence_report(
         return json.dumps(report)
     except Exception as exc:
         return json.dumps({"error": str(exc)})
+
+
+# The allowlist in force, or None when every tool is served. Set once by main().
+_tool_allowlist: Optional[frozenset] = None
+
+
+def _apply_tool_allowlist() -> None:
+    """Serve only the tools named in ``LOCI_MCP_TOOL_ALLOWLIST`` (comma-separated), on every transport.
+
+    Unlisted tools are removed from the server, so they are neither listed nor callable. Unset or
+    empty serves everything. A value that names no tool, or names one that does not exist, stops
+    startup: an operator who asked for a restriction must not get the full surface, or a silently
+    smaller one, because of a typo.
+    """
+    global _tool_allowlist
+    raw = os.environ.get("LOCI_MCP_TOOL_ALLOWLIST", "")
+    if not raw.strip():
+        _tool_allowlist = None
+        return
+    allowed = frozenset(name.strip() for name in raw.split(",") if name.strip())
+    if not allowed:
+        raise SystemExit("refusing to start: LOCI_MCP_TOOL_ALLOWLIST is set but names no tool")
+    registered = {tool.name for tool in mcp._tool_manager.list_tools()}
+    unknown = sorted(allowed - registered)
+    if unknown:
+        raise SystemExit(f"refusing to start: LOCI_MCP_TOOL_ALLOWLIST names unknown tools: {', '.join(unknown)}")
+    if not hasattr(mcp, "remove_tool"):
+        raise SystemExit("refusing to start: this mcp SDK cannot remove tools; upgrade it or unset "
+                         "LOCI_MCP_TOOL_ALLOWLIST")
+    for name in sorted(registered - allowed):
+        mcp.remove_tool(name)
+    # offload_tool_loop calls tools itself, so it gets only the allowed ones too.
+    offload_loop.bind_tools({n: f for n, f in offload_loop._TOOLS.items() if n in allowed}, lambda: MEMORY_DIR)
+    _tool_allowlist = allowed
+    logger.info("LOCI_MCP_TOOL_ALLOWLIST: serving %d of %d tools", len(allowed), len(registered))
+
+
+# Applied at import, after the last registration, so launchers that skip main() (server.mcp.run(), `fastmcp run`) are limited too.
+_apply_tool_allowlist()
 
 
 def main() -> None:
