@@ -33,6 +33,70 @@ from typing import Optional
 
 _LOG = logging.getLogger("loci-mcp.llm_local")
 
+# LiteLLM integration: try to import litellm and patch the /api/generate flow to
+# route generation through the LiteLLM router instead of direct Ollama calls.
+_LITELLM_AVAILABLE = False
+_LITELLM_CLIENT = None
+try:
+    import litellm
+    _LOG.info("llm_local: litellm is available — generation Tier will be routed through LiteLLM (loci-local on qwen3:4b)")
+    _LITELLM_AVAILABLE = True
+    # Pin models and providers litellm sees
+    _LITELLM_TRACING = os.environ.get("LITELLM_TRACING", "").strip().lower() in {"1", "true", "yes", "on"}
+    if _LITELLM_TRACING:
+        import litellm.integrations.serverless_job_queue.lightbridge
+        litellm.set_openai_api_key("sk-none")  # Just to satisfy the client without auth
+except Exception as e:
+    _LOG.warning("llm_local: litellm import failed — falling back to direct Ollama calls: %r", e)
+
+
+def _try_litellm_generate(prompt: str,
+                          model: str = "",
+                          temperature: float = 0.2,
+                          max_tokens: int = 256,
+                          keep_alive: str = "30m") -> Optional[dict]:
+    """Attempt to send the generation request through the LiteLLM router.
+
+    If the model name is passed as "loci-local", LiteLLM will route it to the
+    configured local-LLM tier (currently qwen3:4b). If the model passed by the
+    caller is not a LiteLLM-provided name (e.g. "qwen2.5:3b"), we rename it
+    before calling; backends.ollama_gen_model() is expected to resolve to a
+    name that exists as a routing key in the LiteLLM config.
+
+    Returns a dict with text and ok only on success; fallback to direct Ollama
+    is handled by the caller.
+    """
+    if not _LITELLM_AVAILABLE:
+        return None
+
+    try:
+        # Map the model name to something LiteLLM recognizes. If the caller asks
+        # explicitly for "loci-local" we use that; otherwise we preserve their
+        # tag and let LiteLLM's resolved model_name path handle it.
+        litellm_model = model or "loci-local"
+
+        _LOG.info("llm_local: sending generation tier=litellm model=%s temperature=%s max_tokens=%s",
+                  litellm_model, temperature, max_tokens)
+
+        response = litellm.completions.create(
+            model=litellm_model,
+            messages=[{"role": "user", "content": prompt}],
+            temperature=temperature,
+            max_tokens=max_tokens,
+            extra_body={"keep_alive": keep_alive},
+        )
+
+        content = (response.choices[0].message.content or "") if response.choices else ""
+        return {
+            "text": content,
+            "ok": bool(content.strip()),
+            "model": litellm_model,
+            "tier": "litellm",
+        }
+    except Exception as exc:
+        _LOG.warning("llm_local: LiteLLM tier failed model=%s error=%r", model, exc)
+        return None
+
 # GENERATION vars only, read at CALL time: OLLAMA_BASE_URL is the EMBEDDING endpoint, and loci_groom.load_env() rewrites it after import.
 def _gen_env() -> str:
     return (os.environ.get("LOCI_OLLAMA_GEN_URL")
@@ -567,6 +631,16 @@ def _generate(prompt: str,
 
     try:
         import requests
+
+    # LiteLLM tier: try first, since the router's local tiers now call ranked models directly (loci-local on qwen3:4b)
+    if _LITELLM_AVAILABLE:
+        llm_result = _try_litellm_generate(
+            prompt, model=model, temperature=temperature,
+            max_tokens=max_tokens, keep_alive=keep_alive
+        )
+        if llm_result is not None and llm_result.get("ok"):
+            _LOG.info("llm_local generation tier=litellm model=%s", llm_result.get("model"))
+            return llm_result
         _LOG.info("llm_local request tier=ollama model=%s fmt=%s max_tokens=%s",
                   model, fmt or "", max_tokens)
         with _lease_inflight(model):
