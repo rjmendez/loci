@@ -51,7 +51,7 @@ def _source(glob: str) -> str:
     fields = ", ".join(f"json_extract_string(obj, '$.{f}') AS {f}" for f in _FIELDS)
     # The delimiter is a control byte that valid JSON cannot contain, so each line is one value. `obj` is the line
     # only when it parses: DuckDB may evaluate the fields before the filter, so they must never see a bad line.
-    lines = (f"read_csv('{glob}', columns={{'line': 'VARCHAR'}}, delim='\\x01', quote='', escape='', header=false, "
+    lines = (f"read_csv('{glob}', columns={{'line': 'VARCHAR'}}, delim='\x01', quote='', escape='', header=false, "
              "auto_detect=false, strict_mode=false, ignore_errors=true, max_line_size=33554432, filename=true)")
     parsed = f"(SELECT filename, CASE WHEN json_valid(line) THEN line END AS obj FROM {lines})"
     return f"(SELECT filename, {fields} FROM {parsed} WHERE json_type(obj) = 'OBJECT')"
@@ -63,8 +63,15 @@ def _is_no_files(exc: Exception) -> bool:
 
 
 # A finding's creation time as a naive UTC TIMESTAMP, from whichever field it has.
-_CREATED = ("COALESCE(TRY_CAST(created_at AS TIMESTAMP), epoch_ms(TRY_CAST(created_at_ts AS BIGINT) * 1000), "
-            "TRY_CAST(ts AS TIMESTAMP))")
+# Text timestamps go through TIMESTAMPTZ so an offset is applied, not dropped (needs _connect's UTC session).
+_CREATED = ("COALESCE(TRY_CAST(created_at AS TIMESTAMPTZ) AT TIME ZONE 'UTC', "
+            "epoch_ms(TRY_CAST(created_at_ts AS BIGINT) * 1000), TRY_CAST(ts AS TIMESTAMPTZ) AT TIME ZONE 'UTC')")
+
+
+def _connect() -> Any:
+    con = duckdb.connect(":memory:")
+    con.execute("SET TimeZone='UTC'")  # a time with no offset is UTC, not this machine's local time
+    return con
 
 
 def _not_access_row() -> str:
@@ -97,7 +104,7 @@ def cross_investigation_search(
     mdir = memory_dir or _get_memory_dir()
     glob = _findings_glob(mdir)
 
-    con = duckdb.connect(":memory:")
+    con = _connect()
     try:
         conditions: list[str] = [_not_access_row()]
         params: list[Any] = []
@@ -171,7 +178,7 @@ def cross_investigation_stats(
     mdir = memory_dir or _get_memory_dir()
     glob = _findings_glob(mdir)
 
-    con = duckdb.connect(":memory:")
+    con = _connect()
     try:
         # COUNT(DISTINCT filename) counts distinct investigation directories
         # because each investigation contributes exactly one findings.jsonl.
