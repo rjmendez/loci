@@ -156,6 +156,16 @@ def test_the_fallback_never_uses_an_ollama_cloud_tag(monkeypatch):
     assert [c["url"] for c in fake.calls] == [PROXY + "/v1/chat/completions"]
 
 
+@pytest.mark.parametrize("role", ["guardian", "redteam"])
+def test_a_safety_role_group_is_never_answered_by_the_generation_model(monkeypatch, tmp_path, role):
+    _proxy(monkeypatch)
+    _config(tmp_path, f'[llm]\nlocal_models = ["loci-local", "role-local"]\n[llm.models]\n{role} = "role-local"\n')
+    fake = FakeOpenAI(monkeypatch, _proxy_down(chat_reply("No")))
+    with pytest.raises(urllib.error.URLError, match="refused"):
+        G.chat(G.chat_target("role-local"), "p")
+    assert [c["url"] for c in fake.calls] == [PROXY + "/v1/chat/completions"]
+
+
 @pytest.mark.parametrize("model", ["medium-tier", "qwen2.5:3b"])
 def test_an_unlisted_model_with_no_ollama_url_sends_nothing(monkeypatch, model):
     _proxy(monkeypatch)

@@ -128,6 +128,10 @@ def chat_target(model: str, ollama_base: Union[str, Callable[[], str], None] = N
         return (ollama_base() if callable(ollama_base) else ollama_base) or ""
 
     def direct() -> Optional[Target]:
+        # A safety role's own group must not be answered by the generation model (see ollama_guardian_model).
+        own = {role_model("guardian"), role_model("redteam")} - {role_model("gen"), role_model("verify")}
+        if model in own:
+            return None
         # A local Ollama tag only: an Ollama "cloud" tag would send the prompt off the machine.
         url, tag = base(), backends.ollama_gen_tag()
         return Target(url, tag) if url and tag and "cloud" not in tag.lower() else None
