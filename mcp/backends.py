@@ -380,7 +380,13 @@ def ollama_gen_model() -> str:
     env = os.environ.get("LOCI_OLLAMA_GEN_MODEL")
     if env:
         return env
-    return _proxy_model("gen") or _pool_pick("gen") or _first_non_embedding_local() or ONE_GPU_FALLBACK_MODEL
+    return _proxy_model("gen") or ollama_gen_tag()
+
+
+def ollama_gen_tag() -> str:
+    """``ollama_gen_model()`` without the proxy: a tag Ollama itself serves, for callers that speak to Ollama."""
+    return (os.environ.get("LOCI_OLLAMA_GEN_MODEL") or _pool_pick("gen") or _first_non_embedding_local()
+            or ONE_GPU_FALLBACK_MODEL)
 
 
 def ollama_verify_model() -> str:

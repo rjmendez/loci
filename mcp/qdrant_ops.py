@@ -641,6 +641,10 @@ def _embed(text: str, use_cache: bool = True) -> list[float] | None:
         _health_note("embed", False)
         return None
     if not _endpoint_ready(target.base):
+        alt = llm_gateway.fallback_target(target, "readiness probe failed")
+        if alt is not None and _endpoint_ready(alt.base):
+            target = alt
+    if not _endpoint_ready(target.base):
         logger.warning("embed readiness gate blocked request: endpoint unreachable (%s)", target.base)
         _health_note("embed", False)
         return None

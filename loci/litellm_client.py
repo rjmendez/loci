@@ -52,6 +52,16 @@ def post_json(url: str, body: Dict[str, Any], *, api_key: Optional[str] = None, 
         raise LLMHTTPError(e.code, e.read().decode("utf-8", errors="replace")) from e
 
 
+def get_json(url: str, *, api_key: Optional[str] = None, timeout: float = 5.0) -> Dict[str, Any]:
+    """GET a JSON object. ``api_key=None`` means the proxy key; ``""`` sends none."""
+    key = LITELLM_API_KEY if api_key is None else api_key
+    hdrs = {"x-loci-client": CLIENT_NAME}
+    if key:
+        hdrs["Authorization"] = f"Bearer {key}"
+    with urllib.request.urlopen(urllib.request.Request(url, headers=hdrs), timeout=timeout) as resp:
+        return json.loads(resp.read().decode("utf-8"))
+
+
 def create_embeddings(model: str, inputs: List[str], *, base_url: Optional[str] = None, api_key: Optional[str] = None,
                       timeout: Optional[float] = None, metadata: Optional[Dict[str, Any]] = None,
                       headers: Optional[Dict[str, str]] = None) -> List[List[float]]:

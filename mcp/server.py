@@ -8965,7 +8965,7 @@ def loci_health() -> str:
         gen = None
         if out.get("ollama_gen_reachable") and not (out.get("llm_proxy") or {}).get("reachable"):
             import backends
-            gen = _gen_residency(backends.ollama_gen_url(0.5), backends.ollama_gen_model())
+            gen = _gen_residency(backends.ollama_gen_url(0.5), backends.ollama_gen_tag())
             if gen is not None:
                 out["gen_residency"] = gen
         d10_errors = 0

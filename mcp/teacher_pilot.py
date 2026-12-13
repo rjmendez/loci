@@ -223,6 +223,8 @@ def _local_judge() -> Tuple[Callable[[str], str], str]:
     model = (os.environ.get("LOCI_PILOT_JUDGE_MODEL") or llm_gateway.role_model("verify")
              or model_pool.rank_role("verify").candidates[0].name)
     target = llm_gateway.chat_target(model)
+    if not target.base:
+        raise RuntimeError(f"no LLM endpoint for judge model {model!r}: no proxy route and no Ollama URL")
 
     def call(prompt: str) -> str:
         try:

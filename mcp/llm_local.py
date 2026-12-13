@@ -427,9 +427,10 @@ def _generate(prompt: str,
         with _lease_inflight(model):
             # keep_alive pins the model resident [substrate]. think=False keeps the whole answer in the content; a
             # model that still answers only in its reasoning field is recovered by the client.
-            text = llm_gateway.chat(target, prompt, max_tokens=max_tokens, temperature=temperature,
-                                    timeout=attempt_timeout(), json_mode=fmt == "json",
-                                    think=bool(think), keep_alive=keep_alive).content
+            response = llm_gateway.chat(target, prompt, max_tokens=max_tokens, temperature=temperature,
+                                        timeout=attempt_timeout(), json_mode=fmt == "json",
+                                        think=bool(think), keep_alive=keep_alive)
+            text, model = response.content, response.raw.get("loci_fallback_model", model)
     except Exception as exc:
         _LOG.warning("llm_local local call failed model=%s error=%s", model, exc)
         why = f"llm {type(exc).__name__}: {exc}"

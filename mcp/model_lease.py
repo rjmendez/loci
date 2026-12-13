@@ -79,8 +79,17 @@ def inflight(model: str):
 
 
 def inflight_models() -> set[str]:
+    """Models in use, a proxy group expanded to the Ollama tags behind it (what ``/api/ps`` reports)."""
     with _lock:
-        return set(_inflight)
+        names = set(_inflight)
+    try:
+        import llm_gateway
+        for name in list(names):
+            names |= llm_gateway.backing_tags(name)
+    except Exception as exc:
+        logger.warning("model_lease: proxy tags unavailable, protecting every model: %r", exc)
+        names.add("*")
+    return names
 
 
 # --------------------------------------------------------------------------------- types
@@ -139,7 +148,7 @@ def plan(resident: list[dict], need_gb: float, priority: str, pool_entries: list
         if entry is not None and (entry.pinned or not entry.evictable):
             out.protected.append((name, "pinned"))
             continue
-        if name in busy:
+        if name in busy or "*" in busy:
             out.protected.append((name, "in use by a Loci call"))
             continue
         roles = primary_for.get(name, [])
