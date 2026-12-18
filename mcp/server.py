@@ -10951,9 +10951,12 @@ def memory_consolidate(dry_run: bool = False) -> str:
     import json as _json
     causal_edges_inferred = 0
     min_findings_for_causal = 3
-    import consolidation_cap as _cc_busy
+    # Bound inside the try, so a failed import is a status:error payload; until
+    # then `except ()` matches nothing.
+    _busy: "type[BaseException] | tuple" = ()
     try:
         import consolidation_cap as _cc
+        _busy = _cc.ConsolidationBusy
         _cc.max_items_per_summary()  # a bad cap/passes/budget fails before anything runs
         _cc.max_passes()
         _cc.time_budget_s()
@@ -11057,9 +11060,9 @@ def memory_consolidate(dry_run: bool = False) -> str:
                 logger.debug("memory_consolidate slow-neuromod update failed (fail-open): %r", exc)
 
         return _json.dumps(payload)
-    except _cc_busy.ConsolidationBusy as e:
+    except _busy as e:
         # Another run holds the lock: nothing ran, say so instead of waiting.
-        return _json.dumps({"status": "busy", "error": str(e),
+        return _json.dumps({"status": "busy", "error": str(e), "dry_run": dry_run,
                             "causal_edges_inferred": causal_edges_inferred})
     except Exception as e:
         try:

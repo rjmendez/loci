@@ -85,8 +85,10 @@ def lock_timeout_s(env: Mapping[str, str] = os.environ) -> float:
         value = float(raw.strip())
     except ValueError:
         value = -1.0
-    if not 0 <= value < float("inf"):
-        raise CapConfigError(f"{LOCK_TIMEOUT_ENV} must be a number >= 0, got {raw!r}")
+    # Lock.acquire(timeout=) raises OverflowError past threading.TIMEOUT_MAX.
+    if not 0 <= value <= threading.TIMEOUT_MAX:
+        raise CapConfigError(f"{LOCK_TIMEOUT_ENV} must be a number >= 0 and <= "
+                             f"{threading.TIMEOUT_MAX:g}, got {raw!r}")
     return value
 
 

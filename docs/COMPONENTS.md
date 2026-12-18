@@ -602,7 +602,8 @@ Per-job gate (`--job <name>`, `--count eligible|new`): for consolidation, prints
 when consolidatable working_memory (what a sleep pass would take) grew in a bank from
 `scripts/mnemosyne_banks.py`, or stayed pending past a cooldown after its last fire; for
 the summarizer, when rows of any age appear above its `MAX(rowid)` watermark. Both exclude
-`session-summary` rows. A WARNING when a bank cannot be read, nothing when idle. Wrapped by `mnemosyne_gate_consolidation.py` and
+`session-summary` rows. A WARNING when a bank cannot be read, another when its gate state
+cannot be written, nothing when idle. Wrapped by `mnemosyne_gate_consolidation.py` and
 `mnemosyne_gate_session_summarizer.py` for the two declared agent jobs, both every 20m.
 Neither job has run.
 

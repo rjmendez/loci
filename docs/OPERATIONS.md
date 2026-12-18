@@ -468,7 +468,11 @@ watermark (`<bank>.rowid`) and fires on rows above it not written by itself, any
 it fires on the rows written since its last look instead of waiting ~84 h for them to
 pass the sleep cutoff, and trims or source rewrites cannot mask new rows (the first run
 after upgrading from `<bank>.count` starts the watermark silently). A state file that
-cannot be written reports that bank as a WARNING; bad `MNEMOSYNE_GATE_REFIRE_*` values
+cannot be written gets its own line, "WARNING: gate state could not be written for
+<bank> (...)", and that bank's growth is reported again once it is writable; the
+summarizer also keeps `<bank>.topid` (the id at the watermark) so a reused top rowid
+is still counted (only a single one: when several top rows are deleted and rewritten,
+rows landing below the watermark are missed; none is kept when the top id is NULL); bad `MNEMOSYNE_GATE_REFIRE_*` values
 fall back to the defaults with a note on stderr. Every observed
 count is stored, so a drop resets the baseline. Bank names and
 paths come from `scripts/mnemosyne_banks.py`, the same list `mnemosyne_sleep_all.sh`
