@@ -6,9 +6,17 @@
 
 export MNEMOSYNE_LLM_BASE_URL="http://localhost:11434/v1"
 export MNEMOSYNE_LLM_MODEL="${MNEMOSYNE_LLM_MODEL:-llama3.2:latest}"
-MNEM="$HOME/.hermes/hermes-agent/venv/bin/mnemosyne"
+# The CLI that used to live in the Hermes venv is gone on the reference host;
+# name it with MNEMOSYNE_CLI. On Windows the scheduled consolidation runner
+# (mnemosyne_consolidate_scheduled.py) replaces this script.
+MNEM="${MNEMOSYNE_CLI:-$HOME/.hermes/hermes-agent/venv/bin/mnemosyne}"
 PY="${LOCI_PY:-python3}"
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+
+if [ ! -x "$MNEM" ]; then
+    echo "mnemosyne_sleep_all: mnemosyne CLI not found or not executable: $MNEM (set MNEMOSYNE_CLI)" >&2
+    exit 1
+fi
 
 bank_list=$(MNEMOSYNE_DATA_ROOT="${MNEMOSYNE_DATA_ROOT:-$HOME/.hermes/mnemosyne/data}" \
     "$PY" "$HERE/mnemosyne_banks.py" --paths) || {

@@ -1,15 +1,21 @@
 """scripts/mnemosyne_activity_check.py — the gate in front of the 20-minute memory jobs.
 
-Contract: print a line when a bank's working_memory grew since *this job's* last
-look, print a WARNING when a bank that should be readable is not, and print
-nothing when idle (the cron agent reads silence as "nothing to do").
+Contract: print a line when a bank's *consolidatable* working memory grew since
+*this job's* last look, print a WARNING when a bank that should be readable is
+not, and print nothing when idle (the cron agent reads silence as "nothing to do").
 
-Two defects these tests pin:
+Defects these tests pin:
 
-* The stored count was only written when the count grew. After the 30-minute
-  ``mnemosyne-sleep-cli`` job drained working memory, the count stayed below the
-  stored mark and the gate never fired again. The gate now records every count
-  it observes, so a drain resets the baseline.
+* The stored count was only written when the count grew, so once the count
+  fell below the stored mark the gate never fired again. The gate now records
+  every count it observes.
+* Sleep never deletes working memory: it stamps ``consolidated_at``. A total
+  row count only rises, so the gate counts what a sleep pass would consolidate
+  (unconsolidated, unpinned, unsuperseded, older than the sleep cutoff), which
+  drops when a sleep ran. The fixtures model a sleep by stamping
+  ``consolidated_at``, never by deleting rows.
+* Rows the summarizer writes itself (source ``session-summary``) are not
+  counted, so the jobs do not re-fire on their own output.
 * ``mnemosyne-consolidation`` and ``mnemosyne-session-summarizer`` shared one
   state file, so whichever ran first consumed the growth and the other stayed
   silent. Each job now has its own state directory.
@@ -31,6 +37,7 @@ import shutil
 import sqlite3
 import subprocess
 import sys
+from datetime import datetime, timedelta, timezone
 
 import pytest
 
@@ -43,6 +50,11 @@ import mnemosyne_banks as banks  # noqa: E402
 
 JOB_A = "mnemosyne-consolidation"
 JOB_B = "mnemosyne-session-summarizer"
+OLD = "2026-12-01T00:00:00"          # well before any sleep cutoff
+
+
+def _recent() -> str:
+    return (datetime.now(timezone.utc) - timedelta(hours=1)).replace(tzinfo=None).isoformat()
 
 
 @pytest.fixture
@@ -55,16 +67,33 @@ def env(tmp_path, monkeypatch):
     return data, state
 
 
-def _set_rows(data: pathlib.Path, bank: str, rows: int) -> None:
-    """Create/replace the bank DB so working_memory holds exactly `rows` rows."""
+def _db(data: pathlib.Path, bank: str) -> pathlib.Path:
     rel = dict(banks.BANKS)[bank]
-    db = data / rel / "mnemosyne.db"
+    return (data if rel == "." else data / rel) / "mnemosyne.db"
+
+
+def _add(data, bank, n, *, ts=OLD, source="loci-mcp", pinned=0, superseded=None,
+         consolidated=None, prefix="r"):
+    db = _db(data, bank)
     db.parent.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(db)
-    conn.execute("CREATE TABLE IF NOT EXISTS working_memory (id INTEGER PRIMARY KEY)")
-    conn.execute("DELETE FROM working_memory")
-    conn.executemany("INSERT INTO working_memory (id) VALUES (?)",
-                     [(i,) for i in range(rows)])
+    conn.execute("CREATE TABLE IF NOT EXISTS working_memory (id TEXT PRIMARY KEY, content TEXT, "
+                 "source TEXT, timestamp TEXT, consolidated_at TEXT, pinned INTEGER, "
+                 "superseded_by TEXT)")
+    start = conn.execute("SELECT COUNT(*) FROM working_memory").fetchone()[0]
+    conn.executemany(
+        "INSERT INTO working_memory VALUES (?,?,?,?,?,?,?)",
+        [(f"{prefix}{start + i}", "c", source, ts, consolidated, pinned, superseded)
+         for i in range(n)])
+    conn.commit()
+    conn.close()
+
+
+def _sleep_consolidates(data, bank, n):
+    """What a sleep pass does: stamp consolidated_at on the n oldest eligible rows."""
+    conn = sqlite3.connect(_db(data, bank))
+    conn.execute("UPDATE working_memory SET consolidated_at = '2026-12-17T00:00:00' WHERE id IN "
+                 "(SELECT id FROM working_memory WHERE consolidated_at IS NULL LIMIT ?)", (n,))
     conn.commit()
     conn.close()
 
@@ -77,41 +106,107 @@ def run_gate(job: str) -> str:
     return out.getvalue()
 
 
-# ── drain resets the baseline ────────────────────────────────────────────────
+def grew(detail: str, names: str) -> str:
+    return (f"consolidatable working_memory grew: {detail}. "
+            f"Run mnemosyne_sleep now for bank(s): {names}.\n")
 
-def test_growth_after_a_drain_fires(env):
-    """10 rows -> sleep drains to 2 -> 5 rows. The old gate kept 10 as the mark
-    and never fired again; the new one fires on 2->5."""
+
+# ── what is counted ──────────────────────────────────────────────────────────
+
+def test_only_rows_a_sleep_would_consolidate_are_counted(env):
     data, _ = env
-    _set_rows(data, "default", 10)
-    assert run_gate(JOB_A) == (
-        "working_memory grew: default: 0->10 (+10). "
-        "Run mnemosyne_sleep now for bank(s): default.\n")
+    _add(data, "default", 4)                                  # eligible
+    _add(data, "default", 3, ts=_recent(), prefix="new")      # younger than the cutoff
+    _add(data, "default", 2, consolidated="2026-12-02", prefix="done")
+    _add(data, "default", 2, pinned=1, prefix="pin")
+    _add(data, "default", 1, superseded="x", prefix="sup")
+    _add(data, "default", 5, source="session-summary", prefix="sum")
+    _add(data, "default", 1, ts="not a date", prefix="bad")
+    assert gate.eligible_count("default") == (4, None)
 
-    _set_rows(data, "default", 2)          # mnemosyne-sleep-cli drained it
-    assert run_gate(JOB_A) == ""            # a drain is not growth
 
-    _set_rows(data, "default", 5)
-    assert run_gate(JOB_A) == (
-        "working_memory grew: default: 2->5 (+3). "
-        "Run mnemosyne_sleep now for bank(s): default.\n")
+def test_each_eligible_row_kind_is_counted_when_eligible(env):
+    """Positive twin: the same kinds, all made eligible, are all counted."""
+    data, _ = env
+    _add(data, "default", 4)
+    _add(data, "default", 3, prefix="new")
+    _add(data, "default", 2, prefix="done")
+    _add(data, "default", 2, prefix="pin")
+    _add(data, "default", 1, prefix="sup")
+    _add(data, "default", 5, source="loci-mcp", prefix="sum")
+    _add(data, "default", 1, ts="2026-12-01 00:00:00", prefix="bad")
+    assert gate.eligible_count("default") == (18, None)
+
+
+def test_fallback_rules_match_the_installed_library():
+    beam = pytest.importorskip("mnemosyne.core.beam")
+    assert gate.FALLBACK_SQL_CHRONO_TS == beam._SQL_CHRONO_TS
+    assert gate.FALLBACK_SQL_PLACEABLE_TS == beam._SQL_PLACEABLE_TS
+    assert gate.sleep_rules()["source"] == "mnemosyne"
+
+
+def test_sleep_cutoff_is_half_the_ttl_in_naive_utc():
+    now = datetime(2026, 12, 17, 12, 0, tzinfo=timezone.utc)
+    assert gate.sleep_cutoff(now, 168) == "2026-12-14 00:00:00"
+    assert gate.sleep_cutoff(now.astimezone(timezone(timedelta(hours=-5))), 168) == "2026-12-14 00:00:00"
+
+
+def test_db_path_with_uri_special_characters_is_read(tmp_path, monkeypatch):
+    data = tmp_path / "odd dir #1 %20"
+    data.mkdir()
+    monkeypatch.setenv("MNEMOSYNE_DATA_ROOT", str(data))
+    _add(data, "default", 2)
+    assert gate.eligible_count("default") == (2, None)
+
+
+# ── a sleep resets the baseline ──────────────────────────────────────────────
+
+def test_growth_after_a_sleep_fires(env):
+    """10 eligible -> a sleep consolidates 8 (rows stay, stamped) -> 3 more.
+    The old gate kept 10 as the mark and never fired again; this fires 2->5."""
+    data, _ = env
+    _add(data, "default", 10)
+    assert run_gate(JOB_A) == grew("default: 0->10 (+10)", "default")
+
+    _sleep_consolidates(data, "default", 8)
+    assert run_gate(JOB_A) == ""            # a sleep is not growth
+
+    _add(data, "default", 3, prefix="later")
+    assert run_gate(JOB_A) == grew("default: 2->5 (+3)", "default")
 
 
 def test_unchanged_count_is_silent_and_state_holds_the_count(env):
     data, state = env
-    _set_rows(data, "default", 7)
-    assert run_gate(JOB_A) != ""
+    _add(data, "default", 7)
+    assert run_gate(JOB_A) == grew("default: 0->7 (+7)", "default")
     assert run_gate(JOB_A) == ""
     assert (state / JOB_A / "default.count").read_text() == "7"
 
 
-def test_drain_rewrites_the_stored_count(env):
+def test_a_sleep_rewrites_the_stored_count(env):
     data, state = env
-    _set_rows(data, "default", 40)
+    _add(data, "default", 40)
     run_gate(JOB_A)
-    _set_rows(data, "default", 3)
+    _sleep_consolidates(data, "default", 37)
     run_gate(JOB_A)
     assert (state / JOB_A / "default.count").read_text() == "3"
+
+
+def test_the_summarizers_own_writes_do_not_refire_the_gate(env):
+    data, _ = env
+    _add(data, "default", 6)
+    assert run_gate(JOB_B) == grew("default: 0->6 (+6)", "default")
+    _add(data, "default", 4, source="session-summary", prefix="sum")
+    assert run_gate(JOB_B) == ""
+
+
+def test_other_new_rows_do_refire_the_gate(env):
+    """Positive twin of the above: the same 4 rows from another source fire."""
+    data, _ = env
+    _add(data, "default", 6)
+    run_gate(JOB_B)
+    _add(data, "default", 4, source="loci-mcp", prefix="more")
+    assert run_gate(JOB_B) == grew("default: 6->10 (+4)", "default")
 
 
 # ── one state per job ────────────────────────────────────────────────────────
@@ -119,9 +214,8 @@ def test_drain_rewrites_the_stored_count(env):
 def test_two_jobs_do_not_share_state(env):
     """Job A consuming growth must not hide it from job B."""
     data, state = env
-    _set_rows(data, "default", 12)
-    expected = ("working_memory grew: default: 0->12 (+12). "
-                "Run mnemosyne_sleep now for bank(s): default.\n")
+    _add(data, "default", 12)
+    expected = grew("default: 0->12 (+12)", "default")
     assert run_gate(JOB_A) == expected
     assert run_gate(JOB_B) == expected
     assert run_gate(JOB_A) == ""
@@ -143,7 +237,7 @@ def test_job_name_cannot_leave_the_state_dir(env, bad):
 
 def test_valid_job_name_is_accepted(env):
     data, state = env
-    _set_rows(data, "default", 1)
+    _add(data, "default", 1)
     run_gate("job_1.x-y")
     assert (state / "job_1.x-y" / "default.count").read_text() == "1"
 
@@ -152,13 +246,12 @@ def test_valid_job_name_is_accepted(env):
 
 def test_growth_in_two_banks_names_both_in_config_order(env):
     data, _ = env
-    _set_rows(data, "default", 4)
-    _set_rows(data, "deep_think", 9)
-    _set_rows(data, "dama-gotchi", 6)
-    assert run_gate(JOB_A) == (
-        "working_memory grew: default: 0->4 (+4), dama-gotchi: 0->6 (+6), "
-        "deep_think: 0->9 (+9). "
-        "Run mnemosyne_sleep now for bank(s): default, dama-gotchi, deep_think.\n")
+    _add(data, "default", 4)
+    _add(data, "deep_think", 9)
+    _add(data, "dama-gotchi", 6)
+    assert run_gate(JOB_A) == grew(
+        "default: 0->4 (+4), dama-gotchi: 0->6 (+6), deep_think: 0->9 (+9)",
+        "default, dama-gotchi, deep_think")
 
 
 def test_missing_default_bank_warns_instead_of_reading_idle(env):
@@ -172,7 +265,7 @@ def test_optional_bank_never_seen_is_silent(env):
     """dama-gotchi/deep_think are optional (the sleep script skips them when
     absent). Never having existed on this host is not a fault."""
     data, _ = env
-    _set_rows(data, "default", 0)
+    _add(data, "default", 0)
     assert run_gate(JOB_A) == ""
 
 
@@ -180,8 +273,8 @@ def test_optional_bank_that_disappears_warns(env):
     """Positive twin of the above: once seen, a vanished bank DB means the bank
     moved, not that it is empty."""
     data, _ = env
-    _set_rows(data, "default", 0)
-    _set_rows(data, "dama-gotchi", 3)
+    _add(data, "default", 0)
+    _add(data, "dama-gotchi", 3)
     run_gate(JOB_A)
     (data / "banks" / "dama-gotchi" / "mnemosyne.db").unlink()
     out = run_gate(JOB_A)
@@ -193,10 +286,9 @@ def test_optional_bank_that_disappears_warns(env):
 
 def test_dead_probe_does_not_suppress_other_bank_growth(env):
     data, _ = env
-    _set_rows(data, "dama-gotchi", 8)
+    _add(data, "dama-gotchi", 8)
     out = run_gate(JOB_A)
-    assert out.splitlines()[0] == ("working_memory grew: dama-gotchi: 0->8 (+8). "
-                                  "Run mnemosyne_sleep now for bank(s): dama-gotchi.")
+    assert out.splitlines()[0] + "\n" == grew("dama-gotchi: 0->8 (+8)", "dama-gotchi")
     assert out.splitlines()[1].startswith("WARNING: working_memory could not be read for default")
 
 
@@ -209,6 +301,17 @@ def test_unreadable_db_warns(env):
     assert "query failed" in out
 
 
+def test_old_schema_without_consolidation_columns_warns(env):
+    data, _ = env
+    conn = sqlite3.connect(data / "mnemosyne.db")
+    conn.execute("CREATE TABLE working_memory (id INTEGER PRIMARY KEY)")
+    conn.commit()
+    conn.close()
+    out = run_gate(JOB_A)
+    assert out.startswith("WARNING: working_memory could not be read for default (")
+    assert "no such column" in out
+
+
 # ── wrappers and the jobs file ───────────────────────────────────────────────
 
 @pytest.mark.parametrize("wrapper,job", [
@@ -217,13 +320,12 @@ def test_unreadable_db_warns(env):
 ])
 def test_wrapper_uses_its_own_job_state(env, wrapper, job):
     data, state = env
-    _set_rows(data, "default", 5)
+    _add(data, "default", 5)
     proc = subprocess.run([sys.executable, str(SCRIPTS / wrapper)],
                           capture_output=True, text=True, timeout=60,
                           env=dict(os.environ))
     assert proc.returncode == 0, proc.stderr
-    assert proc.stdout == ("working_memory grew: default: 0->5 (+5). "
-                           "Run mnemosyne_sleep now for bank(s): default.\n")
+    assert proc.stdout == grew("default: 0->5 (+5)", "default")
     assert [p.name for p in state.iterdir()] == [job]
 
 
@@ -293,3 +395,39 @@ def test_bank_paths_cli_lists_every_bank_in_order(tmp_path, monkeypatch):
         f"dama-gotchi\t{tmp_path / 'banks' / 'dama-gotchi'}",
         f"deep_think\t{tmp_path / 'banks' / 'deep_think'}",
     ]
+
+
+@pytest.mark.skipif(BASH is None, reason="needs bash")
+def test_sleep_script_fails_loudly_when_the_cli_is_missing(tmp_path):
+    home = tmp_path / "home"
+    d = home / ".hermes/mnemosyne/data"
+    d.mkdir(parents=True)
+    (d / "mnemosyne.db").write_bytes(b"")
+    env = dict(os.environ, HOME=home.as_posix(), LOCI_PY=pathlib.Path(sys.executable).as_posix())
+    env.pop("MNEMOSYNE_DATA_ROOT", None)
+    env.pop("MNEMOSYNE_CLI", None)
+    proc = subprocess.run([BASH, (SCRIPTS / "mnemosyne_sleep_all.sh").as_posix()],
+                          capture_output=True, text=True, timeout=60, env=env)
+    assert proc.returncode == 1
+    assert proc.stdout == ""
+    assert proc.stderr.startswith("mnemosyne_sleep_all: mnemosyne CLI not found or not executable: ")
+
+
+@pytest.mark.skipif(BASH is None, reason="needs bash")
+def test_sleep_script_uses_the_cli_named_by_env(tmp_path):
+    home = tmp_path / "home"
+    d = home / ".hermes/mnemosyne/data"
+    d.mkdir(parents=True)
+    (d / "mnemosyne.db").write_bytes(b"")
+    log = tmp_path / "calls.log"
+    cli = tmp_path / "bin" / "mnem"
+    cli.parent.mkdir()
+    cli.write_text(f'#!/bin/sh\necho "$1" >> "{log.as_posix()}"\n')
+    cli.chmod(0o755)
+    env = dict(os.environ, HOME=home.as_posix(), LOCI_PY=pathlib.Path(sys.executable).as_posix(),
+               MNEMOSYNE_CLI=cli.as_posix())
+    env.pop("MNEMOSYNE_DATA_ROOT", None)
+    proc = subprocess.run([BASH, (SCRIPTS / "mnemosyne_sleep_all.sh").as_posix()],
+                          capture_output=True, text=True, timeout=60, env=env)
+    assert proc.returncode == 0, proc.stderr
+    assert log.read_text().splitlines() == ["sleep"]
