@@ -316,6 +316,27 @@ library's preview limit (`preview_truncated: true`), are counted in
 `SLEEP_BATCH_SIZE`, it reports `applied: false` with a reason. A bad cap value is an
 error and nothing runs. `bank_db` names the one Mnemosyne DB that the pass read.
 
+**LLM conflict validation**
+
+Off unless `LOCI_CONFLICT_LLM=1`. When on, real runs send each detected conflict pair to
+`{LOCI_CONFLICT_LLM_BASE_URL}/chat/completions` (default `LOCI_LITELLM_PROXY_URL`, then
+`http://127.0.0.1:4000`) with model `LOCI_CONFLICT_LLM_MODEL` (default `simple-tier`) and
+the key from `LOCI_CONFLICT_LLM_API_KEY`, `LOCI_LITELLM_API_KEY` or `LITELLM_MASTER_KEY` in
+`LOCI_LITELLM_ENV_FILE` (default `%LOCALAPPDATA%\litellm\.env`). At most
+`LOCI_CONFLICT_LLM_MAX_PER_RUN` (default 20) calls per run; pairs past the cap are counted
+in `skipped_cap`. A failed call fails open (no invalidation) and counts in `errors`. Plain
+http is allowed only to a loopback host. `result.conflict_llm` reports
+`{enabled, model, max_calls, calls, errors, confirmed, skipped_cap}`; the key is never
+returned. Dry runs make no LLM calls.
+
+**Scheduled runner**
+
+`scripts/mnemosyne_consolidate_scheduled.py` (`init`, `run`, `summary [--days N]`) runs
+the per-job activity gate for each bank and, when it fires, a capped consolidation. For
+`report_days` (7) after `install_date` it only dry-runs and previews conflicts; then it
+switches to real runs if `real_after_report_week` is true, logging a `mode_switch` line.
+Each run appends one JSON line to `~/.loci/logs/mnemosyne_consolidate.jsonl`.
+
 **Returns**
 
 On success: `{status:"ok", dry_run, result, causal_edges_inferred, bank_db}` and, for real runs,

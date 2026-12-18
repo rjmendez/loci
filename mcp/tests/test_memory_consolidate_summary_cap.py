@@ -152,3 +152,65 @@ def test_real_library_later_passes_use_the_per_session_sleep(tmp_path, monkeypat
     assert out["summary_cap"]["passes"] == 3
     assert out["summary_cap"]["stopped"] == "drained"
     assert out["items_consolidated"] == 25
+
+
+class FakeDetector:
+    """Dependency fake with the attributes conflict_llm configures."""
+    LLM_CONFLICT_DETECTION_ENABLED = False
+    CONFLICT_LLM_BASE_URL = ""
+    CONFLICT_LLM_API_KEY = ""
+    CONFLICT_LLM_MODEL = "google/gemini-flash-1.5"
+
+    def __init__(self):
+        self.seen: list[tuple] = []
+
+        def safe():
+            return False
+
+        def call(prompt, **k):
+            return None
+
+        def validate(older, newer, session_id, **k):
+            self.seen.append((self.LLM_CONFLICT_DETECTION_ENABLED, self.CONFLICT_LLM_MODEL,
+                              self.CONFLICT_LLM_BASE_URL))
+            return True, 0.9, "x"
+
+        self.conflict_endpoint_is_safe = safe
+        self._call_conflict_llm_with_retry = call
+        self.validate_conflict_pair = validate
+
+
+def test_memory_consolidate_configures_conflict_validation_from_env(wired, monkeypatch):
+    beam, written = wired
+    det = FakeDetector()
+    monkeypatch.setattr(server, "_load_mnemosyne_conflict_detector", lambda: det)
+    monkeypatch.setenv("LOCI_CONFLICT_LLM", "1")
+    monkeypatch.setenv("LOCI_LITELLM_PROXY_URL", "http://127.0.0.1:4000")
+    monkeypatch.setenv("LOCI_LITELLM_API_KEY", "sk-test")
+    monkeypatch.setenv("LOCI_CONFLICT_LLM_MAX_PER_RUN", "5")
+
+    seen_inside = []
+    real_capped = server._capped_run
+
+    def spy(*a, **k):
+        seen_inside.append((det.LLM_CONFLICT_DETECTION_ENABLED, det.CONFLICT_LLM_BASE_URL,
+                            det.CONFLICT_LLM_MODEL, det.CONFLICT_LLM_API_KEY))
+        return real_capped(*a, **k)
+
+    monkeypatch.setattr(server, "_capped_run", spy)
+    out = json.loads(server.memory_consolidate(dry_run=True))
+    assert out["status"] == "ok"
+    assert seen_inside == [(True, "http://127.0.0.1:4000", "simple-tier", "sk-test")]
+    assert out["result"]["conflict_llm"] == {"enabled": True, "model": "simple-tier", "max_calls": 5,
+                                             "calls": 0, "errors": 0, "confirmed": 0, "skipped_cap": 0}
+    assert det.LLM_CONFLICT_DETECTION_ENABLED is False          # restored
+    assert "sk-test" not in json.dumps(out)
+
+
+def test_memory_consolidate_leaves_conflict_validation_off_by_default(wired, monkeypatch):
+    det = FakeDetector()
+    monkeypatch.setattr(server, "_load_mnemosyne_conflict_detector", lambda: det)
+    monkeypatch.delenv("LOCI_CONFLICT_LLM", raising=False)
+    out = json.loads(server.memory_consolidate(dry_run=True))
+    assert out["result"]["conflict_llm"]["enabled"] is False
+    assert det.LLM_CONFLICT_DETECTION_ENABLED is False

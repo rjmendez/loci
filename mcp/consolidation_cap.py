@@ -246,6 +246,29 @@ def _real_run(m: Any, cap: int, session_sleep: Optional[Callable], passes_limit:
     return result
 
 
+def library_session_sleeper(beam: Any) -> Optional[Callable[[str], Mapping[str, Any]]]:
+    """Per-session sleep for passes 2..N, built the way mnemosyne's
+    sleep_all_sessions builds it (a BeamMemory per session, fleet census off).
+    ``beam`` is a BeamMemory (or anything with ``sleep`` and ``db_path``)."""
+    if beam is None or not callable(getattr(beam, "sleep", None)) or not hasattr(beam, "db_path"):
+        return None
+    cls = type(beam)
+
+    def sleep(session_id: str):
+        b = beam if session_id == getattr(beam, "session_id", None) else cls(
+            session_id=session_id,
+            db_path=beam.db_path,
+            author_id=getattr(beam, "author_id", None),
+            author_type=getattr(beam, "author_type", None),
+        )
+        try:
+            return b.sleep(dry_run=False, _fleet_census=False)
+        except TypeError:
+            return b.sleep(dry_run=False)
+
+    return sleep
+
+
 def capped_sleep_all_sessions(
     m: Any,
     *,
