@@ -27,13 +27,14 @@ groom = _load()
 
 
 class TestPassIndexRefusesToPurge(unittest.TestCase):
-    def _run(self, retention):
+    def _run(self, retention, apply=True):
         touched = []
         fake = mock.Mock()
         fake._retention_days.return_value = retention
         fake._get_qdrant.side_effect = lambda: touched.append("connected") or (None, None)
+        fake._qdrant_client_readonly.side_effect = lambda: touched.append("read-only") or (None, None)
         with mock.patch.dict(sys.modules, {"qdrant_ops": fake}):
-            return groom.pass_index(), touched
+            return groom.pass_index(apply=apply), touched
 
     def test_a_nonzero_retention_refuses_before_connecting(self):
         report, touched = self._run(30)
@@ -50,6 +51,13 @@ class TestPassIndexRefusesToPurge(unittest.TestCase):
         report, touched = self._run(0)
         self.assertNotEqual(report["status"], "refused")
         self.assertEqual(touched, ["connected"])
+
+    def test_a_dry_run_never_takes_the_purging_connection(self):
+        # A read-only connection cannot purge, so a window is no reason to refuse a report.
+        report, touched = self._run(30, apply=False)
+        self.assertEqual(report["status"], "degraded")  # the fake read-only client is unreachable
+        self.assertEqual(report["detail"], "qdrant unreachable")
+        self.assertEqual(touched, ["read-only"])
 
 
 class TestLoadEnvIsNotSilent(unittest.TestCase):
@@ -98,18 +106,20 @@ class TestEveryPassRoutesThroughTheGate(unittest.TestCase):
     def _refuses(self, fn, **kw):
         fake = mock.Mock()
         fake._retention_days.return_value = 30
-        connected = []
+        connected, read_only = [], []
         fake._get_qdrant.side_effect = lambda: connected.append(1) or (None, None)
+        fake._qdrant_client_readonly.side_effect = lambda: read_only.append(1) or (None, None)
         with mock.patch.dict(sys.modules, {"qdrant_ops": fake}):
             report = fn(**kw)
-        return report, connected
+        return report, connected, read_only
 
-    def test_recall_refuses_too(self):
-        report, connected = self._refuses(groom.pass_recall)
-        self.assertEqual(report["status"], "refused")
+    def test_recall_never_takes_the_purging_connection(self):
+        report, connected, read_only = self._refuses(groom.pass_recall)
+        self.assertEqual((report["status"], report["detail"]), ("degraded", "qdrant unreachable"))
         self.assertEqual(connected, [])
+        self.assertEqual(read_only, [1])
 
-    def test_knn_tags_refuses_too(self):
+    def test_knn_tags_never_takes_the_purging_connection(self):
         import tempfile, json as _json, pathlib as _pl
         with tempfile.TemporaryDirectory() as td:
             tmp = _pl.Path(td); (tmp / "inv").mkdir()
@@ -117,16 +127,17 @@ class TestEveryPassRoutesThroughTheGate(unittest.TestCase):
                 for i in range(6):
                     fh.write(_json.dumps({"id": f"t{i}", "text": "x", "tags": ["mqtt"],
                                           "investigation_id": "inv"}) + "\n")
-            report, connected = self._refuses(groom.pass_knn_tags, memory_dir=tmp)
-        self.assertEqual(report["status"], "refused")
+            report, connected, read_only = self._refuses(groom.pass_knn_tags, memory_dir=tmp)
+        self.assertEqual((report["status"], report["detail"]), ("degraded", "qdrant unreachable"))
         self.assertEqual(connected, [])
+        self.assertEqual(read_only, [1])
 
     def test_the_gate_itself_connects_when_safe(self):
         fake = mock.Mock()
         fake._retention_days.return_value = 0
         fake._get_qdrant.return_value = ("client", "col")
         with mock.patch.dict(sys.modules, {"qdrant_ops": fake}):
-            client, col, refusal = groom.connect()
+            client, col, refusal = groom.connect(write=True)
         self.assertIsNone(refusal)
         self.assertEqual((client, col), ("client", "col"))
 
@@ -173,7 +184,7 @@ class TestRecallWritesNoFalseZero(unittest.TestCase):
             client.scroll.return_value = ([_P()], None)
             fake = mock.Mock()
             fake._retention_days.return_value = 0
-            fake._get_qdrant.return_value = (client, "c")
+            fake._qdrant_client_readonly.return_value = (client, "c")
             gd = tmp / "_groom"
             with mock.patch.dict(sys.modules, {"qdrant_ops": fake}):
                 r = groom.pass_recall(sample=1, paraphrase=False, memory_dir=tmp, groom_dir=gd,
