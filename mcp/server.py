@@ -13492,7 +13492,11 @@ def policy_adherence_record(
     r_cor: float,
     r_step: float = -0.01,
 ) -> str:
-    """Record one call's policy adherence data (tier routing + correctness signal)."""
+    """Record one call's policy adherence data (tier routing + correctness signal).
+
+    These rows are reported but never become evolution steps on their own. With the ``call_id`` of a call that
+    litellm_call(policy_id=...) governed (its result's ``policy.call_id``), the row is an outcome label: its
+    r_cor (0..1, latest wins) replaces that call's graded r_cor in DRPG evolution."""
     if not _ADHERENCE_AVAILABLE:
         return json.dumps({"error": "adherence module unavailable"})
     try:

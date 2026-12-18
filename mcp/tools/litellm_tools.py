@@ -7,7 +7,10 @@ from typing import Any, Dict, List, Optional
 
 from loci.adherence import PRODUCTION_SOURCE, AdherenceStore, PolicyAdherenceRecord
 from loci.litellm_client import call_litellm_proxy, check_proxy_health
-from loci.policy import PolicyBackend, PolicyTier, downgrade_model_to_tier, effective_constraints_for
+from loci.policy import (
+    PolicyBackend, PolicyTier, downgrade_model_to_tier, effective_constraints_for, probation_selected,
+    probation_share,
+)
 
 # r_step recorded for every governed call (the policy_adherence_record default): a flat per-call cost.
 CALL_STEP_COST = -0.01
@@ -25,17 +28,43 @@ def _context_chars(messages: List[Dict[str, Any]]) -> int:
     return total
 
 
-def _record(policy_id: str, tier: str, requested: str, used: str, downgraded: bool, applied: bool,
-            outcome: str) -> bool:
-    """One adherence row for a governed call; r_cor is 1.0 only when the model returned non-empty content."""
+_JSON_FORMATS = ("json_object", "json_schema")
+
+
+def _new_call_id() -> str:
+    return uuid.uuid4().hex
+
+
+def _grade(response: Any, content: Any, response_format: Optional[Dict[str, Any]]) -> str:
+    """The outcome of a call that returned: "empty" (no text), "truncated" (finish_reason "length"),
+    "invalid_json" (JSON was requested and the text does not parse), else "ok".  Only "ok" grades r_cor 1.0."""
+    if not isinstance(content, str) or not content.strip():
+        return "empty"
+    raw = getattr(response, "raw", None)
+    choices = raw.get("choices") if isinstance(raw, dict) else None
+    if isinstance(choices, list) and choices and isinstance(choices[0], dict) \
+            and choices[0].get("finish_reason") == "length":
+        return "truncated"
+    if isinstance(response_format, dict) and response_format.get("type") in _JSON_FORMATS:
+        try:
+            json.loads(content)
+        except ValueError:
+            return "invalid_json"
+    return "ok"
+
+
+def _record(policy_id: str, call_id: str, tier: str, requested: str, used: str, downgraded: bool, applied: bool,
+            probation: bool, outcome: str) -> bool:
+    """One adherence row for a governed call.  r_cor is 1.0 only for outcome "ok"; every failure, truncation,
+    unparseable JSON and policy-constraint refusal is 0.0."""
     try:
         store = AdherenceStore()
     except OSError:
         return False
     return store.record(PolicyAdherenceRecord(
-        policy_id=policy_id, call_id=uuid.uuid4().hex, tier_requested=tier, model_requested=requested,
+        policy_id=policy_id, call_id=call_id, tier_requested=tier, model_requested=requested,
         model_used=used, was_downgraded=downgraded, r_cor=1.0 if outcome == "ok" else 0.0, r_step=CALL_STEP_COST,
-        context={"source": PRODUCTION_SOURCE, "policy_applied": applied, "outcome": outcome},
+        context={"source": PRODUCTION_SOURCE, "policy_applied": applied, "probation": probation, "outcome": outcome},
     ))
 
 
@@ -50,6 +79,7 @@ def register(mcp_server):
         max_tokens: int = 1024,
         temperature: float = 0.0,
         policy_id: str = "",
+        response_format: Optional[Dict[str, Any]] = None,
     ) -> str:
         """Make a governed LiteLLM proxy call with tier-based model routing.
 
@@ -57,9 +87,14 @@ def register(mcp_server):
         ``tier`` with its own tier and refuses a context longer than its effective ``max_context_chars``; a
         policy DRPG demoted is not applied. Either way one adherence row is recorded for the call, which the
         nightly policy evolution reads. An unknown policy_id is refused without calling the model.
+        A demoted policy is still applied to a small share of calls (probation, LOCI_POLICY_PROBATION_SHARE,
+        default 0.1) so it can earn its way back. The row's r_cor is 1.0 only when the call returned complete text
+        (and valid JSON when ``response_format`` asks for JSON). ``policy.call_id`` in the result names the row;
+        ``policy_adherence_record`` with that call_id relabels its r_cor.
         """
         policy_info: Optional[Dict[str, Any]] = None
         limit: Optional[int] = None
+        call_id = _new_call_id()
         if policy_id:
             try:
                 policy = PolicyBackend().load(policy_id)
@@ -68,10 +103,15 @@ def register(mcp_server):
             if policy is None:
                 return json.dumps({"error": f"policy not found: {policy_id}; the model was not called", "model": ""})
             constraints = effective_constraints_for(policy)
+            probation = False
+            if constraints is None and probation_selected(call_id, probation_share()):
+                constraints, probation = policy.get_effective_constraints(), True
             if constraints is None:
-                policy_info = {"policy_id": policy_id, "applied": False, "reason": "demoted"}
+                policy_info = {"policy_id": policy_id, "call_id": call_id, "applied": False, "reason": "demoted",
+                               "probation": False}
             else:
-                policy_info = {"policy_id": policy_id, "applied": True, "tier": policy.tier.value}
+                policy_info = {"policy_id": policy_id, "call_id": call_id, "applied": True,
+                               "tier": policy.tier.value, "probation": probation}
                 tier = policy.tier.value
                 limit = constraints.get("max_context_chars")
 
@@ -82,7 +122,8 @@ def register(mcp_server):
         def finish(result: Dict[str, Any], used: str, outcome: str) -> str:
             if policy_info is not None:
                 policy_info["adherence_recorded"] = _record(
-                    policy_id, tier_enum.value, model, used, bool(was_rewritten), policy_info["applied"], outcome)
+                    policy_id, call_id, tier_enum.value, model, used, bool(was_rewritten), policy_info["applied"],
+                    policy_info["probation"], outcome)
                 result["policy"] = policy_info
             return json.dumps(result)
 
@@ -100,18 +141,19 @@ def register(mcp_server):
                     "model": "",
                 }, "", "context_over_limit")
         try:
+            kwargs: Dict[str, Any] = {"extra_body": {"response_format": response_format}} if response_format else {}
             response = call_litellm_proxy(
                 model=resolved_model,
                 messages=messages,
                 max_tokens=max_tokens,
                 temperature=temperature,
+                **kwargs,
             )
             result = response.to_dict()
             if was_rewritten:
                 result["model_rewritten"] = True
                 result["original_model"] = model
-            content = result.get("content")
-            return finish(result, resolved_model, "ok" if isinstance(content, str) and content.strip() else "empty")
+            return finish(result, resolved_model, _grade(response, result.get("content"), response_format))
         except Exception as exc:
             return finish({"error": str(exc), "model": resolved_model}, resolved_model, "error")
     @mcp_server.tool()

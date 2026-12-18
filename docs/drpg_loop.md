@@ -80,19 +80,34 @@ The production signal is the adherence row below.
 
 `litellm_call(..., policy_id="<id>")` (`mcp/tools/litellm_tools.py`; the parameter is optional and off by
 default) records one adherence row per call in `~/.loci/adherence/{policy_id}.jsonl` with
-`context={"source": "litellm_call", "policy_applied": <bool>, "outcome": ok|empty|error|context_over_limit|tier_forbids_model}`,
-`r_cor` 1.0 when the model returned non-empty content and 0.0 otherwise, and `r_step` -0.01.
+`context={"source": "litellm_call", "policy_applied": <bool>, "probation": <bool>, "outcome": ...}` and
+`r_step` -0.01. `r_cor` is a deterministic grade of the call:
+
+| outcome | r_cor | when |
+|---|---|---|
+| `ok` | 1.0 | complete, non-empty text (valid JSON when `response_format` asked for `json_object`/`json_schema`) |
+| `empty` | 0.0 | no text |
+| `truncated` | 0.0 | `finish_reason == "length"` |
+| `invalid_json` | 0.0 | JSON requested, text does not parse |
+| `error` | 0.0 | the proxy call raised |
+| `context_over_limit` | 0.0 | policy constraint violated: context longer than the effective `max_context_chars`; not sent |
+| `tier_forbids_model` | 0.0 | the policy's tier allows no model; not sent |
+
+**Outcome labels.** The result's `policy.call_id` names the row. `policy_adherence_record(policy_id, call_id=<that id>, r_cor=...)`
+writes a label: its r_cor (0..1; the latest label wins; out-of-range labels are ignored) replaces that governed
+row's r_cor in evolution, so a later judge or merge signal can correct the grade. A label for an unknown call_id adds nothing.
 `evolve_policy` reads those rows as steps (`loci.drpg.adherence_steps`): reward `{r_cor, r_step}`, every other
-dimension 0.0. Only rows with `source == "litellm_call"` and `policy_applied == true` count: the manual
+dimension 0.0, scored with fixed weights `r_cor` 1.0, `r_step` -0.1 (`ADHERENCE_WEIGHTS`) whatever the policy's
+phase; trajectory steps keep the policy's tier/phase weights and the score is the step-weighted mean of the two.
+The phase weights trade retrieval against refusal (`r_ret`, `r_ref`), which a call grade does not carry; with them
+a discovery-phase policy (`r_cor` weight 0.5) could never reach the 0.7 promote threshold and the loop could not
+learn for it. Only rows since the policy's last status change (`metadata.status_since`) count. Only rows with `source == "litellm_call"` and `policy_applied == true` count: the manual
 `policy_adherence_record` MCP tool cannot set a context, so (like the removed `policy_trajectory_push`) it
 cannot decide promotion. Rows recorded while a policy is demoted are not applied rows and do not count.
 
 Evolution reads adherence instead of `AdherenceStore.record` also writing a trajectory row: one write per
 call (no second file to fall out of step), existing adherence history counts, and the recorder-only rule for
 `TrajectoryStore` is unchanged.
-
-With only adherence steps, a discovery-phase policy (`discovery_mode: true`, weight `r_cor` 0.5) scores at most
-0.5 and so can never be promoted; a refinement-phase policy (`r_cor` 1.0) can.
 
 There is no MCP tool for pushing steps. `mcp__loci__policy_trajectory_push` was removed: it had no
 caller identity, so any agent could write the reward vector that decides promotion. Only the recorder
@@ -177,9 +192,15 @@ The DRPG loop is the feedback mechanism for EVO-RAG curriculum learning:
 Promoted policies (score > 0.7) have their `metadata.source` set to `"drpg-evolved"`, `metadata.status` set to
 `"active"` and `metadata.version` incremented. Demoted policies (score < 0.2, with at least 5 steps; fewer are
 kept with `reason: "insufficient_data: ..."`) get `metadata.status = "demoted"`, `metadata.source = "drpg-demoted"`
-and a version bump, once: demoting an already-demoted policy writes nothing (`already_demoted: true`). A demoted
-policy is not applied by `litellm_call`, so it collects no new applied rows; it comes back by a promotion or when
-the owner re-stores it with `policy_store`.
+and a version bump, once: demoting an already-demoted policy writes nothing (`already_demoted: true`). Each status
+change stamps `metadata.status_since`; evolution then scores only adherence rows recorded since, so the rows that
+demoted a policy cannot keep it down, and after a re-promotion cannot demote it again.
+
+**Probation (the way back).** A demoted policy is still applied to a share of its governed calls:
+`LOCI_POLICY_PROBATION_SHARE` (a number in [0, 1]; default 0.1), selected deterministically by
+`sha256(call_id)` (`loci.policy.probation_selected`). Those rows are recorded with `policy_applied: true`,
+`probation: true` and count as steps. With at least 5 such steps scoring above 0.7, the nightly re-promotes the
+policy (`status` back to `active`); fewer are kept with `reason: "insufficient_data: ... needed to re-promote"`.
 
 ---
 

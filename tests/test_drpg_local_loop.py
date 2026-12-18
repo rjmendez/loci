@@ -11,6 +11,7 @@ import importlib.util
 import json
 import re
 import sys
+from datetime import datetime, timezone
 from pathlib import Path
 
 import pytest
@@ -18,7 +19,9 @@ import pytest
 from loci import drpg, policy as policy_mod
 from loci.adherence import AdherenceStore, PolicyAdherenceRecord
 from loci.drpg import MIN_STEPS_TO_DEMOTE, TrajectoryStore, adherence_steps, evolve_policy
-from loci.policy import Policy, PolicyBackend, PolicyTier, effective_constraints_for
+from loci.policy import (
+    Policy, PolicyBackend, PolicyTier, effective_constraints_for, probation_selected, probation_share,
+)
 
 REPO = Path(__file__).resolve().parents[1]
 PROXY_MAP = {
@@ -26,7 +29,9 @@ PROXY_MAP = {
     "standard": ["medium-tier"], "medium": ["medium-tier"],
     "turbo": ["complex-tier"], "heavy": ["complex-tier"], "research": ["complex-tier"],
 }
-PROD = {"source": "litellm_call", "policy_applied": True, "outcome": "ok"}
+PROD = {"source": "litellm_call", "policy_applied": True, "probation": False, "outcome": "ok"}
+# sha256(call id)[:8] / 2**32: call-15 -> 0.0833 (on probation at the default share 0.1), call-27 -> 0.1135 (not)
+ON_PROBATION, NOT_ON_PROBATION = "call-15", "call-27"
 
 
 @pytest.fixture
@@ -50,12 +55,13 @@ def _policy(home, pid, tier=PolicyTier.STANDARD, discovery=False, status=None, c
     return pol
 
 
-def _adh(home, pid, n, r_cor, context=PROD, start=0):
+def _adh(home, pid, n, r_cor, context=PROD, start=0, ts=None):
     store = AdherenceStore(home / "adherence")
     for i in range(start, start + n):
+        extra = {"timestamp": ts} if ts else {}
         store.record(PolicyAdherenceRecord(
             policy_id=pid, call_id=f"c{i}", tier_requested="standard", model_requested="m",
-            model_used="m", was_downgraded=False, r_cor=r_cor, r_step=-0.01, context=dict(context)))
+            model_used="m", was_downgraded=False, r_cor=r_cor, r_step=-0.01, context=dict(context), **extra))
 
 
 def _zero_reward(r_cor, r_step):
@@ -72,9 +78,9 @@ class TestAdherenceBridge:
         _adh(home, "pol-b", 1, 0.0, start=1)
         assert adherence_steps("pol-b", home / "adherence") == [
             {"step": 0, "action": "LLM_CALL", "policy_id": "pol-b", "source": "adherence", "call_id": "c0",
-             "reward": _zero_reward(1.0, -0.01)},
+             "probation": False, "reward": _zero_reward(1.0, -0.01)},
             {"step": 1, "action": "LLM_CALL", "policy_id": "pol-b", "source": "adherence", "call_id": "c1",
-             "reward": _zero_reward(0.0, -0.01)},
+             "probation": False, "reward": _zero_reward(0.0, -0.01)},
         ]
 
     def test_manual_and_not_applied_rows_are_not_steps(self, home):
@@ -149,9 +155,19 @@ class TestDemotePersists:
         _policy(home, "pol-d")
         _adh(home, "pol-d", 5, 0.0)
         self._evolve(home, "pol-d")
+        # the rows that demoted it are before status_since; bad probation rows after it demote again
+        probation = {"source": "litellm_call", "policy_applied": True, "probation": True, "outcome": "empty"}
+        _adh(home, "pol-d", 5, 0.0, context=probation, start=5, ts="2099-01-01T00:00:00+00:00")
         out = self._evolve(home, "pol-d")
-        assert (out["action"], out["already_demoted"]) == ("demote", True)
+        assert (out["action"], out["already_demoted"], out["steps_analyzed"]) == ("demote", True, 5)
         assert PolicyBackend(home / "policies").load("pol-d").metadata.version == 2
+
+    def test_after_demotion_the_old_rows_no_longer_count(self, home):
+        _policy(home, "pol-d")
+        _adh(home, "pol-d", 5, 0.0)
+        self._evolve(home, "pol-d")
+        out = self._evolve(home, "pol-d")
+        assert (out["action"], out["steps_analyzed"]) == ("keep", 0)
 
     def test_promote_reactivates_a_demoted_policy(self, home):
         _policy(home, "pol-d", status="demoted")
@@ -184,17 +200,20 @@ class TestDemotePersists:
 # ---------------------------------------------------------------------------
 
 class _Recorder:
-    def __init__(self, content="ok", exc=None):
-        self.models = []
-        self.content, self.exc = content, exc
+    def __init__(self, content="ok", exc=None, finish_reason="stop"):
+        self.models, self.extra = [], []
+        self.content, self.exc, self.finish_reason = content, exc, finish_reason
 
-    def __call__(self, model, messages, max_tokens, temperature):
+    def __call__(self, model, messages, max_tokens, temperature, **kw):
         self.models.append(model)
+        self.extra.append(kw.get("extra_body"))
         if self.exc:
             raise self.exc
-        content = self.content
+        content, finish = self.content, self.finish_reason
 
         class Resp:
+            raw = {"choices": [{"message": {"content": content}, "finish_reason": finish}]}
+
             def to_dict(self_inner):
                 return {"model": model, "content": content}
         return Resp()
@@ -215,9 +234,10 @@ def call(home, monkeypatch):
     fake = FakeServer()
     litellm_tools.register(fake)
 
-    def go(rec=None, content="hi", **kw):
+    def go(rec=None, content="hi", call_id=NOT_ON_PROBATION, **kw):
         rec = rec or _Recorder()
         monkeypatch.setattr(litellm_tools, "call_litellm_proxy", rec)
+        monkeypatch.setattr(litellm_tools, "_new_call_id", lambda: call_id)
         out = json.loads(fake.tools["litellm_call"](messages=[{"role": "user", "content": content}], **kw))
         return out, rec
     return go
@@ -233,14 +253,18 @@ class TestLitellmCallUnderPolicy:
         _policy(home, "pol-l", tier=PolicyTier.LIGHT)
         out, rec = call(model="complex-tier", tier="heavy", policy_id="pol-l")
         assert rec.models == ["simple-tier"]                 # the policy's light tier, not the caller's heavy
-        assert out["policy"] == {"policy_id": "pol-l", "applied": True, "tier": "light", "adherence_recorded": True}
+        assert out["policy"] == {"policy_id": "pol-l", "call_id": "call-27", "applied": True, "tier": "light",
+                                 "probation": False, "adherence_recorded": True}
         [row] = _records(home, "pol-l")
-        assert re.fullmatch(r"[0-9a-f]{32}", row.pop("call_id"))
         row.pop("timestamp")
         assert row == {
-            "policy_id": "pol-l", "tier_requested": "light", "model_requested": "complex-tier",
+            "policy_id": "pol-l", "call_id": "call-27", "tier_requested": "light", "model_requested": "complex-tier",
             "model_used": "simple-tier", "was_downgraded": True, "r_cor": 1.0, "r_step": -0.01,
-            "context": {"source": "litellm_call", "policy_applied": True, "outcome": "ok"}}
+            "context": {"source": "litellm_call", "policy_applied": True, "probation": False, "outcome": "ok"}}
+
+    def test_a_real_call_id_is_random_hex(self, home, call, monkeypatch):
+        from tools import litellm_tools
+        assert re.fullmatch(r"[0-9a-f]{32}", litellm_tools._new_call_id())
 
     def test_without_policy_id_nothing_is_recorded(self, home, call):
         out, rec = call(model="complex-tier", tier="heavy")
@@ -252,10 +276,11 @@ class TestLitellmCallUnderPolicy:
         _policy(home, "pol-l", tier=PolicyTier.LIGHT, status="demoted")
         out, rec = call(model="complex-tier", tier="heavy", policy_id="pol-l")
         assert rec.models == ["complex-tier"]               # the caller's heavy tier stands
-        assert out["policy"] == {"policy_id": "pol-l", "applied": False, "reason": "demoted",
-                                 "adherence_recorded": True}
+        assert out["policy"] == {"policy_id": "pol-l", "call_id": "call-27", "applied": False, "reason": "demoted",
+                                 "probation": False, "adherence_recorded": True}
         [row] = _records(home, "pol-l")
-        assert row["context"] == {"source": "litellm_call", "policy_applied": False, "outcome": "ok"}
+        assert row["context"] == {"source": "litellm_call", "policy_applied": False, "probation": False,
+                                  "outcome": "ok"}
         assert adherence_steps("pol-l", home / "adherence") == []
 
     def test_context_over_the_policy_limit_is_not_sent(self, home, call):
@@ -362,3 +387,212 @@ class TestNightly:
         assert module.main(["--loci-home", str(home), "--log", str(log)]) == 1
         summary = json.loads(log.read_text().splitlines()[0])
         assert (summary["status"], summary["error"], summary["exit"]) == ("error", "RuntimeError('disk gone')", 1)
+
+
+# ---------------------------------------------------------------------------
+# r_cor is a deterministic grade of the governed call
+# ---------------------------------------------------------------------------
+
+class TestGrade:
+    def _one(self, home, pid):
+        [row] = _records(home, pid)
+        return row["r_cor"], row["context"]["outcome"]
+
+    def test_truncated_output_is_zero(self, home, call):
+        _policy(home, "pol-t", tier=PolicyTier.LIGHT)
+        call(rec=_Recorder(content="half an ans", finish_reason="length"), model="simple-tier", policy_id="pol-t")
+        assert self._one(home, "pol-t") == (0.0, "truncated")
+
+    def test_finished_output_is_one(self, home, call):
+        _policy(home, "pol-t", tier=PolicyTier.LIGHT)
+        call(rec=_Recorder(content="a whole answer", finish_reason="stop"), model="simple-tier", policy_id="pol-t")
+        assert self._one(home, "pol-t") == (1.0, "ok")
+
+    def test_json_requested_and_not_json_is_zero(self, home, call):
+        _policy(home, "pol-j", tier=PolicyTier.LIGHT)
+        fmt = {"type": "json_object"}
+        out, rec = call(rec=_Recorder(content="sure! {a: 1}"), model="simple-tier", policy_id="pol-j",
+                        response_format=fmt)
+        assert rec.extra == [{"response_format": {"type": "json_object"}}]
+        assert self._one(home, "pol-j") == (0.0, "invalid_json")
+
+    def test_json_requested_and_json_is_one(self, home, call):
+        _policy(home, "pol-j", tier=PolicyTier.LIGHT)
+        call(rec=_Recorder(content=' {"a": 1}\n'), model="simple-tier", policy_id="pol-j",
+             response_format={"type": "json_schema", "json_schema": {"name": "x", "schema": {}}})
+        assert self._one(home, "pol-j") == (1.0, "ok")
+
+    def test_json_not_requested_is_not_parsed(self, home, call):
+        _policy(home, "pol-j", tier=PolicyTier.LIGHT)
+        out, rec = call(rec=_Recorder(content="sure! {a: 1}"), model="simple-tier", policy_id="pol-j")
+        assert rec.extra == [None]
+        assert self._one(home, "pol-j") == (1.0, "ok")
+
+    def test_constraint_violations_are_zero_rows_that_count(self, home, call):
+        _policy(home, "pol-n", tier=PolicyTier.NANO)
+        _policy(home, "pol-z", tier=PolicyTier.ZERO)
+        call(model="simple-tier", content="x" * 600, policy_id="pol-n")
+        out, rec = call(model="simple-tier", policy_id="pol-z")
+        assert rec.models == []
+        assert self._one(home, "pol-n") == (0.0, "context_over_limit")
+        assert self._one(home, "pol-z") == (0.0, "tier_forbids_model")
+        assert [s["reward"]["r_cor"] for s in adherence_steps("pol-n", home / "adherence")] == [0.0]
+        assert [s["reward"]["r_cor"] for s in adherence_steps("pol-z", home / "adherence")] == [0.0]
+
+
+# ---------------------------------------------------------------------------
+# an outcome label keyed to a governed call's call_id overrides its r_cor
+# ---------------------------------------------------------------------------
+
+class TestLabels:
+    def _label(self, home, call_id, r_cor, pid="pol-b"):
+        AdherenceStore(home / "adherence").record(PolicyAdherenceRecord(
+            policy_id=pid, call_id=call_id, tier_requested="", model_requested="", model_used="",
+            was_downgraded=False, r_cor=r_cor, r_step=-0.01))
+
+    def _cors(self, home):
+        return [(s["call_id"], s["reward"]["r_cor"]) for s in adherence_steps("pol-b", home / "adherence")]
+
+    def test_a_label_overrides_the_governed_row(self, home):
+        _adh(home, "pol-b", 2, 1.0)
+        self._label(home, "c0", 0.0)
+        assert self._cors(home) == [("c0", 0.0), ("c1", 1.0)]
+
+    def test_a_label_for_an_unknown_call_adds_nothing(self, home):
+        _adh(home, "pol-b", 2, 1.0)
+        self._label(home, "zz", 0.0)
+        assert self._cors(home) == [("c0", 1.0), ("c1", 1.0)]
+
+    def test_the_latest_label_wins(self, home):
+        _adh(home, "pol-b", 1, 1.0)
+        self._label(home, "c0", 0.0)
+        self._label(home, "c0", 0.5)
+        assert self._cors(home) == [("c0", 0.5)]
+
+    def test_an_out_of_range_label_is_ignored(self, home):
+        _adh(home, "pol-b", 1, 0.0)
+        self._label(home, "c0", 1.5)
+        assert self._cors(home) == [("c0", 0.0)]
+        self._label(home, "c0", 1.0)                          # twin: an in-range label on the same row applies
+        assert self._cors(home) == [("c0", 1.0)]
+
+
+# ---------------------------------------------------------------------------
+# probation: a demoted policy is still applied to a small share of its calls
+# ---------------------------------------------------------------------------
+
+class TestProbation:
+    def test_selection_is_a_deterministic_hash_of_the_call_id(self):
+        assert [probation_selected(c, 0.1) for c in (ON_PROBATION, NOT_ON_PROBATION)] == [True, False]
+        assert probation_selected(NOT_ON_PROBATION, 0.12) is True
+        assert probation_selected("call-25", 0.0) is False   # hash fraction 0.00098: share 0 selects nothing
+        assert probation_selected(NOT_ON_PROBATION, 1.0) is True
+
+    @pytest.mark.parametrize("raw, share", [(None, 0.1), ("0.25", 0.25), ("0", 0.0), ("abc", 0.1), ("1.5", 0.1),
+                                            ("nan", 0.1)])
+    def test_share_comes_from_the_environment(self, monkeypatch, raw, share):
+        if raw is None:
+            monkeypatch.delenv("LOCI_POLICY_PROBATION_SHARE", raising=False)
+        else:
+            monkeypatch.setenv("LOCI_POLICY_PROBATION_SHARE", raw)
+        assert probation_share() == share
+
+    def test_a_demoted_policy_is_applied_on_probation(self, home, call):
+        _policy(home, "pol-l", tier=PolicyTier.LIGHT, status="demoted")
+        out, rec = call(model="complex-tier", tier="heavy", policy_id="pol-l", call_id=ON_PROBATION)
+        assert rec.models == ["simple-tier"]
+        assert out["policy"] == {"policy_id": "pol-l", "call_id": "call-15", "applied": True, "tier": "light",
+                                 "probation": True, "adherence_recorded": True}
+        [row] = _records(home, "pol-l")
+        assert row["context"] == {"source": "litellm_call", "policy_applied": True, "probation": True,
+                                  "outcome": "ok"}
+        assert [(s["call_id"], s["probation"]) for s in adherence_steps("pol-l", home / "adherence")] == \
+            [("call-15", True)]
+
+    def test_share_zero_turns_probation_off(self, home, call, monkeypatch):
+        monkeypatch.setenv("LOCI_POLICY_PROBATION_SHARE", "0")
+        _policy(home, "pol-l", tier=PolicyTier.LIGHT, status="demoted")
+        out, rec = call(model="complex-tier", tier="heavy", policy_id="pol-l", call_id=ON_PROBATION)
+        assert rec.models == ["complex-tier"]
+        assert out["policy"]["applied"] is False
+
+
+# ---------------------------------------------------------------------------
+# the way back: rows since the last status change decide; probation rows can re-promote
+# ---------------------------------------------------------------------------
+
+NOW = datetime(2026, 8, 1, tzinfo=timezone.utc)
+PROBATION = {"source": "litellm_call", "policy_applied": True, "probation": True, "outcome": "ok"}
+
+
+class TestReturnFromDemotion:
+    def _demoted(self, home, pid="pol-r"):
+        pol = _policy(home, pid, status="demoted")
+        pol.metadata.status_since = "2026-06-01T00:00:00+00:00"
+        PolicyBackend(home / "policies").store(pol)
+        _adh(home, pid, 5, 0.0, ts="2026-05-01T00:00:00+00:00")          # the rows that demoted it
+
+    def _evolve(self, home, pid="pol-r", now=NOW):
+        return evolve_policy(pid, PolicyBackend(home / "policies"), TrajectoryStore(home / "trajectories"),
+                             adherence_dir=home / "adherence", now=now)
+
+    def test_probation_rows_re_promote(self, home):
+        self._demoted(home)
+        _adh(home, "pol-r", 5, 1.0, context=PROBATION, start=5, ts="2026-07-01T00:00:00+00:00")
+        out = self._evolve(home)
+        assert (out["action"], out["steps_analyzed"]) == ("promote", 5)
+        assert out["score"] == pytest.approx(0.999, abs=1e-12)
+        m = PolicyBackend(home / "policies").load("pol-r").metadata
+        assert (m.status, m.status_since, m.version) == ("active", "2026-08-01T00:00:00+00:00", 2)
+
+    def test_too_few_probation_rows_do_not_re_promote(self, home):
+        self._demoted(home)
+        _adh(home, "pol-r", 4, 1.0, context=PROBATION, start=5, ts="2026-07-01T00:00:00+00:00")
+        out = self._evolve(home)
+        assert (out["action"], out["reason"]) == ("keep", "insufficient_data: 4 steps < 5 needed to re-promote")
+        assert PolicyBackend(home / "policies").load("pol-r").metadata.status == "demoted"
+
+    def test_rows_before_the_re_promotion_do_not_demote_again(self, home):
+        self._demoted(home)
+        _adh(home, "pol-r", 5, 1.0, context=PROBATION, start=5, ts="2026-07-01T00:00:00+00:00")
+        self._evolve(home)
+        _adh(home, "pol-r", 5, 1.0, start=10, ts="2026-08-02T00:00:00+00:00")
+        out = self._evolve(home, now=datetime(2026, 8, 3, tzinfo=timezone.utc))
+        assert (out["action"], out["steps_analyzed"]) == ("promote", 5)
+        assert PolicyBackend(home / "policies").load("pol-r").metadata.status_since == "2026-08-01T00:00:00+00:00"
+
+    def test_demotion_stamps_status_since(self, home):
+        _policy(home, "pol-d")
+        _adh(home, "pol-d", 5, 0.0, ts="2026-07-01T00:00:00+00:00")
+        assert self._evolve(home, "pol-d")["action"] == "demote"
+        m = PolicyBackend(home / "policies").load("pol-d").metadata
+        assert (m.status, m.status_since) == ("demoted", "2026-08-01T00:00:00+00:00")
+
+
+# ---------------------------------------------------------------------------
+# discovery-phase policies are promotable from adherence rows
+# ---------------------------------------------------------------------------
+
+class TestDiscoveryPhase:
+    def _evolve(self, home, pid):
+        return evolve_policy(pid, PolicyBackend(home / "policies"), TrajectoryStore(home / "trajectories"),
+                             adherence_dir=home / "adherence")
+
+    def test_a_discovery_policy_is_promoted_by_good_calls(self, home):
+        _policy(home, "pol-disc", discovery=True)
+        _adh(home, "pol-disc", 5, 1.0)
+        out = self._evolve(home, "pol-disc")
+        assert out["action"] == "promote"
+        assert out["score"] == pytest.approx(0.999, abs=1e-12)
+
+    def test_trajectory_rows_keep_their_phase_weights(self, home):
+        _policy(home, "pol-disc", discovery=True)
+        store = TrajectoryStore(home / "trajectories")
+        for i in range(2):
+            store.push("pol-disc", {"step": i, "action": "SEARCH", "reward": _zero_reward(1.0, 0.0)})
+        out = self._evolve(home, "pol-disc")
+        assert (out["action"], out["score"]) == ("keep", 0.5)       # discovery r_cor weight 0.5
+        _adh(home, "pol-disc", 2, 1.0)
+        out = self._evolve(home, "pol-disc")                         # (2 * 0.5 + 2 * 0.999) / 4
+        assert out["action"] == "promote"
+        assert out["score"] == pytest.approx(0.7495, abs=1e-12)

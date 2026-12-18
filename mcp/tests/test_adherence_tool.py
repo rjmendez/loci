@@ -24,3 +24,27 @@ def test_a_safe_id_is_recorded(tmp_path, monkeypatch):
     monkeypatch.setenv("LOCI_ADHERENCE_DIR", str(tmp_path / "adh"))
     assert _call("pol-ok") == {"recorded": True, "policy_id": "pol-ok", "call_id": "c1"}
     assert sorted(p.name for p in tmp_path.rglob("*.jsonl")) == ["pol-ok.jsonl"]
+
+
+def _governed_row(base):
+    from loci.adherence import AdherenceStore, PolicyAdherenceRecord
+    AdherenceStore(base).record(PolicyAdherenceRecord(
+        policy_id="pol-ok", call_id="c1", tier_requested="light", model_requested="a", model_used="b",
+        was_downgraded=False, r_cor=1.0, r_step=-0.01,
+        context={"source": "litellm_call", "policy_applied": True, "probation": False, "outcome": "ok"}))
+
+
+def test_the_tool_labels_a_governed_call(tmp_path, monkeypatch):
+    from loci.drpg import adherence_steps
+    monkeypatch.setenv("LOCI_ADHERENCE_DIR", str(tmp_path / "adh"))
+    _governed_row(tmp_path / "adh")
+    assert [s["reward"]["r_cor"] for s in adherence_steps("pol-ok", tmp_path / "adh")] == [1.0]
+    assert _call("pol-ok")["recorded"] is True                # label: call c1, r_cor 0.9
+    assert [s["reward"]["r_cor"] for s in adherence_steps("pol-ok", tmp_path / "adh")] == [0.9]
+
+
+def test_a_tool_row_alone_is_not_a_step(tmp_path, monkeypatch):
+    from loci.drpg import adherence_steps
+    monkeypatch.setenv("LOCI_ADHERENCE_DIR", str(tmp_path / "adh"))
+    assert _call("pol-ok")["recorded"] is True
+    assert adherence_steps("pol-ok", tmp_path / "adh") == []

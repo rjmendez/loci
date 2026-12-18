@@ -332,30 +332,61 @@ class DrpgSuggestionGenerator:
         return suggestions
 
 
+#: Adherence steps are scored with these fixed weights, not the policy's discovery/refinement weights: the phase
+#: weights trade retrieval against refusal (r_ret, r_ref), which a model call's correctness grade does not carry.
+#: With the phase weights a discovery policy (r_cor 0.5) could never pass the 0.7 promote threshold.
+ADHERENCE_WEIGHTS: Dict[str, float] = {"r_cor": 1.0, "r_step": -0.1}
+
+
+def _label_value(r_cor: Any) -> Optional[float]:
+    if isinstance(r_cor, bool) or not isinstance(r_cor, (int, float)) or not math.isfinite(r_cor):
+        return None
+    return float(r_cor) if 0.0 <= r_cor <= 1.0 else None
+
+
 def adherence_steps(policy_id: str, adherence_dir: Optional[Path] = None,
-                    limit: int = MAX_FILE_ROWS) -> List[Dict[str, Any]]:
+                    limit: int = MAX_FILE_ROWS, since: Optional[str] = None) -> List[Dict[str, Any]]:
     """The production adherence rows of *policy_id* as reward steps, oldest first.
 
     Only rows litellm_call wrote while the policy was applied (``context.source == "litellm_call"`` and
-    ``context.policy_applied`` true) count: the manual ``policy_adherence_record`` MCP tool has no caller
-    identity and cannot set a context, so it cannot decide promotion (the reason policy_trajectory_push was
-    removed).  Each row becomes ``{"action": "LLM_CALL", "reward": {r_cor, r_step, the rest 0.0}}``; a row whose
+    ``context.policy_applied`` true, probation rows included) count: the manual ``policy_adherence_record`` MCP
+    tool has no caller identity and cannot set a context, so its rows never become steps (the reason
+    policy_trajectory_push was removed).  A manual row whose ``call_id`` names a governed row is an outcome
+    LABEL: its r_cor (in [0, 1]; the latest one wins) replaces that row's r_cor.  A label for an unknown call_id
+    adds nothing.
+
+    *since* (ISO time, the policy's ``metadata.status_since``) drops governed rows recorded before it.  Each row
+    becomes ``{"action": "LLM_CALL", "probation": bool, "reward": {r_cor, r_step, the rest 0.0}}``; a row whose
     reward is outside [-1, 1] is skipped, as TrajectoryStore.push would refuse it.
     """
     base = Path(adherence_dir) if adherence_dir is not None else default_adherence_dir()
-    steps: List[Dict[str, Any]] = []
+    cutoff = parse_ts(since) if since else None
+    governed = []
+    labels: Dict[str, float] = {}
     for rec in read_records(base, policy_id, limit):
         ctx = rec.context if isinstance(rec.context, dict) else {}
-        if ctx.get("source") != PRODUCTION_SOURCE or ctx.get("policy_applied") is not True:
+        if ctx.get("source") != PRODUCTION_SOURCE:
+            value = _label_value(rec.r_cor)
+            if value is not None:
+                labels[rec.call_id] = value
             continue
+        if ctx.get("policy_applied") is not True:
+            continue
+        if cutoff is not None:
+            ts = parse_ts(rec.timestamp)
+            if ts is None or ts < cutoff:
+                continue
+        governed.append((rec, bool(ctx.get("probation"))))
+    steps: List[Dict[str, Any]] = []
+    for rec, probation in governed:
         reward = {k: 0.0 for k in _REWARD_DIMS}
-        reward["r_cor"], reward["r_step"] = rec.r_cor, rec.r_step
+        reward["r_cor"], reward["r_step"] = labels.get(rec.call_id, rec.r_cor), rec.r_step
         try:
             _check_reward(reward, strict=True, present=True)
         except ValueError:
             continue
         steps.append({"step": len(steps), "action": "LLM_CALL", "policy_id": policy_id, "source": "adherence",
-                      "call_id": rec.call_id, "reward": reward})
+                      "call_id": rec.call_id, "probation": probation, "reward": reward})
     return steps
 
 
@@ -364,6 +395,7 @@ def evolve_policy(
     backend: PolicyBackend,
     trajectory_store: TrajectoryStore,
     adherence_dir: Optional[Path] = None,
+    now: Optional[datetime] = None,
 ) -> Dict[str, Any]:
     """
     Full DRPG pipeline:
@@ -386,10 +418,10 @@ def evolve_policy(
             "steps_analyzed": int,
         }
     """
-    steps = trajectory_store.read(policy_id) + adherence_steps(policy_id, adherence_dir)
-
+    trajectory = trajectory_store.read(policy_id)
     policy: Optional[Policy] = backend.load(policy_id)
     if policy is None:
+        steps = trajectory + adherence_steps(policy_id, adherence_dir)
         return {
             "policy_id": policy_id,
             "action": "error",
@@ -399,29 +431,47 @@ def evolve_policy(
             "error": "policy_not_found",
         }
 
-    # The policy's own tier/phase weights (Policy.get_reward_vector_weights), not a fixed tuple.
-    score = TrajectoryScorer.from_policy(policy).score(steps)
+    # Adherence rows since the last status change only, so the rows that demoted a policy cannot keep it down
+    # (or, once it is re-promoted, demote it again).
+    adherence = adherence_steps(policy_id, adherence_dir, since=policy.metadata.status_since)
+    steps = trajectory + adherence
+    # Trajectory steps: the policy's own tier/phase weights (Policy.get_reward_vector_weights).  Adherence steps:
+    # ADHERENCE_WEIGHTS.  The score is the step-weighted mean of the two.
+    score_t = TrajectoryScorer.from_policy(policy).score(trajectory)
+    score_a = TrajectoryScorer(ADHERENCE_WEIGHTS).score(adherence)
+    if trajectory and adherence:
+        score = (score_t * len(trajectory) + score_a * len(adherence)) / len(steps)
+    else:
+        score = score_a if adherence else score_t
 
     promoter = PolicyPromoter()
     decision = promoter.decide(score, policy)
     action = decision["action"]
+    demoted = policy.metadata.status == POLICY_STATUS_DEMOTED
     extra: Dict[str, Any] = {}
     if action == "demote" and len(steps) < MIN_STEPS_TO_DEMOTE:
         action = "keep"
         extra["reason"] = f"insufficient_data: {len(steps)} steps < {MIN_STEPS_TO_DEMOTE} needed to demote"
+    elif action == "promote" and demoted and len(steps) < MIN_STEPS_TO_DEMOTE:
+        action = "keep"
+        extra["reason"] = f"insufficient_data: {len(steps)} steps < {MIN_STEPS_TO_DEMOTE} needed to re-promote"
 
+    stamp = (now or datetime.now(timezone.utc)).isoformat()
     if action == "promote":
+        if demoted:
+            policy.metadata.status_since = stamp
         policy.metadata.source = "drpg-evolved"
         policy.metadata.status = POLICY_STATUS_ACTIVE
         policy.metadata.version += 1
         policy.metadata.updated_at = datetime.utcnow().isoformat() + "Z"
         backend.store(policy)
     elif action == "demote":
-        if policy.metadata.status == POLICY_STATUS_DEMOTED:
+        if demoted:
             extra["already_demoted"] = True
         else:
             policy.metadata.source = "drpg-demoted"
             policy.metadata.status = POLICY_STATUS_DEMOTED
+            policy.metadata.status_since = stamp
             policy.metadata.version += 1
             policy.metadata.updated_at = datetime.utcnow().isoformat() + "Z"
             backend.store(policy)

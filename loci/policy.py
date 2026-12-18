@@ -14,6 +14,7 @@ Provides:
 10. validate_policy(): constraint checking
 """
 
+import hashlib
 import logging
 import math
 import os
@@ -421,6 +422,7 @@ class PolicyMetadata:
     version: int = 1
     source: Optional[str] = None  # e.g., "REA_HERMES_ENHMENT", "DRPG-evolution"
     status: str = "active"        # "active" | "demoted": DRPG demotion persists here (see effective_constraints_for)
+    status_since: Optional[str] = None  # UTC ISO time of the last status change; evolution scores rows since then
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)
@@ -590,6 +592,29 @@ class Policy:
 
 POLICY_STATUS_ACTIVE = "active"
 POLICY_STATUS_DEMOTED = "demoted"
+
+
+#: Share of a demoted policy's governed calls that still run under it (probation), so evolution can see whether
+#: it has become good again.  $LOCI_POLICY_PROBATION_SHARE overrides; a value that is not a number in [0, 1] is ignored.
+PROBATION_SHARE_DEFAULT = 0.1
+PROBATION_SHARE_ENV = "LOCI_POLICY_PROBATION_SHARE"
+
+
+def probation_share(environ: Optional[Mapping[str, str]] = None) -> float:
+    """The probation share: $LOCI_POLICY_PROBATION_SHARE when it is a number in [0, 1], else 0.1."""
+    raw = (os.environ if environ is None else environ).get(PROBATION_SHARE_ENV)
+    try:
+        value = float(raw) if raw is not None else PROBATION_SHARE_DEFAULT
+    except ValueError:
+        return PROBATION_SHARE_DEFAULT
+    return value if math.isfinite(value) and 0.0 <= value <= 1.0 else PROBATION_SHARE_DEFAULT
+
+
+def probation_selected(call_id: str, share: float) -> bool:
+    """Is the call *call_id* on probation?  Deterministic: the first 32 bits of sha256(call_id), as a fraction of
+    2**32, below *share*.  Share 0 selects nothing, share 1 selects every call."""
+    fraction = int(hashlib.sha256(call_id.encode("utf-8")).hexdigest()[:8], 16) / 2 ** 32
+    return fraction < share
 
 
 def effective_constraints_for(policy: Policy, **kwargs: Any) -> Optional[Dict[str, int]]:

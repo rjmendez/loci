@@ -39,13 +39,16 @@ Without this, policies are aspirational. With it, they are measurable.
 
 **Automatically, by `litellm_call(..., policy_id="<id>")`** (optional parameter, off by default). The call runs
 under the stored policy: an active policy sets the tier and refuses a context longer than its effective
-`max_context_chars`; a demoted one is not applied. One row is recorded per call with
-`context={"source": "litellm_call", "policy_applied": ..., "outcome": ...}`, `r_cor` 1.0 when the model returned
-non-empty content (0.0 for empty, error, refused), `r_step` -0.01. An unknown policy_id is refused without a call
+`max_context_chars`; a demoted one is applied only on probation (a hash-selected share of calls, default 0.1). One
+row is recorded per call with `context={"source": "litellm_call", "policy_applied": ..., "probation": ..., "outcome": ...}`,
+`r_cor` 1.0 only for complete text (valid JSON when requested) and 0.0 for empty, truncated, invalid JSON, error,
+or a refused (constraint-violating) call; `r_step` -0.01. An unknown policy_id is refused without a call
 and without a row. These rows feed DRPG evolution directly (see docs/drpg_loop.md, "Adherence rows are steps").
 
 **Manually, with `mcp__loci__policy_adherence_record`.** Such rows have no `source` and appear in the report
-below, but they never feed evolution (no caller identity, same reason `policy_trajectory_push` was removed).
+below, but they never become evolution steps on their own (no caller identity, same reason
+`policy_trajectory_push` was removed). Given the `call_id` of a governed call (`policy.call_id` in the
+litellm_call result) the row is an outcome label: its r_cor replaces that call's grade in evolution.
 Policy ids must match `^[a-z0-9][a-z0-9_.-]{0,63}$`; any other id is not written.
 
 ```python
