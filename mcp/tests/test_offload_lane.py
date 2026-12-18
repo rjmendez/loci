@@ -615,11 +615,10 @@ def test_json_fmt_malformed_fenced_reply_falls_back(env, monkeypatch):
 
 @pytest.mark.parametrize("text, expected", [
     ('{"a": 1}', '{"a": 1}'),
-    ('  [1, 2]\n', '[1, 2]'),
+    ('  {"a": [1, 2]}\n', '{"a": [1, 2]}'),
     ('```json\n{"a": 1}\n```', '{"a": 1}'),
-    ('```\n[1, 2]\n```', '[1, 2]'),
+    ('\n  ```\n{"b": 2}\n```  \n', '{"b": 2}'),
     ('```JSON\r\n{"a": 1}\r\n```\r\n', '{"a": 1}'),
-    ('Here you go:\n{"a": {"b": 2}}\nHope that helps.', '{"a": {"b": 2}}'),
 ])
 def test_json_reply_extracts_the_document(text, expected):
     assert offload_lane.json_reply(text) == expected
@@ -628,6 +627,42 @@ def test_json_reply_extracts_the_document(text, expected):
 @pytest.mark.parametrize("text", ["", "   ", "not json", '```json\n{"a": 1,\n```', '{"a": 1', "```json\n```"])
 def test_json_reply_none_without_a_document(text):
     assert offload_lane.json_reply(text) is None
+
+
+# A JSON object somewhere in prose is not the answer: the first object in the text wins, and that is an example, a
+# refusal's empty object or the first of two fences as often as it is the answer. Only a whole-reply document counts.
+_EXAMPLE_THEN_ANSWER = ('The format is {"label": "example", "confidence": 1.0}. My answer:\n'
+                        '{"label": "negative", "confidence": 0.4}')
+_REFUSAL_EMPTY_OBJECT = "I cannot answer that. {} "
+_TWO_FENCES = '```json\n{"label": "draft"}\n```\nCorrected:\n```json\n{"label": "final"}\n```'
+
+
+@pytest.mark.parametrize("text", [_EXAMPLE_THEN_ANSWER, _REFUSAL_EMPTY_OBJECT, _TWO_FENCES,
+                                  'Here you go:\n{"a": {"b": 2}}\nHope that helps.'])
+def test_json_reply_refuses_an_object_embedded_in_prose(text):
+    assert offload_lane.json_reply(text) is None
+
+
+def test_json_reply_single_fence_is_the_positive_twin_of_two_fences():
+    """Same fence as the first of _TWO_FENCES, alone in the reply: accepted."""
+    assert offload_lane.json_reply('```json\n{"label": "draft"}\n```') == '{"label": "draft"}'
+
+
+@pytest.mark.parametrize("text", ["42", '"text"', "[1, 2]", "null", "true", '```json\n[{"a": 1}]\n```'])
+def test_json_reply_requires_an_object(text):
+    assert offload_lane.json_reply(text) is None
+
+
+def test_json_fmt_refusal_with_empty_object_falls_back(env, monkeypatch):
+    """End to end: the refusal + {} reply is not served as an ok JSON answer; the call goes to Ollama."""
+    runner, _ = env
+    posts = []
+    FakeOpenAI(monkeypatch, lambda url, body: (posts.append(url), chat_reply('{"label": "neutral"}'))[1])
+    runner.ask_out = json.dumps({"answer": _REFUSAL_EMPTY_OBJECT, "model": "simple-tier"})
+    r = L.generate("p", role="triage", fmt="json")
+    assert (r["ok"], r["text"], r["model"]) == (True, '{"label": "neutral"}', "qwen2.5:3b")
+    assert "tier" not in r
+    assert len(posts) == 1
 
 
 def test_down_lane_is_cached_and_skipped_until_ttl(env, monkeypatch):
@@ -678,3 +713,32 @@ def test_ask_without_name_caches_nothing(env):
     runner.ask_rc = 1
     assert offload_lane.ask(lane, "p")["why"] == "command lane exited 1"
     assert offload_lane.available("copilot", lane) is True
+
+
+def test_successful_ask_clears_a_down_mark(env):
+    """One caller's timeout marks the lane down; a concurrent caller's ask that then succeeds marks it up again,
+    so the lane is not withheld from everyone for a TTL because of one slow request."""
+    runner, _ = env
+    lane = backends.offload_lane("copilot")
+    assert offload_lane.available("copilot", lane) is True
+    runner.ask_exc = subprocess.TimeoutExpired(CMD, 180)
+    assert offload_lane.ask(lane, "p", name="copilot")["ok"] is False
+    assert offload_lane.available("copilot", lane) is False
+    runner.ask_exc = None
+    assert offload_lane.ask(lane, "p", name="copilot") == {"ok": True, "text": "hello", "why": ""}
+    assert offload_lane.available("copilot", lane) is True
+    assert len(runner.healths()) == 1
+
+
+def test_content_failure_does_not_clear_a_down_mark(env):
+    """Twin: after the same timeout, a reply with no text is not proof the lane is up; it stays down."""
+    runner, _ = env
+    lane = backends.offload_lane("copilot")
+    assert offload_lane.available("copilot", lane) is True
+    runner.ask_exc = subprocess.TimeoutExpired(CMD, 180)
+    offload_lane.ask(lane, "p", name="copilot")
+    runner.ask_exc = None
+    runner.ask_out = "  \n"
+    assert offload_lane.ask(lane, "p", name="copilot")["why"] == "command lane returned no text"
+    assert offload_lane.available("copilot", lane) is False
+    assert len(runner.healths()) == 1

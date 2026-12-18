@@ -138,12 +138,19 @@ def mark_down(name: str) -> None:
         _CACHE[name] = (_clock(), False)
 
 
+def mark_up(name: str) -> None:
+    """Record ``name`` as available now: a reply proves the lane answers, whatever another caller's timeout said."""
+    with _lock_for(name):
+        _CACHE[name] = (_clock(), True)
+
+
 def ask(lane: dict, prompt: str, name: Optional[str] = None) -> dict:
     """Run one prompt through the lane. Returns ``{'ok','text','why'}``; never raises.
 
     When ``name`` is given, a lane that could not answer at all (timeout, failed to start, non-zero exit) is
     cached as unavailable for ``cache_ttl_s``: the next calls skip it instead of each paying the same failure.
-    A reply whose content is unusable (no text, no answer) is not a down lane and is not cached.
+    A reply whose content is unusable (no text, no answer) is not a down lane and is not cached. A reply with text
+    marks the lane up again, so one caller's timeout does not withhold the lane from everyone for a TTL.
     """
     cmd = list(lane["command"]) + ["ask", "--prompt", "-"] + list(lane.get("ask_args", []))
     if not lane["allow_cloud"]:
@@ -167,6 +174,8 @@ def ask(lane: dict, prompt: str, name: Optional[str] = None) -> dict:
         return {"ok": False, "text": "", "why": why}
     if not text.strip():
         return {"ok": False, "text": "", "why": "command lane returned no text"}
+    if name:
+        mark_up(name)
     return {"ok": True, "text": text[: int(lane["max_chars"])], "why": ""}
 
 
@@ -188,29 +197,28 @@ _FENCE = re.compile(r"^\s*```[A-Za-z0-9_-]*[ \t]*\r?\n(.*?)\r?\n?```\s*$", re.DO
 
 
 def json_reply(text: str) -> Optional[str]:
-    """The JSON document in a lane reply, as text, or None when there is none.
+    """The JSON object that is the whole lane reply, as text, or None when the reply is anything else.
 
     The lane is a chat model answering through a tool, not Ollama with ``format=json``: asked for "JSON only" it
     usually wraps the object in a Markdown fence (measured 2026-12-18: the router replied
-    ```` ```json\n{...}\n``` ````). A bare document, a document in one fence, or one object inside surrounding
-    prose is accepted; the object found in prose is re-serialised so the caller can ``json.loads`` it.
+    ```` ```json\n{...}\n``` ````). Accepted: a bare JSON object spanning the reply, or one fence spanning the
+    reply (surrounding whitespace allowed) whose content is a JSON object. Refused (None, so the caller falls
+    back): an object inside prose -- the first object in prose is as often an example, a refusal's ``{}`` or the
+    first of two fences as it is the answer -- and any document that is not an object (``42``, ``"text"``,
+    ``[1, 2]``).
     """
     if not isinstance(text, str) or not text.strip():
         return None
-    for candidate in (text, (_FENCE.match(text) or [None, None])[1]):
+    fence = _FENCE.match(text)
+    for candidate in (text, fence.group(1) if fence else None):
         if candidate is None:
             continue
         try:
-            json.loads(candidate)
+            doc = json.loads(candidate)
         except ValueError:
             continue
-        return candidate.strip()
-    try:
-        import model_json
-        obj = model_json.extract_json_object(text)
-    except Exception:
-        obj = None
-    return json.dumps(obj) if isinstance(obj, dict) else None
+        return candidate.strip() if isinstance(doc, dict) else None
+    return None
 
 
 def lane_for(name: Optional[str]) -> Optional[dict]:
