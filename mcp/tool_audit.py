@@ -77,8 +77,10 @@ _SECRET_KEY_RE = re.compile(
 # separator follows at once, so max_tokens / token_count / secret_scan are not names. A *_key name counts only for
 # the credential kinds (api, access, secret, private, signing, ...): primary_key, sort_key, cache_key, public_key,
 # idempotency_key and monkey/hotkey are not secrets.
+# pwd needs a prefix segment (MYSQL_PWD, db-pwd) or JSON quotes ("pwd"): a bare PWD is the shell's working directory.
 _SECRET_NAME = (r"(?:[a-z0-9_-]*(?:token|secret|passw(?:or)?d|passphrase)"
-                r"|[a-z0-9_-]*(?:api|access|secret|private|signing|client|auth|encryption|master|session)[_-]?key)")
+                r"|[a-z0-9_-]*(?:api|access|secret|private|signing|client|auth|encryption|master|session)[_-]?key"
+                r"|[a-z0-9_-]*[a-z0-9][_-]pwd|(?<=[\"'])pwd)")
 _SECRET_PAIR_RE = re.compile(
     r"(?i)(?P<q>[\"']?)\b(?P<name>" + _SECRET_NAME + r")(?P=q)(?P<sep>\s*[=:]\s*)"
     r"(?P<value>\"(?:[^\"\\]|\\.)*\"|'[^']*'|[^\s,;}]+)")
@@ -116,6 +118,8 @@ def _pair_repl(m: "re.Match") -> str:
     q = m.group("q")
     if not q:
         return f"{m.group('name')}={REDACTED}"
+    if m.group("value").lower() in ("true", "false", "null"):
+        return m.group(0)      # a JSON flag ("is_secret": true) names no secret value; numbers are still redacted
     vq = m.group("value")[0] if m.group("value")[0] in "\"'" else q
     return f"{q}{m.group('name')}{q}{m.group('sep')}{vq}{REDACTED}{vq}"
 

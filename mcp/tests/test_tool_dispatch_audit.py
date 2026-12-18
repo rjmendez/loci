@@ -607,3 +607,32 @@ def test_camelcase_and_glued_secret_names_are_scrubbed(secret, expected):
 ])
 def test_plain_twins_of_glued_names_and_key_fields_are_not_scrubbed(text):
     assert tool_audit.scrub(text) == text
+
+
+# ---- re-review 3 (#567): *_pwd names, JSON booleans ------------------------------------------------------------
+
+@pytest.mark.parametrize("secret,expected", [
+    ("MYSQL_PWD=hunter2", "MYSQL_PWD=<redacted>"),
+    ("DB_PWD: hunter2", "DB_PWD=<redacted>"),
+    ("db-pwd=hunter2", "db-pwd=<redacted>"),
+    ('{"pwd": "hunter2"}', '{"pwd": "<redacted>"}'),
+    ('{"db_password": 12345678}', '{"db_password": "<redacted>"}'),   # a numeric secret is still a secret
+])
+def test_pwd_names_are_scrubbed(secret, expected):
+    assert tool_audit.scrub(f"see {secret} here") == f"see {expected} here"
+
+
+@pytest.mark.parametrize("text", [
+    "PWD=/home/u",
+    "cd $PWD; pwd: /srv",
+    '{"is_secret": true, "has_token": false, "api_key": null}',
+])
+def test_shell_pwd_and_json_booleans_are_not_scrubbed(text):
+    """Twins: the shell's working directory is not a password, and a JSON true/false/null names no secret value."""
+    assert tool_audit.scrub(text) == text
+
+
+def test_json_boolean_twin_with_a_string_value_is_scrubbed():
+    """Same keys with string values are secrets and go."""
+    assert tool_audit.scrub('{"is_secret": "s3cr3t", "has_token": "abc123"}') == \
+        '{"is_secret": "<redacted>", "has_token": "<redacted>"}'
