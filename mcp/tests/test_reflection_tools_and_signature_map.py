@@ -135,6 +135,12 @@ class TestHermesToolAudit(unittest.TestCase):
         self.assertEqual(out["warnings"], {"hermes tool-audit warn(dangerous:rm -r): bash": 1})
         self.assertEqual(out["errors"], {})
 
+    def test_a_flag_signature_keeps_the_verdict_and_drops_per_call_detail(self):
+        records = [dict(HERMES_AUDIT[0], tool="write", decision=f"INJECTION-SUSPICIOUS(credential sending) paths=['/x/{n}.md']")
+                   for n in ("a", "b")]
+        out = _scan("hermes_log", _jsonl(*records), name="tool-audit.log")
+        self.assertEqual(out["warnings"], {"hermes tool-audit injection-suspicious(credential sending): write": 2})
+
     def test_a_plain_text_hermes_line_still_names_its_tool(self):
         out = _scan("hermes_log", ["2026-01-01 00:00:01,100 INFO agent: tool_name=web_search done"], name="agent.log")
         self.assertEqual(out["tools"], {"web_search": 1})

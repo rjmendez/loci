@@ -1532,6 +1532,7 @@ def _scan_claude_blocks(blocks: list, scan: "_ReflectionScan") -> None:
 
 
 _HERMES_AUDIT_FLAGGED = ("WARN", "DENY", "BLOCK", "INJECTION")
+_HERMES_AUDIT_VERDICT_RE = re.compile(r"[^()]*(?:\([^()]*\))?")
 
 
 def _scan_hermes_audit_record(raw: str, scan: "_ReflectionScan") -> bool:
@@ -1552,7 +1553,9 @@ def _scan_hermes_audit_record(raw: str, scan: "_ReflectionScan") -> bool:
     scan.tool_counts[tool] += 1
     decision = str(record.get("decision") or "")
     if decision.upper().startswith(_HERMES_AUDIT_FLAGGED):
-        scan.scan_line(f"hermes tool-audit {decision[:80]}: {tool}", severity="warning")
+        # The verdict and its reason only; trailing detail (matched paths, previews) varies per call.
+        verdict = _HERMES_AUDIT_VERDICT_RE.match(decision).group(0).strip()
+        scan.scan_line(f"hermes tool-audit {verdict[:80]}: {tool}", severity="warning")
     return True
 
 
