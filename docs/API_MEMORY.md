@@ -307,7 +307,9 @@ a whole single-source backlog into one summary. Real runs repeat the pass with
 have a backlog, so episodic degradation, MEMORIA dedup and the fleet census run once.
 A session whose later-pass sleep raises is recorded in `error_details` and not retried;
 the other sessions continue, and its last known backlog stays in `backlog_remaining`
-(`stopped: session_errors` when nothing else is left).
+(`stopped: session_errors` when nothing else is left). A session the library reports as
+failed in pass 1 also ends the run as `session_errors` (its backlog is unknown, so it adds
+nothing to `backlog_remaining`) unless a later full pass sleeps it.
 `error_details` (each tagged with its `pass`), `model_refresh` and `pass_details` cover
 every pass. One process-wide lock serialises capped runs, because the batch size is a
 module global and tools run on several worker threads. Each summary keeps its own
