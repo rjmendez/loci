@@ -13498,8 +13498,8 @@ def policy_adherence_record(
     litellm_call(policy_id=...) governed (its result's ``policy.call_id``) and made by the same caller, this is
     an outcome label instead (``labels/<policy_id>.jsonl``): its r_cor (0..1, latest wins) replaces that call's
     graded r_cor in DRPG evolution. Only a transport-bound owner of the policy may label: an unbound caller gets
-    ``status: "unbound_caller"``, a caller not in the policy's owners ``status: "not_owner"``, and nothing is
-    written. Another caller's call, and any call whose caller was not identified, is refused. A label for a governed call that has rotated out of the evolution window returns
+    ``status: "unbound_caller"``, a caller not in the policy's owners ``status: "not_owner"``, a refused or
+    ungraded call (never graded, so a label could not apply) ``status: "not_graded"``, and nothing is written. Another caller's call, and any call whose caller was not identified, is refused. A label for a governed call that has rotated out of the evolution window returns
     ``status: "rotated_out"`` and writes nothing."""
     if not _ADHERENCE_AVAILABLE:
         return json.dumps({"error": "adherence module unavailable"})
@@ -13533,7 +13533,7 @@ def policy_adherence_record(
                                       caller_bound=caller_bound, owners=policy_owners(PolicyBackend().load(policy_id)))
             out = {"recorded": ok, "policy_id": policy_id, "call_id": call_id}
             out.update({"label": True} if ok else {"error": reason})
-            if not ok and reason.startswith(("unbound_caller:", "not_owner:")):
+            if not ok and reason.startswith(("unbound_caller:", "not_owner:", "not_graded:")):
                 out["status"] = reason.split(":", 1)[0]
             return json.dumps(out)
         recorded = store.record_manual(rec)

@@ -174,14 +174,16 @@ def _rotated_governed_calls(rotated: Path) -> Optional[frozenset]:
 
 
 def rotated_out_call(adherence_dir: Path, policy_id: str, call_id: str) -> bool:
-    """Is *call_id* a governed call of *policy_id* that is only in a rotated file (``<id>.jsonl.<k>``)?  Evolution
+    """Is *call_id* a governed call of *policy_id* that is only in a rotated file (``<id>.jsonl.<k>``, in
+    *adherence_dir* or its ``unowned/`` side directory)?  Evolution
     reads the live file only, so a label for such a call would never apply.  A rotated file is parsed once per
     (path, mtime, size): repeated labels for unknown call_ids do not re-read every rotation."""
-    path = Path(adherence_dir) / f"{validate_policy_id(policy_id)}.jsonl"
-    for _, rotated in _rotations(path):
-        calls = _rotated_governed_calls(rotated)
-        if calls is not None and call_id in calls:
-            return True
+    name = f"{validate_policy_id(policy_id)}.jsonl"
+    for path in (Path(adherence_dir) / name, Path(adherence_dir) / UNOWNED_SUBDIR / name):
+        for _, rotated in _rotations(path):
+            calls = _rotated_governed_calls(rotated)
+            if calls is not None and call_id in calls:
+                return True
     return False
 
 
@@ -191,7 +193,8 @@ def record_label(adherence_dir: Path, policy_id: str, call_id: str, r_cor: Any, 
     """Label the governed call *call_id* of *policy_id* with *r_cor* (0..1).  Only a transport-bound caller
     (*caller_bound*) that is one of the policy's *owners* may label, and only a call that caller made.  Returns
     ``(True, "labelled")`` or ``(False, reason)``; a refused caller's reason starts with ``unbound_caller:`` or
-    ``not_owner:``.  Nothing is written on False."""
+    ``not_owner:``, a refused or ungraded call's (it is never graded, so a label could not apply) with
+    ``not_graded:``.  Nothing is written on False."""
     value = _label_value(r_cor)
     if value is None:
         return False, f"r_cor {r_cor!r} not in [0, 1]"
@@ -200,10 +203,14 @@ def record_label(adherence_dir: Path, policy_id: str, call_id: str, r_cor: Any, 
                        "only a token-bound owner may label")
     if caller not in frozenset(owners):
         return False, f"not_owner: {caller} does not own policy {policy_id}"
-    row = next((r for r in reversed(read_records(adherence_dir, policy_id, MAX_FILE_ROWS))
+    row = next((r for d in (Path(adherence_dir), Path(adherence_dir) / UNOWNED_SUBDIR)
+                for r in reversed(read_records(d, policy_id, MAX_FILE_ROWS))
                 if is_governed(r) and r.call_id == call_id), None)
     if row is None:
         return False, f"unknown call_id {call_id}"
+    outcome = row.context.get("outcome") if isinstance(row.context, dict) else None
+    if outcome in REFUSAL_OUTCOMES or outcome in UNGRADED_OUTCOMES:
+        return False, f"not_graded: call {call_id} was {outcome}; refused and ungraded calls cannot be labelled"
     owner = row.context.get("caller")
     if owner == UNKNOWN_CALLER:
         return False, f"caller unknown: call {call_id} has no identified owner"

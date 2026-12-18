@@ -507,3 +507,114 @@ def test_rows_in_the_unowned_file_stay_ungraded_after_their_caller_becomes_an_ow
     for _ in range(5):
         call(rec=_Recorder(content=""), model="medium-tier", policy_id="pu", bound_as="stranger")
     assert _decision(_evolve(home, "pu")) == ("demote", 5, 5)
+
+
+# ---------------------------------------------------------------------------
+# Review fixes 6
+# ---------------------------------------------------------------------------
+
+def _gov_row(i, caller, bound, outcome, ts, r_cor=0.0):
+    return PolicyAdherenceRecord(
+        policy_id="ps", call_id=f"s{i}", tier_requested="standard", model_requested="m", model_used="m",
+        was_downgraded=False, r_cor=r_cor, r_step=-0.01, timestamp=ts,
+        context={"source": "litellm_call", "policy_applied": True, "probation": False, "outcome": outcome,
+                 "caller": caller, "caller_bound": bound})
+
+
+def _owner_rows_then(home, side_ts):
+    _policy(home, "ps")
+    store = AdherenceStore(home / "adherence")
+    for i in range(5):
+        store.record(_gov_row(i, OWNER, True, "empty", f"2026-07-01T00:00:0{i}+00:00"))
+    if side_ts:
+        store.record_unowned(_gov_row(9, "stranger", True, "ok", side_ts, r_cor=1.0))
+    assert _evolve(home, "ps")["action"] == "demote"
+    return PolicyBackend(home / "policies").load("ps").metadata.status_since
+
+
+def test_a_newer_stranger_row_does_not_move_the_demotion_stamp(home):
+    # the stamp is the newest *graded* row read: a side-file row is never read as a step, so it must not stamp
+    assert _owner_rows_then(home, "2026-07-09T00:00:00+00:00") == "2026-07-01T00:00:04+00:00"
+
+
+def test_without_a_side_row_the_stamp_is_the_owners_newest_row(home):
+    assert _owner_rows_then(home, None) == "2026-07-01T00:00:04+00:00"
+
+
+def _small_side_file(monkeypatch):
+    from loci import adherence as adh
+    monkeypatch.setattr(adh, "append_bounded",
+                        lambda path, line, max_rows=3, keep_rotated=5, _real=adh.append_bounded:
+                        _real(path, line, max_rows=3, keep_rotated=keep_rotated))
+
+
+def _label_tool(cid, bound_as, pid="pf"):
+    sys.path.insert(0, str(REPO / "mcp"))
+    import caller_identity
+    import server
+    with caller_identity.bound(bound_as):
+        return json.loads(server.policy_adherence_record(
+            policy_id=pid, call_id=cid, tier_requested="standard", model_requested="m", model_used="m",
+            was_downgraded=False, r_cor=0.0))
+
+
+def test_a_label_for_a_call_rotated_out_of_the_side_file_is_rotated_out(home, call, monkeypatch):
+    _small_side_file(monkeypatch)
+    _policy(home, "pf")
+    for i in range(4):
+        call(model="medium-tier", policy_id="pf", bound_as="stranger", call_id=f"call-{40 + i}")
+    assert [p.name for p in (home / "adherence" / "unowned").glob("pf.jsonl.*")] == ["pf.jsonl.1"]
+    assert _label_tool("call-40", "stranger") == {
+        "recorded": False, "policy_id": "pf", "call_id": "call-40", "status": "rotated_out",
+        "error": "call call-40 has rotated out of the evolution window; not labelled"}
+    assert not (home / "adherence" / "manual").exists()
+    # twin: a call still in the live side file is refused as not_owner, also without a manual row
+    assert _label_tool("call-43", "stranger")["status"] == "not_owner"
+    assert not (home / "adherence" / "manual").exists()
+
+
+def test_the_owner_cannot_label_its_refused_or_ungraded_call(home, call):
+    from loci.litellm_client import LLMHTTPError
+    _policy(home, "pf")
+    call(model="medium-tier", policy_id="pf", content="x" * 9000, bound_as=OWNER, call_id="call-50")   # refused
+    call(rec=_Recorder(exc=LLMHTTPError(503, "down")), model="medium-tier", policy_id="pf", bound_as=OWNER,
+         call_id="call-51")                                                                            # error
+    assert _label_tool("call-50", OWNER) == {
+        "recorded": False, "policy_id": "pf", "call_id": "call-50", "status": "not_graded",
+        "error": "not_graded: call call-50 was context_over_limit; refused and ungraded calls cannot be labelled"}
+    assert _label_tool("call-51", OWNER) == {
+        "recorded": False, "policy_id": "pf", "call_id": "call-51", "status": "not_graded",
+        "error": "not_graded: call call-51 was error; refused and ungraded calls cannot be labelled"}
+    assert not (home / "adherence" / "labels").exists()
+    assert not (home / "adherence" / "manual").exists()
+    # twin: the owner's graded call is labelled
+    call(model="medium-tier", policy_id="pf", bound_as=OWNER, call_id="call-52")
+    assert _label_tool("call-52", OWNER)["label"] is True
+
+
+def _active_promoting(home, owners, unowned_rows):
+    _policy(home, "pn", owners=owners)
+    store = TrajectoryStore(home / "trajectories")
+    for i in range(5):
+        store.push("pn", {"step": i, "action": "SEARCH", "reward": {
+            "r_ret": 1.0, "r_mem": 0.0, "r_ovp": 0.0, "r_bkp": 0.0, "r_ref": 0.0, "r_step": 0.0, "r_cor": 1.0}})
+    side = AdherenceStore(home / "adherence")
+    for i in range(unowned_rows):
+        side.record_unowned(PolicyAdherenceRecord(
+            policy_id="pn", call_id=f"u{i}", tier_requested="standard", model_requested="m", model_used="m",
+            was_downgraded=False, r_cor=1.0, r_step=-0.01,
+            context={"source": "litellm_call", "policy_applied": True, "probation": False, "outcome": "ok",
+                     "caller": "stranger", "caller_bound": True}))
+    return _evolve(home, "pn")
+
+
+def test_an_active_policy_without_owners_keeps_the_no_owner_reason(home):
+    out = _active_promoting(home, (), 3)
+    assert (out["action"], out["already_active"], out["no_owner"], out["reason"]) == \
+        ("keep", True, True, "no_owner: the policy has no owners, so none of its 3 governed calls is graded")
+
+
+def test_an_active_owned_policy_reports_already_active(home):
+    out = _active_promoting(home, (OWNER,), 3)
+    assert (out["action"], out["already_active"], out["no_owner"], out["reason"]) == \
+        ("keep", True, False, "already_active: the score would promote, but the policy is already active")

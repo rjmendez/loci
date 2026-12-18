@@ -156,6 +156,17 @@ Evolution and `policy_adherence_report` read both files: the side file is counte
 A caller bound as `"unknown"` (A2A binds it for a session token it cannot name) is treated as unbound: it owns
 nothing, and `policy_store` from it stores no owners.
 
+**Changing the owner list is not symmetric.** Owner status is applied at two different times:
+
+- **Added owner:** a row is routed when the call is recorded. Calls a caller made *before* it became an owner were
+  written to `unowned/` and are never graded, even after it is added; only its later calls count.
+- **Removed owner:** owner membership is checked again at evolve time. Rows of a *removed* owner sit in the graded
+  file but are dropped from grading (counted as `unowned_caller_calls`), and so are its labels.
+
+Labels are refused for a refused or ungraded call (`status: "not_graded"`): such a call is never a step, so a
+label could not apply. A label for a call that has rotated out of either the graded file or `unowned/` returns
+`status: "rotated_out"`.
+
 **Promote does not rewrite an active policy.** When the score would promote a policy that is already active,
 evolution writes nothing and reports `action: "keep"`, `already_active: true`,
 `reason: "already_active: the score would promote, but the policy is already active"`. `policy_evolve_all` and the

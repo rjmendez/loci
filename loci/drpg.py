@@ -539,7 +539,11 @@ def evolve_policy(
             # nothing changes, so nothing is written, the version stays, and it is not counted as promoted
             action = "keep"
             extra["already_active"] = True
-            extra["reason"] = "already_active: the score would promote, but the policy is already active"
+            if not owners and scan.unowned_caller:      # the more useful reason: nothing of its calls is graded
+                extra["reason"] = (f"no_owner: the policy has no owners, so none of its {scan.unowned_caller} "
+                                   "governed calls is graded")
+            else:
+                extra["reason"] = "already_active: the score would promote, but the policy is already active"
     elif action == "demote":
         if demoted:
             extra["already_demoted"] = True
