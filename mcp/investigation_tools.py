@@ -17,6 +17,7 @@ from datetime import datetime, timezone
 from typing import Optional
 
 import caller_identity
+import coordination_liveness
 from ladybug_ops import _ladybug_upsert_investigation
 from inv_store import (
     _acl_access_denied,
@@ -197,7 +198,7 @@ def _coordination_migrate_manifest(manifest: dict) -> dict:
 
 
 def _coordination_now_plus(seconds: float) -> str:
-    ts = datetime.now(timezone.utc).timestamp() + float(seconds)
+    ts = coordination_liveness.utcnow().timestamp() + float(seconds)
     return datetime.fromtimestamp(ts, timezone.utc).isoformat()
 
 
@@ -216,16 +217,7 @@ def _coordination_unmet_dependencies(manifest: dict, item: dict) -> list[str]:
 def _coordination_lease_expired(item: dict) -> bool:
     # A claim without a lease is not a live claim: treating it as held would let an
     # enqueue/import with owner_session but no lease lock the item forever.
-    expires = (item.get("lease_expires_at") or "").strip()
-    if not expires:
-        return True
-    try:
-        expires_dt = datetime.fromisoformat(expires.replace("Z", "+00:00"))
-        if expires_dt.tzinfo is None:
-            expires_dt = expires_dt.replace(tzinfo=timezone.utc)
-        return expires_dt <= datetime.now(timezone.utc)
-    except ValueError:
-        return True
+    return coordination_liveness.lease_expired(item)
 
 
 def _coordination_item_from_payload(payload: dict, *, require_id: bool = True) -> dict:
@@ -485,8 +477,15 @@ def investigation_queue_claim(
     owner_session: str,
     lease_seconds: float | int = 300,
     requesting_agent_id: Optional[str] = None,
+    takeover: bool = False,
 ) -> str:
-    """Claim / renew a queue item for a specific session with a lease TTL."""
+    """Claim / renew a queue item for a specific session with a lease TTL.
+
+    ``takeover=True`` takes a claim from another session explicitly. It is allowed only
+    while the current owner is stale (lease lapsed, or a heartbeating owner went quiet;
+    see ``investigation_queue_heartbeat``) and is refused while the owner is live. The
+    handoff ``from -> to`` with its timestamp is appended to the item's notes.
+    """
     _acl_denied = acl_denied_json(investigation_id, requesting_agent_id)
     if _acl_denied:
         return _acl_denied
@@ -498,6 +497,7 @@ def investigation_queue_claim(
             item_id=item_id,
             owner_session=owner_session,
             lease_seconds=lease_seconds,
+            takeover=takeover,
         ),
     )
 
@@ -508,6 +508,7 @@ def _queue_claim_locked(
     item_id: str,
     owner_session: str,
     lease_seconds: float | int = 300,
+    takeover: bool = False,
 ) -> str:
     # Runs under the investigation .lock with a fresh manifest (see _queue_locked).
     try:
@@ -524,10 +525,22 @@ def _queue_claim_locked(
     if item['state'] in {'done', 'blocked', 'cancelled'}:
         return _coordination_error(f"Queue item '{item_id}' is already final: {item['state']}")
     current_owner = item.get('owner_session')
-    if current_owner and current_owner != owner_session and not _coordination_lease_expired(item):
-        return _coordination_error(
-            f"Queue item '{item_id}' is already claimed by session '{current_owner}'."
-        )
+    handoff = None
+    if current_owner and current_owner != owner_session:
+        stale_reason = coordination_liveness.claim_stale_reason(manifest, item)
+        if takeover:
+            if stale_reason is None:
+                return _coordination_error(
+                    f"Queue item '{item_id}' is held by live session '{current_owner}'; takeover refused."
+                )
+            handoff = (
+                f"[handoff {coordination_liveness.utcnow().isoformat()}] "
+                f"{current_owner} -> {owner_session} ({stale_reason})"
+            )
+        elif not _coordination_lease_expired(item):
+            return _coordination_error(
+                f"Queue item '{item_id}' is already claimed by session '{current_owner}'."
+            )
     unmet = _coordination_unmet_dependencies(manifest, item)
     if unmet:
         # Report ids missing from this queue (legacy or cross-investigation strings)
@@ -550,8 +563,13 @@ def _queue_claim_locked(
     item['state'] = 'claimed'
     item['lease_expires_at'] = _coordination_now_plus(ttl)
     item['updated_at'] = _now()
+    if handoff:
+        item['notes'] = f"{item['notes']}\n{handoff}".strip() if item.get('notes') else handoff
     _save_manifest(manifest)
-    return json.dumps({"claimed": True, "item": item}, indent=2)
+    payload = {"claimed": True, "item": item}
+    if handoff:
+        payload["handoff"] = handoff
+    return json.dumps(payload, indent=2)
 
 
 def investigation_queue_complete(
@@ -687,8 +705,14 @@ def investigation_queue_status(
     item_id: Optional[str] = None,
     state: Optional[str] = None,
     requesting_agent_id: Optional[str] = None,
+    stale_only: bool = False,
 ) -> str:
-    """Return the queue snapshot or a single item's status."""
+    """Return the queue snapshot or a single item's status.
+
+    Each item carries derived ``owner_live`` (None unless claimed, or blocked with an
+    owner) and ``stale`` (a claim whose lease lapsed, or a claimed/blocked item whose
+    heartbeating owner went quiet). ``stale_only=True`` returns only stale items.
+    """
     _acl_denied = acl_denied_json(investigation_id, requesting_agent_id)
     if _acl_denied:
         return _acl_denied
@@ -712,13 +736,22 @@ def investigation_queue_status(
     # Derived, read-only fields: the stored state stays 'claimed' after a lease lapses,
     # so say explicitly whether the lease is live and whether the item can be claimed now.
     view = []
+    now = coordination_liveness.utcnow()
     for item in items:
         lease_expired = item.get('state') == 'claimed' and _coordination_lease_expired(item)
         open_state = item.get('state') == 'queued' or lease_expired
+        stale_reason = coordination_liveness.claim_stale_reason(manifest, item, now)
+        if stale_only and stale_reason is None:
+            continue
         view.append(dict(
             item,
             lease_expired=lease_expired,
             available=open_state and not _coordination_unmet_dependencies(manifest, item),
+            owner_live=(stale_reason is None) if (
+                item.get('state') == 'claimed'
+                or (item.get('state') == 'blocked' and item.get('owner_session'))
+            ) else None,
+            stale=stale_reason is not None,
         ))
     items = view
     payload = {
@@ -727,6 +760,38 @@ def investigation_queue_status(
         "item_count": len(items),
     }
     return json.dumps(payload, indent=2)
+
+
+def investigation_queue_heartbeat(
+    investigation_id: str,
+    owner_session: str,
+    lease_seconds: float | int = 300,
+    requesting_agent_id: Optional[str] = None,
+) -> str:
+    """Mark a session alive and renew every claim it holds in this investigation.
+
+    Records ``last_seen`` for ``owner_session`` and sets each of its claimed items'
+    lease to now + ``lease_seconds``. A session that heartbeats is reported stale
+    (and can be taken over with ``investigation_queue_claim(takeover=True)``) once
+    ``lease_seconds`` pass without another heartbeat, even if it claimed with a longer
+    lease. Sessions that never heartbeat keep the plain lease behaviour.
+    """
+    _acl_denied = acl_denied_json(investigation_id, requesting_agent_id)
+    if _acl_denied:
+        return _acl_denied
+
+    def _locked(manifest: dict) -> str:
+        try:
+            ttl = float(lease_seconds)
+            result = coordination_liveness.record_heartbeat(
+                manifest, str(owner_session or ""), ttl_seconds=ttl,
+            )
+        except (TypeError, ValueError) as exc:
+            return _coordination_error(str(exc))
+        _save_manifest(manifest)
+        return json.dumps(dict(result, heartbeat=True), indent=2)
+
+    return _queue_locked(investigation_id, _locked)
 
 
 def investigation_queue_list(
@@ -2342,5 +2407,6 @@ def register(mcp, get_memory_dir, deps):
         investigation_queue_release,
         investigation_queue_status,
         investigation_queue_list,
+        investigation_queue_heartbeat,
     ):
         mcp.tool()(fn)

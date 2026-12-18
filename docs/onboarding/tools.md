@@ -32,6 +32,7 @@ The MCP server exposes roughly 75 tools (the live catalogue lists 76; `mcp/` int
 - `investigation_export(investigation_id, include_embeddings?)` — export a portable JSON bundle.
 - `investigation_import(bundle_json, new_title?)` — import a bundle from `investigation_export`.
 - (plus `investigation_finding_provenance`, `investigation_reflect`, `investigation_note` above)
+- **Coordination queue liveness** — `investigation_queue_heartbeat(investigation_id, owner_session, lease_seconds?)` marks a session alive and renews every claim it holds in one call. `investigation_queue_status` adds `owner_live`/`stale` per item, and `stale_only=True` lists only stale items (lapsed lease, or a heartbeating owner silent for longer than its `lease_seconds`; owned `blocked` items count when their owner went quiet). `investigation_queue_claim(..., takeover=True)` takes a claim from a stale owner and appends `[handoff <ts>] <from> -> <to> (<reason>)` to the item's notes; it is refused while the owner is live. Sessions that never heartbeat keep the plain lease behaviour; a session that heartbeats once must keep heartbeating.
 
 ## Claim validation & verification
 
