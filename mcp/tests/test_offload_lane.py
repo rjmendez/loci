@@ -788,41 +788,101 @@ def test_mark_down_does_not_wait_for_an_in_flight_probe(env):
     assert runner.healths() == []
 
 
-def _blocked_probe(monkeypatch, rc):
-    """A health probe that starts, waits until released, then exits ``rc``; ask calls are unused here."""
+def _blocked_probe(monkeypatch, rc, clock=None, advance=0.0):
+    """A health probe that starts, waits until released, then exits ``rc``; ask calls are unused here.
+
+    With ``advance`` the fake clock moves forward as a real one would: once after the probe starts (before it
+    signals ``started``, so a mark made meanwhile is stamped later than the probe's start) and once more before it
+    returns (so a stamp taken after the probe is later than the mark)."""
     import threading
 
     started, release = threading.Event(), threading.Event()
 
     def run(cmd, input, timeout, env):
+        if clock is not None:
+            clock.t += advance
         started.set()
         release.wait(5.0)
+        if clock is not None:
+            clock.t += advance
         return rc, ""
 
     monkeypatch.setattr(offload_lane, "_run", run)
     return started, release
 
 
+@pytest.mark.parametrize("advance", [1.0, 0.0], ids=["clock-advances", "frozen-tie"])
 @pytest.mark.parametrize("mark, probe_rc, expected", [
     ("up", 1, True),      # a reply arrived while a probe that will fail was in flight
     ("down", 0, False),   # twin: a timeout arrived while a probe that will pass was in flight
 ])
-def test_a_mark_made_during_a_probe_wins_over_the_probe(env, monkeypatch, mark, probe_rc, expected):
-    """The probe started before the mark, so its result is older news: it must not overwrite the mark."""
+def test_a_mark_made_during_a_probe_wins_over_the_probe(env, monkeypatch, mark, probe_rc, expected, advance):
+    """The probe started before the mark, so its result is older news: it must not overwrite the mark.
+
+    clock-advances: probe starts at 1000, mark at 1001, probe returns at 1002 -- only a start stamp taken before
+    the probe tells the mark is newer. frozen-tie: every stamp is 1000 (a coarse clock); the mark still wins."""
     import threading
 
+    _, clock = env
     lane = backends.offload_lane("copilot")
-    started, release = _blocked_probe(monkeypatch, probe_rc)
+    started, release = _blocked_probe(monkeypatch, probe_rc, clock, advance)
     out = {}
     t = threading.Thread(target=lambda: out.update(ok=offload_lane.available("copilot", lane)))
     t.start()
     assert started.wait(5.0)
     (offload_lane.mark_up if mark == "up" else offload_lane.mark_down)("copilot")
+    assert offload_lane._CACHE["copilot"] == (1000.0 + advance, expected)
     release.set()
     t.join(5.0)
     assert out["ok"] is expected
-    assert offload_lane._CACHE["copilot"][1] is expected
+    assert offload_lane._CACHE["copilot"] == (1000.0 + advance, expected)
     assert offload_lane.available("copilot", lane) is expected
+
+
+def test_a_mark_in_the_check_then_store_window_is_not_overwritten(env, monkeypatch):
+    """After the probe, available() checks for a newer mark and then stores its own result. A mark_up that lands
+    between the check and the store (here: from the store's own _clock() call) must survive. The fake clock fires
+    the mark from another thread on that call; with the cache lock it waits for the store and then lands."""
+    import threading
+
+    runner, _ = env
+    runner.health = 1                                       # the probe says down
+    lane = backends.offload_lane("copilot")
+    times = iter([1000.0, 1002.0, 1003.0])                 # t0, the probe's store stamp, the mark's stamp
+    marker = {}
+
+    def clock():
+        now = next(times)
+        if now == 1002.0:                                  # available() is between its check and its store
+            marker["t"] = threading.Thread(target=offload_lane.mark_up, args=("copilot",))
+            marker["t"].start()
+            marker["t"].join(0.5)                          # unlocked: the mark lands now, inside the window
+        return now
+
+    monkeypatch.setattr(offload_lane, "_clock", clock)
+    assert offload_lane.available("copilot", lane) is False
+    marker["t"].join(5.0)
+    assert marker["t"].is_alive() is False
+    assert offload_lane._CACHE["copilot"] == (1003.0, True)
+
+
+def test_marks_do_not_wait_on_the_cache_lock_during_a_probe(env, monkeypatch):
+    """Twin of the window test: while a probe runs (no cache lock held), a mark lands at once."""
+    import threading
+
+    _, clock = env
+    lane = backends.offload_lane("copilot")
+    started, release = _blocked_probe(monkeypatch, 1, clock, 1.0)
+    t = threading.Thread(target=lambda: offload_lane.available("copilot", lane))
+    t.start()
+    assert started.wait(5.0)
+    m = threading.Thread(target=offload_lane.mark_up, args=("copilot",))
+    m.start()
+    m.join(5.0)
+    assert m.is_alive() is False
+    assert offload_lane._CACHE["copilot"] == (1001.0, True)
+    release.set()
+    t.join(5.0)
 
 
 @pytest.mark.parametrize("probe_rc, expected", [(1, False), (0, True)])

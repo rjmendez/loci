@@ -29,6 +29,9 @@ from typing import Callable, Optional
 _CACHE: dict = {}                             # lane name -> (probed_at, available)
 _LOCKS: dict = {}                             # lane name -> Lock (one in-flight health probe)
 _LOCKS_GUARD = threading.Lock()
+# Guards _CACHE's check-then-store in available() against a concurrent mark. Held only for a dict read and write,
+# never across a probe, so a mark never waits on one.
+_CACHE_LOCK = threading.Lock()
 _clock: Callable[[], float] = time.monotonic  # seam for tests
 
 # Environment a lane command may see. Everything else (LOCI_TOKEN, *_API_KEY, ...) is dropped
@@ -122,10 +125,11 @@ def available(name: str, lane: dict) -> bool:
         except Exception:
             ok = False
         # A mark_up/mark_down made while the probe ran (stamped at or after t0) is newer than the probe's answer.
-        newer = _CACHE.get(name)
-        if newer is not None and newer[0] >= t0:
-            return newer[1]
-        _CACHE[name] = (_clock(), ok)
+        with _CACHE_LOCK:
+            newer = _CACHE.get(name)
+            if newer is not None and newer[0] >= t0:
+                return newer[1]
+            _CACHE[name] = (_clock(), ok)
         return ok
 
 
@@ -141,15 +145,18 @@ def mark_down(name: str) -> None:
     """Record ``name`` as unavailable now, so ``available()`` answers False for one TTL without a probe.
 
     Not under ``_lock_for(name)``: ``available()`` holds that lock for a whole health probe, and an asking thread
-    must not wait behind it. A single dict store is atomic; a probe that finishes later records its own result.
+    must not wait behind it. It takes only _CACHE_LOCK (never held across a probe), so a probe that finishes later
+    sees this mark and keeps it.
     """
-    _CACHE[name] = (_clock(), False)
+    with _CACHE_LOCK:
+        _CACHE[name] = (_clock(), False)
 
 
 def mark_up(name: str) -> None:
     """Record ``name`` as available now: a reply proves the lane answers, whatever another caller's timeout said.
-    Lock-free for the same reason as ``mark_down``."""
-    _CACHE[name] = (_clock(), True)
+    Takes only _CACHE_LOCK, for the same reason as ``mark_down``."""
+    with _CACHE_LOCK:
+        _CACHE[name] = (_clock(), True)
 
 
 def ask(lane: dict, prompt: str, name: Optional[str] = None) -> dict:
