@@ -293,9 +293,77 @@ substrate, not a content-audit tool.
 
 - `dry_run`: preview the consolidation without executing it.
 
+**Summary cap**
+
+One summary folds at most `LOCI_CONSOLIDATE_MAX_ITEMS_PER_SUMMARY` working-memory items
+(default 100). Mnemosyne groups a pass by session and source; on its own it would fold
+a whole single-source backlog into one summary. Real runs repeat the pass with
+`mnemosyne.core.beam.SLEEP_BATCH_SIZE` set to the cap, oldest rows first, up to
+`LOCI_CONSOLIDATE_MAX_PASSES` (default 50) or until `LOCI_CONSOLIDATE_TIME_BUDGET_S`
+(default 900) is spent (elapsed `>=` budget), or a pass claims nothing.
+`summary_cap.stopped` is `drained`, `max_passes`, `time_budget` or `session_errors`, and
+`backlog_remaining` counts what is left. Pass 1 is the full
+`sleep_all_sessions`; later passes run only the per-session sleep for sessions that still
+have a backlog, so episodic degradation, MEMORIA dedup and the fleet census run once.
+A session whose later-pass sleep raises is recorded in `error_details` and not retried;
+the other sessions continue, and its last known backlog stays in `backlog_remaining`
+(`stopped: session_errors` when nothing else is left). A session the library reports as
+failed in pass 1 also ends the run as `session_errors` (its backlog is unknown, so it adds
+nothing to `backlog_remaining`) unless a later full pass sleeps it.
+`error_details` (each tagged with its `pass`), `model_refresh` and `pass_details` cover
+every pass. One process-wide lock serialises capped runs, because the batch size is a
+module global and tools run on several worker threads. Each summary keeps its own
+`summary_of` source ids. Dry runs list `planned_summaries` per session, with
+`item_count`, `source` and `ids`, for at most `max_passes` passes, and report the
+uncapped figure as `uncapped_summaries_created`. Rows past those passes, or past the
+library's preview limit (`preview_truncated: true`), are counted in
+`projected_backlog_remaining`.
+`result.summary_cap` says which of the two happened. If the installed Mnemosyne has no
+`SLEEP_BATCH_SIZE`, it reports `applied: false` with a reason. A bad cap value is an
+error and nothing runs. `bank_db` names the one Mnemosyne DB that the pass read.
+
+**LLM conflict validation**
+
+Off unless `LOCI_CONFLICT_LLM=1`. When on, real runs send each detected conflict pair to
+`{LOCI_CONFLICT_LLM_BASE_URL}/chat/completions` (default `LOCI_LITELLM_PROXY_URL`, then
+`http://127.0.0.1:4000`) with model `LOCI_CONFLICT_LLM_MODEL` (default `simple-tier`) and
+the key from `LOCI_CONFLICT_LLM_API_KEY`, `LOCI_LITELLM_API_KEY` or `LITELLM_MASTER_KEY` in
+`LOCI_LITELLM_ENV_FILE` (default `%LOCALAPPDATA%\litellm\.env`). At most
+`LOCI_CONFLICT_LLM_MAX_PER_RUN` (default 20) calls per run; pairs past the cap are counted
+in `skipped_cap`. A failed call fails open (no invalidation). `validated` counts only
+replies that parse into a verdict under the library's rules; everything else is `failed`:
+`transport_errors` (no reply, e.g. HTTP 500 after retries), `parse_errors` (a reply that
+is not a verdict; the library returns the same `(False, 0.0, None)` as a real "no
+conflict") and `validate_errors` (the validator raised). Plain http is allowed only to a
+loopback host without userinfo. `result.conflict_llm` reports `{enabled, model,
+max_calls, calls, validated, failed, transport_errors, parse_errors, validate_errors,
+confirmed, skipped_cap}`; the key is never returned. Dry runs make no LLM calls. The
+detector's settings are module globals, so the validation context holds the same
+process-wide (re-entrant) lock as the capped run, from patching to restoring. A caller
+waits at most `LOCI_CONSOLIDATE_LOCK_TIMEOUT_S` (default 10, >= 0) for that lock;
+`memory_consolidate` then returns `{"status": "busy", "error": ...}` without running. The
+library records a `cost_entries` row per parsed verdict in the bank's DB.
+
+**Scheduled runner**
+
+`scripts/mnemosyne_consolidate_scheduled.py` (`init`, `run`, `summary [--days N]`) runs
+the per-job activity gate for each bank and, when it fires, a capped consolidation. For
+`report_days` (7) after `install_date` it only dry-runs and previews conflicts; then it
+switches to real runs if `real_after_report_week` is true, logging a `mode_switch` line.
+Each run appends one JSON line to `~/.loci/logs/mnemosyne_consolidate.jsonl`. A bank also
+fires when the gate re-asks for a sleep that left its eligible rows pending
+(`pending_eligible`, `last_fire`). `max_calls_per_run` is one budget shared by every bank
+in a run. The runner sets `MNEMOSYNE_LLM_ENABLED` from `mnemosyne_llm_enabled` (default
+false) before importing mnemosyne. Report-mode previews write the library's
+`cost_entries` rows to `~/.loci/logs/mnemosyne_conflict_cost.db`, not the bank and not
+`~/.mnemosyne/data/cost_log.db`; `summary` sums `validated`/`failed` and
+`pairs_validated`/`pairs_failed` (log lines from before that split count their
+`llm.errors` as `failed`). A config without `mnemosyne_llm_enabled` (written before the
+key existed) means false.
+
 **Returns**
 
-On success: `{status:"ok", dry_run, result, causal_edges_inferred}` and, for real runs,
+On success: `{status:"ok", dry_run, result, causal_edges_inferred, bank_db}` and, for real runs,
 optionally `consolidation_quality_audit`. On internal failure: `{status:"error", error,
 type, causal_edges_inferred}`.
 

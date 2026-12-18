@@ -28,18 +28,38 @@ MAX_BODY_BYTES = 8 * 1024 * 1024
 Predict = Callable[[Sequence[Sequence[str]]], Sequence[float]]
 
 
-def load_predict(model_name: str, device: str) -> Predict:
-    """The sentence-transformers CrossEncoder's ``predict`` on *device*, serialised behind a lock."""
-    from sentence_transformers import CrossEncoder
+MAX_LENGTH = 512  # tokens per (query, document) pair; caps activation memory for long documents
 
-    model = CrossEncoder(model_name, device=device)
+
+def make_predict(model, release: Callable[[], None]) -> Predict:
+    """*model*'s ``predict`` serialised behind a lock, calling *release* after every call.
+
+    *release* hands torch's cached CUDA blocks back to the driver. Without it the caching allocator
+    kept the high-water mark of the largest batch (measured 2026-12-18: 1.7 GB -> 5.3 GB on the
+    2080 Ti within minutes), which the shared Ollama server then could not place models into.
+    """
     lock = threading.Lock()  # one CUDA stream per process: serialise scoring
 
     def predict(pairs):
         with lock:
-            return [float(s) for s in model.predict([list(p) for p in pairs])]
+            try:
+                return [float(s) for s in model.predict([list(p) for p in pairs])]
+            finally:
+                release()
 
     return predict
+
+
+def load_predict(model_name: str, device: str) -> Predict:
+    """The sentence-transformers CrossEncoder on *device* (fp16 on CUDA), wrapped by make_predict."""
+    import torch
+    from sentence_transformers import CrossEncoder
+
+    cuda = device.startswith("cuda")
+    model = CrossEncoder(model_name, device=device, max_length=MAX_LENGTH)
+    if cuda:
+        model.model.half()  # bge-reranker-v2-m3 scores the same order in fp16 at half the weights' VRAM
+    return make_predict(model, torch.cuda.empty_cache if cuda else (lambda: None))
 
 
 class _Bad(Exception):
