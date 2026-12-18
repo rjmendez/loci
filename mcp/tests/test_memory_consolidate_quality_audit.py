@@ -172,7 +172,7 @@ def test_memory_consolidate_quality_audit_positive_control_flags_lost_merge(monk
     assert len(calls) == 1
 
 
-def test_memory_consolidate_dry_run_shape_and_behavior_are_unchanged(monkeypatch):
+def test_memory_consolidate_dry_run_shape_includes_the_cap_and_no_audit(monkeypatch):
     fake_cls = _make_fake_mnemosyne()
     monkeypatch.setattr(server, "_load_mnemosyne_class", lambda: fake_cls)
     # The summary cap (consolidation_cap) projects the dry run against the beam
@@ -223,7 +223,8 @@ def test_memory_consolidate_dry_run_shape_and_behavior_are_unchanged(monkeypatch
                 ],
             }],
             "summary_cap": {"max_items_per_summary": 100, "applied": True,
-                            "mode": "dry_run_projection"},
+                            "mode": "dry_run_projection", "max_passes": 50,
+                            "projected_backlog_remaining": 0, "preview_truncated": False},
         },
         "causal_edges_inferred": 0,
         "bank_db": "",

@@ -87,7 +87,8 @@ def test_dry_run_reports_the_capped_plan_and_writes_nothing(wired):
     assert res["summaries_created"] == 9
     assert res["uncapped_summaries_created"] == 1
     assert res["summary_cap"] == {"max_items_per_summary": 100, "applied": True,
-                                  "mode": "dry_run_projection"}
+                                  "mode": "dry_run_projection", "max_passes": 50,
+                                  "projected_backlog_remaining": 0, "preview_truncated": False}
     plan = res["session_results"][0]["planned_summaries"]
     assert [p["item_count"] for p in plan] == [100] * 8 + [71]
     assert [i for p in plan for i in p["ids"]] == [f"wm-{i:04d}" for i in range(N)]
@@ -112,3 +113,42 @@ def test_bad_cap_is_reported_not_silently_uncapped(wired, monkeypatch):
     assert out["status"] == "error"
     assert out["type"] == "CapConfigError"
     assert written == []
+
+
+def test_real_library_later_passes_use_the_per_session_sleep(tmp_path, monkeypatch):
+    """Installed mnemosyne: pass 1 is sleep_all_sessions, passes 2..N the
+    per-session sleep; every summary still holds at most the cap."""
+    beam_mod = pytest.importorskip("mnemosyne.core.beam")
+    local_llm = pytest.importorskip("mnemosyne.core.local_llm")
+    if not hasattr(beam_mod, "SLEEP_BATCH_SIZE"):
+        pytest.skip("installed mnemosyne has no SLEEP_BATCH_SIZE")
+    monkeypatch.setenv("MNEMOSYNE_DATA_DIR", str(tmp_path))
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path / "hermes"))
+    monkeypatch.setenv("MNEMOSYNE_FLEET_ROOT", str(tmp_path / "hermes"))
+    monkeypatch.setattr(local_llm, "llm_available", lambda: False)
+    monkeypatch.setenv("MNEMOSYNE_NO_EMBEDDINGS", "1")   # no model download in tests
+    monkeypatch.setenv("LOCI_CONSOLIDATE_MAX_ITEMS_PER_SUMMARY", "10")
+    bm = beam_mod.BeamMemory(session_id="default", db_path=str(tmp_path / "m.db"))
+    bm.conn.executemany(
+        "INSERT INTO working_memory (id, content, source, timestamp, session_id, importance) "
+        "VALUES (?,?,?,?,?,?)",
+        [(f"wm-{i:03d}", f"fact {i} about topic {i * 7}", "loci-mcp",
+          f"2026-11-01T00:{i:02d}:00", "default", 0.5) for i in range(25)])
+    bm.conn.commit()
+
+    class M:
+        beam = bm
+        full = 0
+
+        def sleep_all_sessions(self, dry_run=False):
+            M.full += 1
+            return bm.sleep_all_sessions(dry_run=dry_run)
+
+    out = server._capped_sleep_all_sessions(M(), False)
+    summary_of = [len(r[0].split(",")) for r in bm.conn.execute(
+        "SELECT summary_of FROM episodic_memory WHERE source = 'sleep_consolidation' ORDER BY rowid")]
+    assert summary_of == [10, 10, 5]
+    assert M.full == 1
+    assert out["summary_cap"]["passes"] == 3
+    assert out["summary_cap"]["stopped"] == "drained"
+    assert out["items_consolidated"] == 25

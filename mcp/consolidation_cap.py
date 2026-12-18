@@ -6,29 +6,50 @@ Mnemosyne's sleep groups each pass by (session, source) and claims at most
 ``default``, so a pass folded the whole backlog (871 items, live finding
 09edf83a) into one AAAK summary.
 
-Real runs: set the batch size to the cap for the call and repeat passes until
-the backlog is drained (or ``max_passes``). Each pass claims the oldest ``cap``
-rows per session, so every summary holds at most ``cap`` source ids and the
-library still records them (``source_wm_ids``) per summary.
+Real runs: set the batch size to the cap and repeat passes until the backlog
+is drained, ``max_passes`` is reached or the wall-time budget is spent. Pass 1
+is the library's full ``sleep_all_sessions`` (consolidation plus its
+once-per-pass maintenance: episodic degradation, cross-session MEMORIA dedup,
+fleet census). Later passes, when a ``session_sleep`` callable is given, run
+only the per-session sleep for sessions that still have a backlog, so the
+maintenance runs once per call, not once per pass. Each pass claims the oldest
+``cap`` rows per session, so every summary holds at most ``cap`` source ids;
+the library records them (``summary_of``) per summary.
+
+``SLEEP_BATCH_SIZE`` is a module global, and the Loci server runs tools on
+several worker threads, so every capped run holds ``_LOCK`` for its whole
+duration: two concurrent runs would otherwise save and restore each other's
+value (review of #565: a 5000-row pass inside a capped run).
 
 Dry runs claim nothing, so repeating them would preview the same rows. One
-uncapped preview pass lists every eligible id; the ids are put in the
-library's own chronological order and split the way the batched passes would
-split them: consecutive slices of ``cap`` per session, grouped by source
-within a slice.
+preview pass (limited by the library to ``SLEEP_BATCH_SIZE`` rows per session)
+lists the eligible ids; they are put in the library's own chronological order
+and split the way the batched passes would split them: consecutive slices of
+``cap`` per session, grouped by source within a slice, at most ``max_passes``
+slices. Rows past that, or past the preview limit, are reported as
+``projected_backlog_remaining``. Rows with the same timestamp keep the
+preview's order; a real pass's ``ORDER BY`` leaves ties to SQLite, so the plan
+can differ from the run only in which tied rows fall either side of a chunk
+boundary (sizes and counts do not change).
 """
 from __future__ import annotations
 
 import os
+import threading
+import time
 from contextlib import contextmanager
-from typing import Any, Callable, Iterator, Mapping, Sequence
+from typing import Any, Callable, Iterator, Mapping, Optional, Sequence
 
 CAP_ENV = "LOCI_CONSOLIDATE_MAX_ITEMS_PER_SUMMARY"
 PASSES_ENV = "LOCI_CONSOLIDATE_MAX_PASSES"
+BUDGET_ENV = "LOCI_CONSOLIDATE_TIME_BUDGET_S"
 DEFAULT_CAP = 100
 DEFAULT_MAX_PASSES = 50
+DEFAULT_TIME_BUDGET_S = 900
 
-_SUM_KEYS = ("items_consolidated", "summaries_created", "llm_used", "errors",
+_LOCK = threading.Lock()
+
+_SUM_KEYS = ("items_consolidated", "summaries_created", "llm_used",
              "conflicts_resolved", "conflicts_detected_only")
 
 
@@ -55,6 +76,10 @@ def max_items_per_summary(env: Mapping[str, str] = os.environ) -> int:
 
 def max_passes(env: Mapping[str, str] = os.environ) -> int:
     return _positive_int(env, PASSES_ENV, DEFAULT_MAX_PASSES)
+
+
+def time_budget_s(env: Mapping[str, str] = os.environ) -> int:
+    return _positive_int(env, BUDGET_ENV, DEFAULT_TIME_BUDGET_S)
 
 
 @contextmanager
@@ -97,11 +122,128 @@ def sqlite_order_rows(conn: Any, ids: Sequence[str], chrono_sql: str,
     return [(mid, source) for _, _, mid, source in found]
 
 
-def _remaining(session_result: Mapping[str, Any], cap: int) -> int:
-    items = int(session_result.get("items_consolidated", 0) or 0)
-    if "eligible" in session_result:
-        return max(0, int(session_result.get("eligible") or 0) - items)
-    return cap if items >= cap else 0
+def _items(r: Mapping[str, Any]) -> int:
+    return int(r.get("items_consolidated", 0) or 0)
+
+
+def _unsupported(m: Any, dry_run: bool, cap: int) -> dict:
+    result = dict(m.sleep_all_sessions(dry_run=dry_run))
+    result["summary_cap"] = {"max_items_per_summary": cap, "applied": False,
+                             "reason": "mnemosyne beam module has no SLEEP_BATCH_SIZE"}
+    return result
+
+
+def _dry_run(m: Any, cap: int, order_rows: Callable, passes_limit: int) -> dict:
+    result = dict(m.sleep_all_sessions(dry_run=True))
+    total = 0
+    backlog = 0
+    truncated = False
+    session_results = []
+    for sr in result.get("session_results") or []:
+        sr = dict(sr)
+        ids = [str(i) for i in (sr.get("consolidated_ids") or [])]
+        eligible = sr.get("eligible")
+        if eligible is not None and int(eligible) > len(ids):
+            truncated = True
+            backlog += int(eligible) - len(ids)
+        if ids:
+            ordered = order_rows(ids)
+            kept = ordered[:cap * passes_limit]
+            backlog += len(ordered) - len(kept)
+            plan = plan_summaries(kept, cap)
+            sr["planned_summaries"] = plan
+            sr["uncapped_summaries_created"] = sr.get("summaries_created", 0)
+            sr["summaries_created"] = len(plan)
+        total += int(sr.get("summaries_created", 0) or 0)
+        session_results.append(sr)
+    result["session_results"] = session_results
+    result["uncapped_summaries_created"] = result.get("summaries_created", 0)
+    result["summaries_created"] = total
+    result["summary_cap"] = {"max_items_per_summary": cap, "applied": True,
+                             "mode": "dry_run_projection", "max_passes": passes_limit,
+                             "projected_backlog_remaining": backlog,
+                             "preview_truncated": truncated}
+    return result
+
+
+def _session_pass(session_sleep: Callable, pending: Mapping[str, int]) -> dict:
+    srs = []
+    for sid in pending:
+        sr = dict(session_sleep(sid))
+        sr["session_id"] = sid
+        srs.append(sr)
+    out: dict[str, Any] = {k: sum(int(s.get(k, 0) or 0) for s in srs) for k in _SUM_KEYS}
+    out["session_results"] = srs
+    out["errors"] = 0
+    out["error_details"] = []
+    out["model_refresh"] = {
+        "proposals": sum(int((s.get("model_refresh") or {}).get("proposals", 0) or 0) for s in srs),
+        "applied": sum(int((s.get("model_refresh") or {}).get("applied", 0) or 0) for s in srs)}
+    return out
+
+
+def _real_run(m: Any, cap: int, session_sleep: Optional[Callable], passes_limit: int,
+              budget_s: float, clock: Callable[[], float]) -> dict:
+    t0 = clock()
+    passes: list[dict] = []
+    pending: dict[str, int] = {}
+    exact: set[str] = set()
+    stopped = "drained"
+    while True:
+        if passes and session_sleep is not None:
+            r = _session_pass(session_sleep, pending)
+        else:
+            r = dict(m.sleep_all_sessions(dry_run=False))
+        passes.append(r)
+        new_pending: dict[str, int] = {}
+        for sr in r.get("session_results") or []:
+            sid = str(sr.get("session_id") or "default")
+            done = _items(sr)
+            if sr.get("eligible") is not None:
+                left = int(sr["eligible"]) - done
+                exact.add(sid)
+            elif sid in exact:
+                left = pending.get(sid, 0) - done
+            else:
+                # no eligible count reported: a full batch means "maybe more"
+                left = cap if done >= cap else 0
+            if done == 0:
+                left = 0
+            if left > 0:
+                new_pending[sid] = left
+        pending = new_pending
+        if not pending:
+            break
+        if len(passes) >= passes_limit:
+            stopped = "max_passes"
+            break
+        if clock() - t0 >= budget_s:
+            stopped = "time_budget"
+            break
+
+    result = dict(passes[0])
+    for key in _SUM_KEYS:
+        result[key] = sum(int(p.get(key, 0) or 0) for p in passes)
+    result["error_details"] = [dict(e, **{"pass": n}) for n, p in enumerate(passes, 1)
+                               for e in (p.get("error_details") or [])]
+    result["errors"] = len(result["error_details"]) or sum(int(p.get("errors", 0) or 0)
+                                                           for p in passes)
+    result["model_refresh"] = {
+        "proposals": sum(int((p.get("model_refresh") or {}).get("proposals", 0) or 0) for p in passes),
+        "applied": sum(int((p.get("model_refresh") or {}).get("applied", 0) or 0) for p in passes)}
+    result["pass_details"] = [{"pass": n, "items_consolidated": _items(p),
+                               "error_details": p.get("error_details") or [],
+                               "model_refresh": p.get("model_refresh"),
+                               "degradation": p.get("degradation")}
+                              for n, p in enumerate(passes, 1)]
+    result["session_results"] = [
+        dict(sr, **{"pass": n}) for n, p in enumerate(passes, 1)
+        for sr in (p.get("session_results") or [])]
+    result["status"] = "consolidated" if result["items_consolidated"] else "no_op"
+    result["summary_cap"] = {"max_items_per_summary": cap, "applied": True,
+                             "mode": "batched_passes", "passes": len(passes),
+                             "backlog_remaining": sum(pending.values()), "stopped": stopped}
+    return result
 
 
 def capped_sleep_all_sessions(
@@ -112,54 +254,14 @@ def capped_sleep_all_sessions(
     beam_module: Any,
     order_rows: Callable[[Sequence[str]], list[tuple[str, str]]],
     max_passes: int = DEFAULT_MAX_PASSES,
+    session_sleep: Optional[Callable[[str], Mapping[str, Any]]] = None,
+    time_budget_s: float = DEFAULT_TIME_BUDGET_S,
+    clock: Callable[[], float] = time.monotonic,
 ) -> dict:
     if beam_module is None or not hasattr(beam_module, "SLEEP_BATCH_SIZE"):
-        result = dict(m.sleep_all_sessions(dry_run=dry_run))
-        result["summary_cap"] = {
-            "max_items_per_summary": cap, "applied": False,
-            "reason": "mnemosyne beam module has no SLEEP_BATCH_SIZE"}
-        return result
-
-    if dry_run:
-        result = dict(m.sleep_all_sessions(dry_run=True))
-        total = 0
-        session_results = []
-        for sr in result.get("session_results") or []:
-            sr = dict(sr)
-            ids = [str(i) for i in (sr.get("consolidated_ids") or [])]
-            if ids:
-                plan = plan_summaries(order_rows(ids), cap)
-                sr["planned_summaries"] = plan
-                sr["uncapped_summaries_created"] = sr.get("summaries_created", 0)
-                sr["summaries_created"] = len(plan)
-            total += int(sr.get("summaries_created", 0) or 0)
-            session_results.append(sr)
-        result["session_results"] = session_results
-        result["uncapped_summaries_created"] = result.get("summaries_created", 0)
-        result["summaries_created"] = total
-        result["summary_cap"] = {"max_items_per_summary": cap, "applied": True,
-                                 "mode": "dry_run_projection"}
-        return result
-
-    passes: list[dict] = []
-    remaining = 0
-    with _batch_size(beam_module, cap):
-        while len(passes) < max_passes:
-            r = dict(m.sleep_all_sessions(dry_run=False))
-            passes.append(r)
-            remaining = sum(_remaining(sr, cap) for sr in r.get("session_results") or [])
-            if int(r.get("items_consolidated", 0) or 0) == 0 or remaining == 0:
-                break
-
-    result = dict(passes[-1])
-    for key in _SUM_KEYS:
-        result[key] = sum(int(p.get(key, 0) or 0) for p in passes)
-    result["session_results"] = [
-        dict(sr, **{"pass": n}) for n, p in enumerate(passes, 1)
-        for sr in (p.get("session_results") or [])]
-    result["status"] = "consolidated" if result["items_consolidated"] else "no_op"
-    result["summary_cap"] = {"max_items_per_summary": cap, "applied": True,
-                             "mode": "batched_passes", "passes": len(passes),
-                             "backlog_remaining": remaining}
-    return result
-
+        return _unsupported(m, dry_run, cap)
+    with _LOCK:
+        if dry_run:
+            return _dry_run(m, cap, order_rows, max_passes)
+        with _batch_size(beam_module, cap):
+            return _real_run(m, cap, session_sleep, max_passes, time_budget_s, clock)
