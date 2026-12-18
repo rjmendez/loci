@@ -120,11 +120,6 @@ def default_escalate_model() -> str:
     return SwarmModels().default_escalate()
 
 
-def default_synthesize_model() -> str:
-    """The default (non-tier) synthesis model, resolved now (env LOCI_SWARM_SYNTHESIZE_MODEL -> verify tier)."""
-    return SwarmModels().default_synthesize()
-
-
 # Every model default is resolved per call through the functions above and below: the MCP server loads this module
 # once (mcp/llm_tools.py _SWARM_MODULE), so a value fixed at import never saw a backends.toml edit, and a pool that
 # was unreachable at the first call pinned the literal fallback until a restart. The _DEFAULT_* / _TIER_* names are
