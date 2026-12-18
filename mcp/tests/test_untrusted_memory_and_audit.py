@@ -204,8 +204,10 @@ def _audit_lane_with_receipts(memory_dir, inv_id: str, receipt_ts: list) -> dict
     """Seed a fresh finding plus scoped audit receipts at ``receipt_ts``; return the audit lane."""
     _seed_investigation(inv_id, f"finding for {inv_id}")
     with open(memory_dir / inv_id / "audit.jsonl", "a", encoding="utf-8") as fh:
-        for ts in receipt_ts:
-            fh.write(json.dumps({"ts": ts, "tool": "mcp__loci__investigation_store",
+        for i, ts in enumerate(receipt_ts):
+            # A hand audit_log row (receipt_id, no source): a source-less row without one is a memcheck mirror row,
+            # which is not evidence and would leave the lane empty.
+            fh.write(json.dumps({"ts": ts, "receipt_id": f"rcpt-20261218-{i:012d}", "tool": "nmap",
                                  "investigation_id": inv_id}) + "\n")
     result = _json(server.investigation_pre_answer_check(
         investigation_id=inv_id, claims=f"finding for {inv_id}", record=False))
