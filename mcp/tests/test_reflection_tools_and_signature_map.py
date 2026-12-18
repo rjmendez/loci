@@ -141,6 +141,18 @@ class TestHermesToolAudit(unittest.TestCase):
         out = _scan("hermes_log", _jsonl(*records), name="tool-audit.log")
         self.assertEqual(out["warnings"], {"hermes tool-audit injection-suspicious(credential sending): write": 2})
 
+    def test_a_nested_reason_is_kept_whole(self):
+        record = dict(HERMES_AUDIT[0], decision="WARN(dangerous:rm -rf (recursive)) paths=['/x/a.md']")
+        out = _scan("hermes_log", _jsonl(record), name="tool-audit.log")
+        self.assertEqual(out["warnings"], {"hermes tool-audit warn(dangerous:rm -rf (recursive)): bash": 1})
+
+    def test_a_json_error_line_in_another_hermes_log_is_still_an_error(self):
+        line = {"level": "ERROR", "tool": "web_search", "message": "Traceback: ConnectionError: upstream refused"}
+        out = _scan("hermes_log", _jsonl(line), name="errors.log")
+        self.assertEqual(out["errors"], {
+            '{"level": "error", "tool": "web_search", "message": "traceback: connectionerror: upstream refused"}': 1})
+        self.assertEqual(out["tools"], {"web_search": 1})
+
     def test_a_plain_text_hermes_line_still_names_its_tool(self):
         out = _scan("hermes_log", ["2026-01-01 00:00:01,100 INFO agent: tool_name=web_search done"], name="agent.log")
         self.assertEqual(out["tools"], {"web_search": 1})

@@ -1361,12 +1361,16 @@ def _ensure_investigation_exists(investigation_id: str, *, title: str, context: 
 
 
 # Harness context injected into a transcript (CLAUDE.md, tool and MCP notices, task reminders) arrives wrapped in
-# <system-reminder>; it is the harness talking, never a failure. An unclosed block runs to the end of the text.
-_REFLECTION_SYSTEM_REMINDER_RE = re.compile(r"<system-reminder\b[^>]*>.*?(?:</system-reminder>|\Z)", re.S | re.I)
+# <system-reminder>; it is the harness talking, never a failure. A closed block goes wherever it is; an unclosed
+# one runs to the end of the text only when the tag opens a line (a block the transcript cut short). A tag named
+# mid-line is prose ("the parser strips <system-reminder> blocks") and the rest of the text is kept.
+_REFLECTION_SYSTEM_REMINDER_RE = re.compile(r"<system-reminder\b[^>]*>.*?</system-reminder>", re.S | re.I)
+_REFLECTION_SYSTEM_REMINDER_UNCLOSED_RE = re.compile(r"(?:^|\n)[ \t]*<system-reminder\b[^>]*>.*\Z", re.S | re.I)
 
 
 def _reflection_strip_harness_context(text: str) -> str:
-    return _REFLECTION_SYSTEM_REMINDER_RE.sub(" ", str(text or ""))
+    out = _REFLECTION_SYSTEM_REMINDER_RE.sub(" ", str(text or ""))
+    return _REFLECTION_SYSTEM_REMINDER_UNCLOSED_RE.sub("\n", out)
 
 
 # "tool": "Bash" (JSON), tool=Bash, toolName: Bash. The name must start with a word character: the old pattern
@@ -1528,15 +1532,37 @@ def _scan_claude_blocks(blocks: list, scan: "_ReflectionScan") -> None:
                 scan.event_counts["harness_guard"] += 1
                 continue
             scan.event_counts["tool_result_error"] += 1
-            scan.scan_line(f"claude tool_result error: {first[:160]}", severity="error")
+            # A failed result whose only content was harness context still failed; say so readably.
+            scan.scan_line(f"claude tool_result error: {first[:160] or '(empty)'}", severity="error")
 
 
 _HERMES_AUDIT_FLAGGED = ("WARN", "DENY", "BLOCK", "INJECTION")
-_HERMES_AUDIT_VERDICT_RE = re.compile(r"[^()]*(?:\([^()]*\))?")
+
+
+def _hermes_audit_verdict(decision: str) -> str:
+    """``WARN(dangerous:rm -rf (recursive)) paths=[...]`` -> ``WARN(dangerous:rm -rf (recursive))``.
+
+    The label and its balanced parenthesised reason; trailing per-call detail (matched paths) is dropped.
+    """
+    start = decision.find("(")
+    if start < 0:
+        return decision.split()[0] if decision.split() else ""
+    depth = 0
+    for i in range(start, len(decision)):
+        if decision[i] == "(":
+            depth += 1
+        elif decision[i] == ")":
+            depth -= 1
+            if depth == 0:
+                return decision[:i + 1]
+    return decision  # unbalanced: keep it all
 
 
 def _scan_hermes_audit_record(raw: str, scan: "_ReflectionScan") -> bool:
     """tool-audit.log record: {"ts", "session", "tool", "decision", "input_preview"}. True when it was one.
+
+    A JSON line without a ``decision`` (an errors.log or agent.log entry that names a tool) is not an audit
+    record: it falls through to the levelled scan so a real error is still an error.
 
     The input preview is the command the agent asked for, not output, so it is never scanned; a call the guard
     flagged is one warning keyed by decision and tool.
@@ -1547,14 +1573,14 @@ def _scan_hermes_audit_record(raw: str, scan: "_ReflectionScan") -> bool:
         record = json.loads(raw)
     except ValueError:
         return False
-    if not isinstance(record, dict) or not record.get("tool"):
+    if not isinstance(record, dict) or not record.get("tool") or "decision" not in record:
         return False
     tool = str(record["tool"])
     scan.tool_counts[tool] += 1
     decision = str(record.get("decision") or "")
     if decision.upper().startswith(_HERMES_AUDIT_FLAGGED):
         # The verdict and its reason only; trailing detail (matched paths, previews) varies per call.
-        verdict = _HERMES_AUDIT_VERDICT_RE.match(decision).group(0).strip()
+        verdict = _hermes_audit_verdict(decision.strip())
         scan.scan_line(f"hermes tool-audit {verdict[:80]}: {tool}", severity="warning")
     return True
 
