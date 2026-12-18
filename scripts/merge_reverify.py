@@ -32,14 +32,18 @@ rerun (or a reset mark) changes nothing.
 Churn: a file changed by more than `--churn-threshold` (3) of the repo's merges in
 the last `--churn-days` (14) is churned (ci manifests, AGENTS.md). The window is
 time-based so a repo merging 150 PRs a week and one merging 3 are weighed over the
-same span; both values can be overridden per repo in the config. A churned file
+same span; both values can be overridden per repo in the config. The window
+ends at the run time, so every merge recorded in one run sees the same counts. A churned file
 still queues, but a merge whose every cited file is churned is marked
 `low_priority` in the notes, and an item
 whose merges are all low priority carries `priority: low`.
 
 First run per repo: only PRs merged in the last `--initial-days` (7) are
-considered, and the mark is always set, to the newest merge seen or to the run
-time (so `--initial-days 0` queues nothing and starts from now).
+considered, and the mark is always set, to the newest merge recorded or to the
+run time minus `SETTLE` (so `--initial-days 0` queues nothing and starts from now).
+Searches start a day before the mark (date-only search, non-UTC day boundary);
+only merges older than `SETTLE` are recorded; a search page as long as `--limit`
+degrades the repo and keeps its mark. Bad config entries degrade only their repo.
 `--dry-run` prints what would be queued and writes nothing, not even the mark.
 
 No webhook: nothing on this host accepts inbound connections, so this polls.
@@ -76,6 +80,11 @@ SCOPE_KIND = "finding_reverify"
 ACTION = "re-verify this finding against the merged code; do not demote or retract on this item alone"
 OPEN_STATES = ("queued", "claimed")
 CHURN_DAYS = 14
+MAX_DAYS = 3650
+# A merge is only processed (and the mark only moves over it) once it is this
+# old: the search index can lag a fresh merge, and a merge it had not indexed
+# yet would otherwise sit behind the mark for good.
+SETTLE = timedelta(minutes=5)
 CHURN_THRESHOLD = 3
 
 # Repo -> investigation-id globs whose findings are about that repo. Measured on
@@ -95,6 +104,28 @@ DEFAULT_SCOPES: dict[str, list[str]] = {
 
 class GhError(RuntimeError):
     """A `gh` call failed or timed out."""
+
+
+class ConfigError(ValueError):
+    """A repo entry or a setting is invalid."""
+
+
+def _check_days(name: str, value, allow_zero: bool) -> float:
+    # nan fails both comparisons and inf fails the upper bound, so this also
+    # rejects non-finite values.
+    ok = (isinstance(value, (int, float)) and not isinstance(value, bool)
+          and (value >= 0 if allow_zero else value > 0) and value <= MAX_DAYS)
+    if not ok:
+        span = f"[0, {MAX_DAYS}]" if allow_zero else f"(0, {MAX_DAYS}]"
+        raise ConfigError(f"{name} must be a finite number in {span}, got {value!r}")
+    return float(value)
+
+
+def _check_count(name: str, value, minimum: int) -> int:
+    if not (isinstance(value, int) and not isinstance(value, bool) and value >= minimum):
+        kind = "a non-negative integer" if minimum == 0 else "a positive integer"
+        raise ConfigError(f"{name} must be {kind}, got {value!r}")
+    return value
 
 
 def run_gh(args: list) -> str:
@@ -198,32 +229,60 @@ def _pr_rows(rows) -> list:
         key=lambda p: (p["merged_at"], p["number"]))
 
 
-def list_merged_prs(repo: str, mark: dict, gh: Callable, limit: int) -> list:
-    """Merged PRs strictly after `mark` (`{merged_at, pr}`), oldest first."""
+def _search_merged(repo: str, gh: Callable, since: str, limit: int) -> list:
+    """Merged PRs from the day before `since` on (the search is date-only and its
+    day boundary need not be UTC); callers filter exactly. A page as long as
+    `limit` may be cut off, so it raises instead of returning a partial list."""
+    day = (datetime.strptime(since[:10], "%Y-%m-%d") - timedelta(days=1)).strftime("%Y-%m-%d")
     args = ["pr", "list", "--repo", repo, "--state", "merged", "--limit", str(limit),
-            "--json", "number,title,mergedAt,mergeCommit",
-            "--search", f"merged:>={mark['merged_at'][:10]}"]
+            "--json", "number,title,mergedAt,mergeCommit", "--search", f"merged:>={day}"]
+    rows = json.loads(gh(args) or "[]")
+    if len(rows) >= limit:
+        raise GhError(f"gh pr list returned {len(rows)} PRs, which is --limit; the list may be cut off")
+    return _pr_rows(rows)
+
+
+def list_merged_prs(repo: str, mark: dict, gh: Callable, limit: int, until: str) -> list:
+    """Merged PRs strictly after `mark` (`{merged_at, pr}`) and at or before
+    `until` (the settle cutoff), oldest first."""
     key = (mark["merged_at"], int(mark["pr"]))
-    return [p for p in _pr_rows(json.loads(gh(args) or "[]")) if (p["merged_at"], p["number"]) > key]
+    return [p for p in _search_merged(repo, gh, mark["merged_at"], limit)
+            if (p["merged_at"], p["number"]) > key and p["merged_at"] <= until]
 
 
 def recent_merged_prs(repo: str, gh: Callable, since: str, limit: int) -> list:
-    """The repo's PRs merged at or after `since` (the churn window), oldest first."""
-    args = ["pr", "list", "--repo", repo, "--state", "merged", "--limit", str(limit),
-            "--json", "number,title,mergedAt,mergeCommit", "--search", f"merged:>={since[:10]}"]
-    return [p for p in _pr_rows(json.loads(gh(args) or "[]")) if p["merged_at"] >= since]
+    """The repo's PRs merged at or after `since` up to now (the churn window), oldest first."""
+    return [p for p in _search_merged(repo, gh, since, limit) if p["merged_at"] >= since]
+
+
+_REPO_KEYS = {"investigations", "churn_days", "churn_threshold"}
+
+
+def _check_globs(value) -> list:
+    if not (isinstance(value, list) and value and all(isinstance(g, str) and g for g in value)):
+        raise ConfigError("investigations must be a non-empty list of strings")
+    return list(value)
 
 
 def repo_config(value, churn_days: float, churn_threshold: int) -> tuple:
     """`(investigation globs, churn_days, churn_threshold)` from a config entry.
 
     An entry is a list of globs, or `{"investigations": [...], "churn_days": N,
-    "churn_threshold": K}` to override the churn defaults for that repo.
+    "churn_threshold": K}` to override the churn defaults for that repo. Raises
+    `ConfigError` for anything else, unknown keys included.
     """
     if isinstance(value, dict):
-        return (list(value["investigations"]), float(value.get("churn_days", churn_days)),
-                int(value.get("churn_threshold", churn_threshold)))
-    return list(value), churn_days, churn_threshold
+        unknown = sorted(set(value) - _REPO_KEYS)
+        if unknown:
+            raise ConfigError(f"unknown keys: {', '.join(unknown)}")
+        if "investigations" not in value:
+            raise ConfigError("investigations is required")
+        return (_check_globs(value["investigations"]),
+                _check_days("churn_days", value.get("churn_days", churn_days), allow_zero=False),
+                _check_count("churn_threshold", value.get("churn_threshold", churn_threshold), 0))
+    if isinstance(value, list):
+        return _check_globs(value), churn_days, churn_threshold
+    raise ConfigError(f"a repo entry must be a list of investigation globs or an object, got {value!r}")
 
 
 def pr_files(repo: str, number: int, gh: Callable) -> list:
@@ -406,6 +465,10 @@ def run(memory_dir: Path, state_path: Path, scopes: dict, gh: Callable = run_gh,
         churn_days: float = CHURN_DAYS, churn_threshold: int = CHURN_THRESHOLD,
         now: Optional[datetime] = None) -> dict:
     import inv_store
+    initial_days = _check_days("initial_days", initial_days, allow_zero=True)
+    churn_days = _check_days("churn_days", churn_days, allow_zero=False)
+    churn_threshold = _check_count("churn_threshold", churn_threshold, 0)
+    limit = _check_count("limit", limit, 1)
     memory_dir = Path(memory_dir)
     prev_root = inv_store._get_memory_dir
     inv_store.register(lambda: memory_dir)
@@ -418,14 +481,25 @@ def run(memory_dir: Path, state_path: Path, scopes: dict, gh: Callable = run_gh,
 
 def _run(memory_dir, state_path, scopes, gh, dry_run, initial_days, limit,
          churn_days, churn_threshold, now) -> dict:
-    configs = {repo: repo_config(v, churn_days, churn_threshold) for repo, v in scopes.items()}
+    configs, bad = {}, {}
+    for repo, value in scopes.items():
+        try:
+            configs[repo] = repo_config(value, churn_days, churn_threshold)
+        except ConfigError as exc:
+            bad[repo] = str(exc)
     all_patterns = [p for cfg in configs.values() for p in cfg[0]]
+    settled = _iso(now - SETTLE)
     cache = loci_groom._StateCache()
     index, counts = build_citation_index(memory_dir, all_patterns, cache)
     state = load_state(state_path)
     report = {"dry_run": dry_run, "status": "ok", **counts, "repos": {}}
     dry = _DryQueue()
     changed = False
+    for repo, why in bad.items():
+        report["repos"][repo] = {"error": f"config: {why}", "prs_scanned": 0, "matched": 0,
+                                 "queued": 0, "appended": 0, "already_queued": 0, "low_priority": 0,
+                                 "would_queue": [], "failed": []}
+        report["status"] = "degraded"
     for repo, (patterns, repo_churn_days, repo_churn_threshold) in configs.items():
         rep = {"prs_scanned": 0, "matched": 0, "queued": 0, "appended": 0, "already_queued": 0,
                "low_priority": 0, "would_queue": [], "skipped_now_cold": 0,
@@ -444,7 +518,7 @@ def _run(memory_dir, state_path, scopes, gh, dry_run, initial_days, limit,
 
         fetched: dict = {}
         try:
-            prs = list_merged_prs(repo, mark, gh, limit)
+            prs = list_merged_prs(repo, mark, gh, limit, settled)
             window = recent_merged_prs(repo, gh, _iso(now - timedelta(days=repo_churn_days)), limit)
             window_files = []
             for w in window:
@@ -502,7 +576,7 @@ def _run(memory_dir, state_path, scopes, gh, dry_run, initial_days, limit,
         if new_mark:
             state["repos"][repo] = new_mark
         elif first_run and not rep.get("error") and not rep["failed"]:
-            state["repos"][repo] = {"merged_at": _iso(now), "pr": 0, "merge_sha": ""}
+            state["repos"][repo] = {"merged_at": settled, "pr": 0, "merge_sha": ""}
         changed = True
         keep = {str(w["number"]) for w in window}
         state["churn_files"][repo] = {
@@ -532,27 +606,45 @@ def _summary(report: dict) -> str:
     return "\n".join(lines)
 
 
-def main(argv=None) -> int:
+def _cli(check, *args):
+    def parse(text):
+        try:
+            return check(*args[:1], float(text) if check is _check_days else int(text), *args[1:])
+        except ConfigError as exc:
+            raise argparse.ArgumentTypeError(str(exc)) from exc
+        except ValueError as exc:
+            raise argparse.ArgumentTypeError(f"invalid {'float' if check is _check_days else 'int'} "
+                                             f"value: {text!r}") from exc
+    return parse
+
+
+def parse_args(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--dry-run", action="store_true", help="print what would be queued; write nothing")
     ap.add_argument("--repo", action="append", help="limit to these OWNER/NAME repos")
     ap.add_argument("--config", help="JSON {repo: [investigation globs] | {investigations, churn_days, "
                                      "churn_threshold}} replacing DEFAULT_SCOPES")
-    ap.add_argument("--initial-days", type=float, default=7,
+    ap.add_argument("--initial-days", type=_cli(_check_days, "initial_days", True), default=7.0,
                     help="first run per repo: consider merges from the last N days (0 = start now)")
-    ap.add_argument("--churn-days", type=float, default=CHURN_DAYS,
+    ap.add_argument("--churn-days", type=_cli(_check_days, "churn_days", False), default=float(CHURN_DAYS),
                     help="merges in the last N days are counted for churn (per-repo override in --config)")
-    ap.add_argument("--churn-threshold", type=int, default=CHURN_THRESHOLD,
+    ap.add_argument("--churn-threshold", type=_cli(_check_count, "churn_threshold", 0), default=CHURN_THRESHOLD,
                     help="a file changed by more than this many of the window's merges is churned")
     ap.add_argument("--state", help="state file (default <memory dir>/_reverify/state.json)")
+    ap.add_argument("--limit", type=_cli(_check_count, "limit", 1), default=1000,
+                    help="max PRs per gh search; a full page degrades the repo instead of guessing")
     ap.add_argument("--json", action="store_true")
-    a = ap.parse_args(argv)
+    return ap.parse_args(argv)
+
+
+def main(argv=None) -> int:
+    a = parse_args(argv)
     scopes = json.loads(Path(a.config).read_text(encoding="utf-8")) if a.config else dict(DEFAULT_SCOPES)
     if a.repo:
         scopes = {r: scopes[r] for r in a.repo}
     memory_dir = loci_groom.MEMORY_DIR
     state_path = Path(a.state) if a.state else memory_dir / "_reverify" / "state.json"
-    report = run(memory_dir, state_path, scopes, dry_run=a.dry_run, initial_days=a.initial_days,
+    report = run(memory_dir, state_path, scopes, dry_run=a.dry_run, initial_days=a.initial_days, limit=a.limit,
                  churn_days=a.churn_days, churn_threshold=a.churn_threshold)
     print(json.dumps(report, indent=2) if a.json else _summary(report))
     return 0 if report["status"] == "ok" else 3

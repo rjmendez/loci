@@ -888,11 +888,23 @@ the cited lines that fall inside changed hunks. It never demotes or retracts.
   150 PRs a week is weighed over the same span as one merging three. A merge whose
   every cited file is churned is marked `low_priority`, and an item whose merges
   are all low priority has `priority: low`. It is still queued.
+- Churn is counted over the window ending at the run time, not at each merge's
+  time: every merge recorded in one run sees the same counts.
 - `--config` takes `{repo: [investigation globs]}`, or per repo
   `{"investigations": [...], "churn_days": N, "churn_threshold": K}` to override
-  the churn settings for that repo.
+  the churn settings for that repo. `investigations` is required, `churn_days` is a
+  number in (0, 3650], `churn_threshold` an integer >= 0, and other keys are
+  rejected. A bad entry degrades that repo (`error: config: ...`); the other
+  repos still run. Bad command-line values are refused before anything runs.
+- Searches start one day before the mark (the search is date-only, and its day
+  need not be UTC); results at or before the mark are dropped. Only merges at
+  least 5 minutes old are recorded, and the mark only moves over those, so a merge
+  the search index has not caught up with is picked up next run. A search that
+  returns `--limit` (1000) PRs may be cut off: the repo is degraded and its mark
+  stays.
 - First run per repo: only merges from the last `--initial-days` (7) count, and the
-  mark is always set (`--initial-days 0` queues nothing and starts the mark now).
+  mark is always set (`--initial-days 0` queues nothing and starts the mark at now
+  minus the 5-minute settle time).
 - A PR whose items could not all be written keeps the mark before it, so the next
   run retries. Exit 3 means degraded (a `gh` error or a failed write).
 

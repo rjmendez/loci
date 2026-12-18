@@ -6,7 +6,9 @@ corpus and a recording fake of the `gh` CLI, and read the real manifest it wrote
 """
 import importlib.util
 import json
+import math
 import pathlib
+import re
 from datetime import datetime, timezone
 
 import pytest
@@ -314,12 +316,13 @@ def test_high_water_mark_advances_only_on_a_real_run(base):
     saved = json.loads(state.read_text(encoding="utf-8"))
     assert saved["repos"][REPO] == {"merged_at": "2026-12-10T10:00:00Z", "pr": 7, "merge_sha": SHA_7}
 
-    # Next run asks gh only for merges since the mark, and skips PRs at or before it.
+    # Next run searches from the day before the mark (date-only search, other
+    # time zones) and drops what the wider search returns at or before the mark.
     gh2 = FakeGh([_pr(7, SHA_7, "2026-12-10T10:00:00Z"), _pr(8, SHA_8, "2026-12-12T10:00:00Z")],
                  {8: [_file("docs/RERANK.md")]})
     report = _run(root, gh2)
     list_call = [c for c in gh2.calls if c[:2] == ["pr", "list"]][0]
-    assert list_call[list_call.index("--search") + 1] == "merged:>=2026-12-10"
+    assert list_call[list_call.index("--search") + 1] == "merged:>=2026-12-09"
     assert [c for c in gh2.calls if c[0] == "api"] == [
         ["api", "--paginate", "--jq", ".[] | {filename, previous_filename, status, patch}",
          f"repos/{REPO}/pulls/8/files?per_page=100"]]
@@ -415,7 +418,7 @@ def test_first_run_only_considers_merges_in_the_initial_window(base):
                 {5: [_file("mcp/server.py")], 7: [_file("mcp/server.py")]})
     report = _run(root, gh, initial_days=7)
     list_call = [c for c in gh.calls if c[:2] == ["pr", "list"]][0]
-    assert list_call[list_call.index("--search") + 1] == "merged:>=2026-12-06"
+    assert list_call[list_call.index("--search") + 1] == "merged:>=2026-12-05"
     assert report["repos"][REPO]["prs_scanned"] == 1
     items = _queue(root, "loci-a")
     assert [m["pr"] for m in json.loads(items[0]["notes"])["merges"]] == [7]
@@ -429,7 +432,9 @@ def test_zero_initial_days_queues_nothing_and_starts_the_mark_now(base):
     assert _queue(root, "loci-a") == []
     assert report["repos"][REPO]["prs_scanned"] == 0
     saved = json.loads((root / "_reverify" / "state.json").read_text(encoding="utf-8"))
-    assert saved["repos"][REPO] == {"merged_at": "2026-12-13T00:00:00Z", "pr": 0, "merge_sha": ""}
+    # The mark starts at now minus the settle time, not now: a merge the search
+    # index has not caught up with yet is picked up next run.
+    assert saved["repos"][REPO] == {"merged_at": "2026-12-12T23:55:00Z", "pr": 0, "merge_sha": ""}
     # Positive twin: a merge after the mark is queued on the next run.
     later = FakeGh([_pr(9, SHA_8, "2026-12-14T10:00:00Z")], {9: [_file("mcp/server.py")]})
     _run(root, later, now=datetime(2026, 12, 15, tzinfo=timezone.utc))
@@ -493,7 +498,7 @@ def test_churn_window_is_time_based_not_a_merge_count(tmp_path):
     gh = FakeGh(prs, files)
     _run(root, gh, churn_days=14, churn_threshold=3)
     churn_call = [c for c in gh.calls if c[:2] == ["pr", "list"]][1]
-    assert churn_call[churn_call.index("--search") + 1] == "merged:>=2026-11-29"
+    assert churn_call[churn_call.index("--search") + 1] == "merged:>=2026-11-28"
     notes = json.loads(_queue(root, "loci-a")[0]["notes"])
     assert [m["pr"] for m in notes["merges"]] == [30]
     assert notes["merges"][0]["files"][0]["recent_merges_touching"] == 4
@@ -529,6 +534,147 @@ def test_churn_settings_can_be_overridden_per_repo(tmp_path, override, touching,
     b = json.loads(_queue(root, "loci-a")[0]["notes"])
     assert b["merges"][-1]["files"][0]["recent_merges_touching"] == 4
     assert b["merges"][-1]["low_priority"] is True
+
+
+QUIET_INV = {"quiet-a": [{"id": "f-quiet", "text": "see mcp/server.py", "tier": "warm"}]}
+
+
+def _two_repo_fixture(tmp_path):
+    root = _corpus(tmp_path / "mem", {
+        "loci-a": [{"id": "f-loci", "text": "see mcp/server.py", "tier": "warm"}], **QUIET_INV})
+    busy = FakeGh([_pr(7, SHA_7, "2026-12-10T10:00:00Z")], {7: [_file("mcp/server.py")]})
+    quiet = FakeGh([_pr(3, SHA_8, "2026-12-10T11:00:00Z")], {3: [_file("mcp/server.py")]})
+    return root, busy, quiet
+
+
+@pytest.mark.parametrize("entry, message", [
+    ({"investigations": ["quiet-*"], "churn_threshold": "abc"}, "churn_threshold must be a non-negative integer, got 'abc'"),
+    ({"investigations": ["quiet-*"], "churn_threshold": 2.9}, "churn_threshold must be a non-negative integer, got 2.9"),
+    ({"investigations": ["quiet-*"], "churn_threshold": -1}, "churn_threshold must be a non-negative integer, got -1"),
+    ({"investigations": ["quiet-*"], "churn_threshold": True}, "churn_threshold must be a non-negative integer, got True"),
+    ({"investigations": ["quiet-*"], "churn_days": 0}, "churn_days must be a finite number in (0, 3650], got 0"),
+    ({"investigations": ["quiet-*"], "churn_days": -5}, "churn_days must be a finite number in (0, 3650], got -5"),
+    ({"investigations": ["quiet-*"], "churn_days": 1e9}, "churn_days must be a finite number in (0, 3650], got 1000000000.0"),
+    ({"investigations": ["quiet-*"], "churn_days": math.nan}, "churn_days must be a finite number in (0, 3650], got nan"),
+    ({"investigations": ["quiet-*"], "churn_days": "14"}, "churn_days must be a finite number in (0, 3650], got '14'"),
+    ({"churn_days": 3}, "investigations is required"),
+    ({"investigations": []}, "investigations must be a non-empty list of strings"),
+    ({"investigations": ["quiet-*"], "churn_day": 3}, "unknown keys: churn_day"),
+    ([], "investigations must be a non-empty list of strings"),
+    (["quiet-*", 3], "investigations must be a non-empty list of strings"),
+    ("quiet-*", "a repo entry must be a list of investigation globs or an object, got 'quiet-*'"),
+])
+def test_a_bad_repo_entry_is_reported_for_that_repo_and_the_rest_run(tmp_path, entry, message):
+    root, busy, quiet = _two_repo_fixture(tmp_path)
+    report = _run(root, _by_repo({REPO: busy, QUIET: quiet}), scopes={REPO: ["loci-*"], QUIET: entry})
+    assert report["status"] == "degraded"
+    assert report["repos"][QUIET]["error"] == f"config: {message}"
+    assert quiet.calls == []
+    assert _queue(root, "quiet-a") == []
+    # The good repo still ran.
+    assert report["repos"][REPO].get("error") is None
+    assert [i["id"] for i in _queue(root, "loci-a")] == ["reverify:f-loci:aaaaaaaaaaaa"]
+    saved = json.loads((root / "_reverify" / "state.json").read_text(encoding="utf-8"))
+    assert sorted(saved["repos"]) == [REPO]
+
+
+def test_override_values_at_the_edges_are_accepted(tmp_path):
+    # Positive twin of the validation table: 0 threshold and a fractional window are valid.
+    root, busy, quiet = _two_repo_fixture(tmp_path)
+    entry = {"investigations": ["quiet-*"], "churn_days": 3.5, "churn_threshold": 0}
+    report = _run(root, _by_repo({REPO: busy, QUIET: quiet}), scopes={REPO: ["loci-*"], QUIET: entry})
+    assert report["status"] == "ok"
+    notes = json.loads(_queue(root, "quiet-a")[0]["notes"])
+    # 1 merge > threshold 0 -> churned.
+    assert notes["merges"][0]["low_priority"] is True
+    churn_call = [c for c in quiet.calls if c[:2] == ["pr", "list"]][1]
+    assert churn_call[churn_call.index("--search") + 1] == "merged:>=2026-12-08"
+
+
+@pytest.mark.parametrize("kwargs, message", [
+    ({"churn_days": 0}, "churn_days must be a finite number in (0, 3650], got 0"),
+    ({"churn_days": 1e9}, "churn_days must be a finite number in (0, 3650], got 1000000000.0"),
+    ({"churn_threshold": 2.9}, "churn_threshold must be a non-negative integer, got 2.9"),
+    ({"initial_days": -1}, "initial_days must be a finite number in [0, 3650], got -1"),
+    ({"initial_days": math.inf}, "initial_days must be a finite number in [0, 3650], got inf"),
+    ({"limit": 0}, "limit must be a positive integer, got 0"),
+])
+def test_run_rejects_invalid_global_settings(base, kwargs, message):
+    root, gh = base
+    with pytest.raises(mr.ConfigError, match=re.escape(message)):
+        _run(root, gh, **kwargs)
+    assert gh.calls == []
+
+
+@pytest.mark.parametrize("argv, message", [
+    (["--churn-days", "-5"], "churn_days must be a finite number in (0, 3650], got -5.0"),
+    (["--churn-days", "1e9"], "churn_days must be a finite number in (0, 3650], got 1000000000.0"),
+    (["--churn-threshold", "2.9"], "invalid int value: '2.9'"),
+    (["--churn-threshold", "-1"], "churn_threshold must be a non-negative integer, got -1"),
+    (["--initial-days", "nan"], "initial_days must be a finite number in [0, 3650], got nan"),
+])
+def test_cli_rejects_bad_values(argv, message, capsys):
+    with pytest.raises(SystemExit, match="^2$"):
+        mr.parse_args(argv)
+    assert message in capsys.readouterr().err
+
+
+def test_cli_accepts_edge_values():
+    a = mr.parse_args(["--churn-days", "0.5", "--churn-threshold", "0", "--initial-days", "0", "--limit", "5"])
+    assert (a.churn_days, a.churn_threshold, a.initial_days, a.limit) == (0.5, 0, 0.0, 5)
+
+
+def test_merges_inside_the_settle_time_wait_for_the_next_run(base):
+    root, _ = base
+    state = root / "_reverify" / "state.json"
+    gh = FakeGh([_pr(6, SHA_7, "2026-12-12T23:50:00Z"), _pr(7, SHA_8, "2026-12-12T23:58:00Z")],
+                {6: [_file("mcp/server.py")], 7: [_file("mcp/server.py")]})
+    report = _run(root, gh)
+    assert report["repos"][REPO]["prs_scanned"] == 1
+    assert json.loads(state.read_text(encoding="utf-8"))["repos"][REPO]["pr"] == 6
+    item = _queue(root, "loci-a")[0]
+    assert [m["pr"] for m in json.loads(item["notes"])["merges"]] == [6]
+    # Ten minutes later PR 7 has settled and is recorded.
+    _run(root, gh, now=datetime(2026, 12, 13, 0, 10, tzinfo=timezone.utc))
+    item = _queue(root, "loci-a")[0]
+    assert [m["pr"] for m in json.loads(item["notes"])["merges"]] == [6, 7]
+    assert json.loads(state.read_text(encoding="utf-8"))["repos"][REPO]["pr"] == 7
+
+
+def test_a_full_search_page_degrades_the_repo_and_keeps_the_mark(base):
+    root, _ = base
+    gh = FakeGh([_pr(6, "c" * 40, "2026-12-09T10:00:00Z"), _pr(7, SHA_7, "2026-12-10T10:00:00Z")],
+                {6: [_file("README.md")], 7: [_file("mcp/server.py")]})
+    report = _run(root, gh, limit=2)
+    assert report["status"] == "degraded"
+    assert report["repos"][REPO]["error"] == (
+        "gh pr list returned 2 PRs, which is --limit; the list may be cut off")
+    assert report["repos"][REPO]["prs_scanned"] == 0
+    assert _queue(root, "loci-a") == []
+    assert not (root / "_reverify" / "state.json").exists()
+
+
+def test_a_search_below_the_limit_runs(base):
+    # Twin: same PRs, limit one higher.
+    root, _ = base
+    gh = FakeGh([_pr(6, "c" * 40, "2026-12-09T10:00:00Z"), _pr(7, SHA_7, "2026-12-10T10:00:00Z")],
+                {6: [_file("README.md")], 7: [_file("mcp/server.py")]})
+    report = _run(root, gh, limit=3)
+    assert report["status"] == "ok"
+    assert report["repos"][REPO]["prs_scanned"] == 2
+    assert [i["id"] for i in _queue(root, "loci-a")] == ["reverify:f-cited:aaaaaaaaaaaa"]
+
+
+def test_window_edges_include_since_and_exclude_one_second_before(base):
+    # now 2026-12-13T00:00:00Z, 7 days -> since 2026-12-06T00:00:00Z for both windows.
+    root, _ = base
+    gh = FakeGh([_pr(4, "4" * 40, "2026-12-05T23:59:59Z"), _pr(5, "5" * 40, "2026-12-06T00:00:00Z"),
+                 _pr(6, "6" * 40, "2026-12-10T00:00:00Z")],
+                {4: [_file("mcp/server.py")], 5: [_file("mcp/server.py")], 6: [_file("mcp/server.py")]})
+    _run(root, gh, initial_days=7, churn_days=7)
+    notes = json.loads(_queue(root, "loci-a")[0]["notes"])
+    assert [m["pr"] for m in notes["merges"]] == [5, 6]
+    assert notes["merges"][0]["files"][0]["recent_merges_touching"] == 2
 
 
 def test_parse_hunks_reads_old_and_new_ranges():
