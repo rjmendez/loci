@@ -839,6 +839,21 @@ findings without a tier remain eligible. The report retains total `on_disk` and
 collection-wide `indexed` counts, adds `eligible` and `cold` counts, and reports
 failed writes (including missing text) as `failed` with status `degraded`.
 
+Retracted findings (folded from the investigation's `retractions.jsonl`) are not
+eligible either and are counted as `retracted`: `memory_retract` keeps the Qdrant
+point and flags its payload, and a re-upsert from the JSONL row would write the
+point back without that flag.
+
+`memory_demote` and `memory_retract` can land while `--apply` runs, after the pass
+took its snapshot. Each write therefore re-reads the finding's current state (last
+row for the id, plus the retraction log) under the investigation `.lock` first, and
+skips it if it is now cold, retracted or gone (`skipped_now_cold`,
+`skipped_now_retracted`, `skipped_now_gone`). After the upsert it checks again under
+the same lock and deletes the point it just wrote if the state changed during the
+embedding (`rolled_back_now_*`). The embedding runs without the lock, because store
+calls give up on it after 1.5 s. A finding whose re-check failed is listed in
+`unverified` and counted as `failed`.
+
 Exit 3 means the pass refused or degraded; the reason is on stderr. See
 [Passive grooming tier](#passive-grooming-tier).
 

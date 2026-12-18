@@ -108,26 +108,35 @@ REFLECT_MAX_ITEMS = int(os.environ.get("LOCI_GROOM_REFLECT_ITEMS", "3"))
 
 # --- corpus access ----------------------------------------------------------
 
+def _iter_located(root: Path) -> Iterable[tuple]:
+    """Yield `(findings.jsonl path, row)` for every on-disk finding row."""
+    for path in sorted(root.glob("*/findings.jsonl")):
+        yield from _iter_located_file(path)
+
+
+def _iter_located_file(path: Path) -> Iterable[tuple]:
+    try:
+        with open(path, errors="ignore") as fh:
+            lines = fh.readlines()
+    except OSError:
+        return
+    for line in lines:
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            rec = json.loads(line)
+        except ValueError:
+            continue
+        # Legacy access rows are bookkeeping, not findings.
+        if isinstance(rec, dict) and (rec.get("record_type") or rec.get("type") or "") != "access":
+            yield path, rec
+
+
 def iter_findings(memory_dir: Optional[Path] = None) -> Iterable[dict]:
     """Yield every on-disk finding. The JSONL files are the system of record."""
-    root = memory_dir or MEMORY_DIR
-    for path in sorted(root.glob("*/findings.jsonl")):
-        try:
-            with open(path, errors="ignore") as fh:
-                for line in fh:
-                    line = line.strip()
-                    if not line:
-                        continue
-                    try:
-                        rec = json.loads(line)
-                    except ValueError:
-                        continue
-                    # Legacy access rows are bookkeeping, not findings.
-                    if isinstance(rec, dict) and (rec.get("record_type") or rec.get("type") or "") == "access":
-                        continue
-                    yield rec
-        except OSError:
-            continue
+    for _path, rec in _iter_located(memory_dir or MEMORY_DIR):
+        yield rec
 
 
 def _proposal(pass_name: str, subject_id: str, kind: str, value, **extra) -> dict:
@@ -221,26 +230,88 @@ def indexed_ids(client, col: str) -> set:
             return out
 
 
+# A batch job may wait longer for an investigation lock than a store call does.
+_INDEX_LOCK_TIMEOUT_S = 10.0
+
+
+def _current_tier(path: Path, finding_id: str):
+    """The finding's tier as its findings.jsonl says now: the last row for the id wins.
+
+    Returns `None` when no row carries the id. A row without a tier is a
+    legacy finding and reads as warm, as `_change_finding_tier` treats it.
+    """
+    tier = None
+    for _p, rec in _iter_located_file(path):
+        if str(rec.get("id", "")) == finding_id:
+            tier = rec.get("tier") or "warm"
+    return tier
+
+
+def _current_state(path: Path, finding_id: str) -> str:
+    """`gone`, `cold`, `retracted` or `indexable`, as the investigation's files say now.
+
+    Retraction is folded from `retractions.jsonl` the way the server folds it
+    (last entry per id wins); `memory_retract` writes it under the same lock.
+    """
+    import inv_store
+    tier = _current_tier(path, finding_id)
+    if tier is None:  # findings are never hard-deleted; a vanished row is not indexable
+        return "gone"
+    if tier == "cold":
+        return "cold"
+    if finding_id in inv_store._fold_retracted_ids(path.parent / "retractions.jsonl"):
+        return "retracted"
+    return "indexable"
+
+
+def _investigation_lock(path: Path):
+    """The lock `_change_finding_tier` rewrites the tier under: `<investigation>/.lock`."""
+    import inv_store
+    return inv_store._locked_file(path.parent / ".lock", "a+", exclusive=True,
+                                  timeout_s=_INDEX_LOCK_TIMEOUT_S)
+
+
 def pass_index(apply: bool = False, limit: Optional[int] = None, **_) -> dict:
     """Reconcile the JSONL corpus against the Qdrant index.
 
     Findings reach Qdrant only via `_qdrant_upsert` at store time, while the
     startup TTL purge deletes by `created_at_ts`. Records past retention stay on
     disk but disappear from search. Cold findings are intentionally JSONL-only;
-    coverage and missing counts concern only index-eligible findings.
+    coverage and missing counts concern only index-eligible findings. Retracted
+    findings are not eligible either: `memory_retract` keeps an indexed point and
+    flags its payload `retracted`, but a re-upsert here would write a point
+    without that flag.
+
+    memory_demote can run while this pass does: it rewrites the tier to cold
+    under the investigation lock, then deletes the point. The snapshot below can
+    be older than that, so each write re-reads the tier (and retraction) under
+    that lock first (`skipped_now_cold`, `skipped_now_retracted`), and again after
+    the upsert; a finding that turned cold or retracted while it was being embedded
+    has the point just written deleted again (`rolled_back_now_cold`,
+    `rolled_back_now_retracted`). The embedding itself runs unlocked: store calls give
+    up on that lock after 1.5 s.
     """
     on_disk = {}
-    for f in iter_findings():
+    where = {}
+    for path, f in _iter_located(MEMORY_DIR):
         fid = f.get("id")
         if fid:
             on_disk[str(fid)] = f
+            where[str(fid)] = path
 
-    eligible = {fid: f for fid, f in on_disk.items() if f.get("tier") != "cold"}
+    import inv_store
+    # Retraction is per investigation: an id is retracted in the log beside its row.
+    folded = {d: inv_store._fold_retracted_ids(d / "retractions.jsonl")
+              for d in {p.parent for p in where.values()}}
+    retracted = {fid for fid in on_disk if fid in folded[where[fid].parent]}
+    cold = {fid for fid, f in on_disk.items() if f.get("tier") == "cold"}
+    eligible = {fid: f for fid, f in on_disk.items() if fid not in cold and fid not in retracted}
     report = {
         "pass": "index",
         "on_disk": len(on_disk),
         "eligible": len(eligible),
-        "cold": len(on_disk) - len(eligible),
+        "cold": len(cold),
+        "retracted": len(retracted - cold),
         "indexed": 0,
         "missing": 0,
         "applied": 0,
@@ -271,17 +342,47 @@ def pass_index(apply: bool = False, limit: Optional[int] = None, **_) -> dict:
         report["sample_missing"] = [f.get("id") for f in missing[:5]]
         return report
 
+    for state in ("cold", "retracted", "gone"):
+        report[f"skipped_now_{state}"] = 0
+        report[f"rolled_back_now_{state}"] = 0
     for finding in missing[: (limit or len(missing))]:
+        fid = str(finding["id"])
+        path = where[fid]
         text = str(finding.get("text") or "")
         if not text:
             report["failed"] += 1
             continue
         try:
-            if qdrant_ops._qdrant_upsert(str(finding["id"]), text, finding) is True:
-                report["applied"] += 1
-            else:
-                report["failed"] += 1
+            with _investigation_lock(path):
+                state = _current_state(path, fid)
+        except inv_store.StoreBusyError:
+            report["failed"] += 1
+            continue
+        if state != "indexable":
+            report[f"skipped_now_{state}"] += 1
+            continue
+        try:
+            ok = qdrant_ops._qdrant_upsert(fid, text, finding) is True
         except Exception:
+            ok = False
+        try:
+            with _investigation_lock(path):
+                state = _current_state(path, fid)
+                if state != "indexable":
+                    from qdrant_client.models import PointIdsList
+                    client.delete(col, points_selector=PointIdsList(points=[fid]))
+                    report[f"rolled_back_now_{state}"] += 1
+                    continue
+        except Exception as exc:
+            # The point may now index a cold or retracted finding: say so, the
+            # next pass cannot see it as missing.
+            report["failed"] += 1
+            report.setdefault("unverified", []).append(fid)
+            logger.warning("index: could not re-check %s after upsert: %r", fid, exc)
+            continue
+        if ok:
+            report["applied"] += 1
+        else:
             report["failed"] += 1
     if report["failed"]:
         report.update(status="degraded", detail="Some missing findings could not be indexed.")
