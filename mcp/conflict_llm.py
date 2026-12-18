@@ -196,14 +196,15 @@ def _is_loopback(host: Optional[str]) -> bool:
 
 def _run_lock() -> Any:
     import consolidation_cap
-    return consolidation_cap._LOCK
+    return consolidation_cap.run_lock()
 
 
 @contextmanager
 def conflict_validation(cfg: ConflictLLMConfig, detector: Any, beam_module: Any = None,
                         budget: Optional[CallBudget] = None) -> Iterator[ConflictLLMStats]:
     """Configure ``detector`` (mnemosyne.core.llm_conflict_detector) for one run,
-    holding the consolidation run lock throughout."""
+    holding the consolidation run lock throughout (``consolidation_cap.run_lock``:
+    raises ConsolidationBusy after its timeout instead of waiting unbounded)."""
     with _run_lock():
         with _conflict_validation(cfg, detector, beam_module, budget) as stats:
             yield stats

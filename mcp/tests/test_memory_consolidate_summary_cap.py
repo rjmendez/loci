@@ -216,3 +216,73 @@ def test_memory_consolidate_leaves_conflict_validation_off_by_default(wired, mon
     out = json.loads(server.memory_consolidate(dry_run=True))
     assert out["result"]["conflict_llm"]["enabled"] is False
     assert det.LLM_CONFLICT_DETECTION_ENABLED is False
+
+
+def _hold_run_lock():
+    """A thread holding the consolidation run lock until released."""
+    import threading
+    import consolidation_cap as cc
+    held, release = threading.Event(), threading.Event()
+
+    def hold():
+        with cc.run_lock():
+            held.set()
+            release.wait(10)
+
+    t = threading.Thread(target=hold)
+    t.start()
+    assert held.wait(10)
+    return t, release
+
+
+def test_memory_consolidate_reports_busy_instead_of_waiting(wired, monkeypatch):
+    beam, written = wired
+    monkeypatch.setenv("LOCI_CONSOLIDATE_LOCK_TIMEOUT_S", "0.05")
+    t, release = _hold_run_lock()
+    try:
+        out = json.loads(server.memory_consolidate(dry_run=False))
+    finally:
+        release.set()
+        t.join(10)
+    assert out == {"status": "busy",
+                   "error": "another consolidation run holds the lock (waited 0.05 s)",
+                   "causal_edges_inferred": 0}
+    assert written == []
+
+
+def test_memory_consolidate_runs_once_the_lock_is_free(wired, monkeypatch):
+    """Twin: same settings, the holder has released."""
+    beam, written = wired
+    monkeypatch.setenv("LOCI_CONSOLIDATE_LOCK_TIMEOUT_S", "0.05")
+    t, release = _hold_run_lock()
+    release.set()
+    t.join(10)
+    out = json.loads(server.memory_consolidate(dry_run=False))
+    assert out["status"] == "ok"
+    assert [len(w) for w in written] == [100] * 8 + [71]
+
+
+def test_bad_lock_timeout_env_fails_before_anything_runs(wired, monkeypatch):
+    beam, written = wired
+    loads = []
+    real_load = server._load_mnemosyne_class
+    monkeypatch.setattr(server, "_load_mnemosyne_class",
+                        lambda: loads.append(1) or real_load())
+    monkeypatch.setenv("LOCI_CONSOLIDATE_LOCK_TIMEOUT_S", "-1")
+    out = json.loads(server.memory_consolidate(dry_run=False))
+    assert (out["status"], out["type"]) == ("error", "CapConfigError")
+    assert written == []
+    assert loads == []                 # rejected before Mnemosyne was even loaded
+
+
+def test_good_lock_timeout_env_loads_and_runs(wired, monkeypatch):
+    """Twin: a valid timeout reaches the library."""
+    beam, written = wired
+    loads = []
+    real_load = server._load_mnemosyne_class
+    monkeypatch.setattr(server, "_load_mnemosyne_class",
+                        lambda: loads.append(1) or real_load())
+    monkeypatch.setenv("LOCI_CONSOLIDATE_LOCK_TIMEOUT_S", "3")
+    out = json.loads(server.memory_consolidate(dry_run=False))
+    assert out["status"] == "ok"
+    assert loads == [1]

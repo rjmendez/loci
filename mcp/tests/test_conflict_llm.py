@@ -382,6 +382,7 @@ def test_http_500_is_a_failed_pair_not_a_validated_one(_no_backoff):
     json.dumps({"is_conflict": "yes", "confidence": 0.9}),           # wrong type
     json.dumps({"is_conflict": False, "confidence": 1.7}),           # out of range
     json.dumps(["is_conflict", True]),                               # not an object
+    json.dumps({"is_conflict": True, "confidence": 0.9, "correct_fact": 5}),  # fact not str
 ])
 def test_a_reply_that_is_not_a_verdict_is_a_parse_failure(content):
     """The library returns (False, 0.0, None) for these, the same tuple as a
@@ -404,6 +405,7 @@ def test_a_reply_that_is_not_a_verdict_is_a_parse_failure(content):
     (json.dumps({"is_conflict": False, "confidence": 0.0, "correct_fact": None}), 0),
     ("```json\n" + json.dumps({"is_conflict": True, "confidence": 1, "correct_fact": "b"})
      + "\n```", 1),
+    (json.dumps({"is_conflict": True, "confidence": 0.9, "correct_fact": "5"}), 1),  # str twin
 ])
 def test_a_valid_verdict_counts_as_validated(content, would):
     """Twin: a real verdict, including (False, 0.0, None) as the model's own
@@ -510,3 +512,80 @@ def test_preview_cost_entries_go_to_the_given_db(tmp_path, stub):
     finally:
         conn.close()
     assert rows == [("default", 2, 15, "simple-tier")] * 2
+
+
+class ShortCircuitDetector:
+    """Dependency fake: a validator that calls the transport for the first pair
+    only and answers later ones without a call (as a library could, e.g. from a
+    cache), returning the library's no-verdict tuple."""
+    LLM_CONFLICT_DETECTION_ENABLED = False
+    CONFLICT_LLM_BASE_URL = ""
+    CONFLICT_LLM_API_KEY = ""
+    CONFLICT_LLM_MODEL = "m"
+
+    def __init__(self):
+        self.transport_calls = 0
+        me = self
+
+        def safe():
+            return True
+
+        def call(prompt, **k):
+            me.transport_calls += 1
+            return json.dumps({"is_conflict": True, "confidence": 0.9, "correct_fact": "x"}), 1, 1
+
+        def validate(older, newer, session_id, *a, **k):
+            if me.transport_calls == 0:
+                me._call_conflict_llm_with_retry("p")
+                return True, 0.9, "x"
+            return False, 0.0, None
+
+        self.conflict_endpoint_is_safe = safe
+        self._call_conflict_llm_with_retry = call
+        self.validate_conflict_pair = validate
+
+
+def test_a_validation_without_its_own_reply_is_not_counted_from_the_previous_one():
+    """The second pair got no reply of its own; the first pair's reply must not
+    be read as its verdict."""
+    d = ShortCircuitDetector()
+    with cl.conflict_validation(_cfg("http://127.0.0.1:1"), d, None) as stats:
+        assert d.validate_conflict_pair("a", "b", "default") == (True, 0.9, "x")
+        assert d.validate_conflict_pair("c", "d", "default") == (False, 0.0, None)
+    assert d.transport_calls == 1
+    assert (stats.calls, stats.validated, stats.confirmed, stats.failed,
+            stats.transport_errors) == (2, 1, 1, 1, 1)
+
+
+def test_each_validation_with_its_own_reply_is_validated(stub):
+    """Twin: two pairs, two replies, two verdicts."""
+    with cl.conflict_validation(_cfg(stub.url), det, beam_mod) as stats:
+        det.validate_conflict_pair("a b", "a c", "default")
+        det.validate_conflict_pair("d e", "d f", "default")
+    assert len(stub.requests) == 2
+    assert (stats.calls, stats.validated, stats.failed) == (2, 2, 0)
+
+
+def test_conflict_validation_reports_busy_while_another_run_holds_the_lock(monkeypatch, stub):
+    monkeypatch.setenv("LOCI_CONSOLIDATE_LOCK_TIMEOUT_S", "0.05")
+    held, release = threading.Event(), threading.Event()
+
+    def hold():
+        with cc.run_lock():
+            held.set()
+            release.wait(10)
+
+    t = threading.Thread(target=hold)
+    t.start()
+    assert held.wait(10)
+    original = _detector_state()
+    try:
+        with pytest.raises(cc.ConsolidationBusy, match=r"holds the lock \(waited 0\.05 s\)"):
+            with cl.conflict_validation(_cfg(stub.url), det, beam_mod):
+                pass
+        assert _detector_state() == original      # nothing patched
+    finally:
+        release.set()
+        t.join(10)
+    with cl.conflict_validation(_cfg(stub.url), det, beam_mod):   # twin: free again
+        assert det.LLM_CONFLICT_DETECTION_ENABLED is True

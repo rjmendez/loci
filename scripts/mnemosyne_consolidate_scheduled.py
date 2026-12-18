@@ -326,8 +326,13 @@ def summarize(log_path: Path, *, now: datetime, days: int = 7) -> dict:
             b["latest_items"] = row.get("items")
             b["latest_summaries"] = row.get("summaries")
             b["max_items"] = max(b["max_items"], int(row.get("items") or 0))
+            llm = dict(row.get("llm") or {})
+            if "failed" not in llm and "errors" in llm:
+                # log lines written before the validated/failed split: their
+                # `errors` were failed calls (and `calls` counted them too)
+                llm["failed"] = llm["errors"]
             for k in out["llm"]:
-                out["llm"][k] += int((row.get("llm") or {}).get(k, 0) or 0)
+                out["llm"][k] += int(llm.get(k, 0) or 0)
             for k in out["conflict_preview"]:
                 out["conflict_preview"][k] += int((row.get("conflict_preview") or {}).get(k, 0) or 0)
     return out

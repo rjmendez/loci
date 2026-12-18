@@ -700,3 +700,53 @@ def test_a_short_batch_without_an_eligible_count_ends_the_run():
     assert [len(ids) for _, _, ids in m.written] == [100, 50]
     assert len(m.calls) == 2
     assert out["items_consolidated"] == 150
+
+
+# ── review fixes 3 (#571): bounded lock wait ────────────────────────────────
+
+def test_a_capped_run_raises_busy_instead_of_waiting_unbounded(monkeypatch):
+    import threading
+    monkeypatch.setenv(cc.LOCK_TIMEOUT_ENV, "0.05")
+    held, release = threading.Event(), threading.Event()
+
+    def hold():
+        with cc.run_lock():
+            held.set()
+            release.wait(10)
+
+    t = threading.Thread(target=hold)
+    t.start()
+    assert held.wait(10)
+    beam = FakeBeamModule()
+    m = FakeMnemosyne(_rows(30), beam)
+    try:
+        with pytest.raises(cc.ConsolidationBusy,
+                           match=r"^another consolidation run holds the lock \(waited 0\.05 s\)$"):
+            _run(m, beam, dry_run=False, cap=10)
+    finally:
+        release.set()
+        t.join(10)
+    assert m.calls == []
+    out = _run(m, beam, dry_run=False, cap=10)                     # twin: lock free
+    assert out["items_consolidated"] == 30
+
+
+def test_the_run_lock_is_reentrant_within_one_thread(monkeypatch):
+    monkeypatch.setenv(cc.LOCK_TIMEOUT_ENV, "0")
+    beam = FakeBeamModule()
+    m = FakeMnemosyne(_rows(30), beam)
+    with cc.run_lock():
+        out = _run(m, beam, dry_run=False, cap=10)
+    assert out["items_consolidated"] == 30
+
+
+@pytest.mark.parametrize("raw,want", [(None, 10.0), ("", 10.0), ("0", 0.0), ("2.5", 2.5)])
+def test_lock_timeout_from_env(raw, want):
+    env = {} if raw is None else {cc.LOCK_TIMEOUT_ENV: raw}
+    assert cc.lock_timeout_s(env) == want
+
+
+@pytest.mark.parametrize("raw", ["-1", "inf", "soon", "nan"])
+def test_bad_lock_timeout_env_is_rejected(raw):
+    with pytest.raises(cc.CapConfigError, match="LOCI_CONSOLIDATE_LOCK_TIMEOUT_S"):
+        cc.lock_timeout_s({cc.LOCK_TIMEOUT_ENV: raw})

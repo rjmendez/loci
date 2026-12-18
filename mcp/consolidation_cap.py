@@ -55,6 +55,8 @@ from typing import Any, Callable, Iterator, Mapping, Optional, Sequence
 CAP_ENV = "LOCI_CONSOLIDATE_MAX_ITEMS_PER_SUMMARY"
 PASSES_ENV = "LOCI_CONSOLIDATE_MAX_PASSES"
 BUDGET_ENV = "LOCI_CONSOLIDATE_TIME_BUDGET_S"
+LOCK_TIMEOUT_ENV = "LOCI_CONSOLIDATE_LOCK_TIMEOUT_S"
+DEFAULT_LOCK_TIMEOUT_S = 10.0
 DEFAULT_CAP = 100
 DEFAULT_MAX_PASSES = 50
 DEFAULT_TIME_BUDGET_S = 900
@@ -69,6 +71,38 @@ _SUM_KEYS = ("items_consolidated", "summaries_created", "llm_used",
 
 class CapConfigError(ValueError):
     pass
+
+
+class ConsolidationBusy(RuntimeError):
+    """Another capped run (or conflict validation) holds the run lock."""
+
+
+def lock_timeout_s(env: Mapping[str, str] = os.environ) -> float:
+    raw = env.get(LOCK_TIMEOUT_ENV)
+    if raw is None or raw.strip() == "":
+        return DEFAULT_LOCK_TIMEOUT_S
+    try:
+        value = float(raw.strip())
+    except ValueError:
+        value = -1.0
+    if not 0 <= value < float("inf"):
+        raise CapConfigError(f"{LOCK_TIMEOUT_ENV} must be a number >= 0, got {raw!r}")
+    return value
+
+
+@contextmanager
+def run_lock(timeout_s: Optional[float] = None) -> Iterator[None]:
+    """Hold ``_LOCK``, waiting at most ``timeout_s`` (default from
+    LOCI_CONSOLIDATE_LOCK_TIMEOUT_S, 10 s); raise ConsolidationBusy instead of
+    waiting behind a run that may take up to the time budget. Re-entrant."""
+    wait = lock_timeout_s() if timeout_s is None else timeout_s
+    if not _LOCK.acquire(timeout=wait):
+        raise ConsolidationBusy(
+            f"another consolidation run holds the lock (waited {wait:g} s)")
+    try:
+        yield
+    finally:
+        _LOCK.release()
 
 
 def _positive_int(env: Mapping[str, str], name: str, default: int) -> int:
@@ -318,7 +352,7 @@ def capped_sleep_all_sessions(
 ) -> dict:
     if beam_module is None or not hasattr(beam_module, "SLEEP_BATCH_SIZE"):
         return _unsupported(m, dry_run, cap)
-    with _LOCK:
+    with run_lock():
         if dry_run:
             return _dry_run(m, cap, order_rows, max_passes)
         with _batch_size(beam_module, cap):

@@ -339,7 +339,9 @@ loopback host without userinfo. `result.conflict_llm` reports `{enabled, model,
 max_calls, calls, validated, failed, transport_errors, parse_errors, validate_errors,
 confirmed, skipped_cap}`; the key is never returned. Dry runs make no LLM calls. The
 detector's settings are module globals, so the validation context holds the same
-process-wide (re-entrant) lock as the capped run, from patching to restoring. The
+process-wide (re-entrant) lock as the capped run, from patching to restoring. A caller
+waits at most `LOCI_CONSOLIDATE_LOCK_TIMEOUT_S` (default 10, >= 0) for that lock;
+`memory_consolidate` then returns `{"status": "busy", "error": ...}` without running. The
 library records a `cost_entries` row per parsed verdict in the bank's DB.
 
 **Scheduled runner**
@@ -355,7 +357,9 @@ in a run. The runner sets `MNEMOSYNE_LLM_ENABLED` from `mnemosyne_llm_enabled` (
 false) before importing mnemosyne. Report-mode previews write the library's
 `cost_entries` rows to `~/.loci/logs/mnemosyne_conflict_cost.db`, not the bank and not
 `~/.mnemosyne/data/cost_log.db`; `summary` sums `validated`/`failed` and
-`pairs_validated`/`pairs_failed`.
+`pairs_validated`/`pairs_failed` (log lines from before that split count their
+`llm.errors` as `failed`). A config without `mnemosyne_llm_enabled` (written before the
+key existed) means false.
 
 **Returns**
 

@@ -10636,11 +10636,13 @@ def memory_consolidate(dry_run: bool = False) -> str:
     import json as _json
     causal_edges_inferred = 0
     min_findings_for_causal = 3
+    import consolidation_cap as _cc_busy
     try:
         import consolidation_cap as _cc
         _cc.max_items_per_summary()  # a bad cap/passes/budget fails before anything runs
         _cc.max_passes()
         _cc.time_budget_s()
+        _cc.lock_timeout_s()
         import conflict_llm as _cl
         _cl.config_from_env(os.environ)  # a bad LOCI_CONFLICT_LLM_* fails before anything runs
         Mnemosyne = _load_mnemosyne_class()
@@ -10740,6 +10742,10 @@ def memory_consolidate(dry_run: bool = False) -> str:
                 logger.debug("memory_consolidate slow-neuromod update failed (fail-open): %r", exc)
 
         return _json.dumps(payload)
+    except _cc_busy.ConsolidationBusy as e:
+        # Another run holds the lock: nothing ran, say so instead of waiting.
+        return _json.dumps({"status": "busy", "error": str(e),
+                            "causal_edges_inferred": causal_edges_inferred})
     except Exception as e:
         try:
             if not dry_run:

@@ -422,12 +422,16 @@ def test_a_lock_just_under_the_stale_age_is_respected(tmp_path):
     assert lock.read_text() == "pid 1"
 
 
-@pytest.mark.parametrize("flag,want", [(False, "false"), (True, "true")])
+@pytest.mark.parametrize("flag,want", [(False, "false"), (True, "true"), ("absent", "false")])
 def test_main_run_sets_mnemosyne_llm_enabled_from_the_config(tmp_path, monkeypatch, flag, want):
+    """'absent' is a config written before the key existed (every install so far)."""
     monkeypatch.setenv("MNEMOSYNE_LLM_ENABLED", "true" if want == "false" else "false")
     monkeypatch.setenv("MNEMOSYNE_GATE_STATE_DIR", str(tmp_path / "gate"))
     cfgp = tmp_path / "cfg.json"
-    cfgp.write_text(json.dumps(_cfg(mnemosyne_llm_enabled=flag)), encoding="utf-8")
+    cfg = _cfg(mnemosyne_llm_enabled=flag)
+    if flag == "absent":
+        del cfg["mnemosyne_llm_enabled"]
+    cfgp.write_text(json.dumps(cfg), encoding="utf-8")
     monkeypatch.setenv("MNEMOSYNE_DATA_ROOT", str(tmp_path / "no-data"))
     monkeypatch.setattr(sched, "_now", lambda: _at("2026-12-19"))
     rc = sched.main(["run", "--config", str(cfgp), "--log", str(tmp_path / "l.jsonl"),
@@ -538,3 +542,33 @@ def test_consolidate_bank_spends_the_runs_shared_budget(real_bank, tmp_path, mon
                                  tmp_path / "cost.db")
     assert seen == [0]
     assert (rec["llm"]["enabled"], rec["llm"]["max_calls"], rec["llm"]["calls"]) == (True, 7, 0)
+
+
+
+def test_summary_reads_legacy_llm_errors_as_failed(tmp_path):
+    """Lines logged before the validated/failed split carry llm.errors."""
+    log = tmp_path / "log.jsonl"
+    rows = [
+        {"ts": "2026-12-19T00:20:00+00:00", "mode": "report", "gate": "fired", "bank": "default",
+         "items": 10, "summaries": 1, "llm": {"calls": 20, "errors": 3, "confirmed": 2,
+                                              "skipped_cap": 4}},
+        {"ts": "2026-12-20T00:20:00+00:00", "mode": "report", "gate": "fired", "bank": "default",
+         "items": 10, "summaries": 1, "llm": {"calls": 5, "validated": 4, "failed": 1,
+                                              "transport_errors": 1, "parse_errors": 0,
+                                              "validate_errors": 0, "confirmed": 1,
+                                              "skipped_cap": 0}},
+    ]
+    log.write_text("".join(json.dumps(r) + "\n" for r in rows), encoding="utf-8")
+    assert sched.summarize(log, now=_at("2026-12-21"), days=7)["llm"] == {
+        "calls": 25, "validated": 4, "failed": 4, "transport_errors": 1, "parse_errors": 0,
+        "validate_errors": 0, "confirmed": 3, "skipped_cap": 4}
+
+
+def test_summary_does_not_double_count_new_lines_that_also_carry_errors(tmp_path):
+    """Twin: a new-format line is summed as is even if it has an `errors` key."""
+    log = tmp_path / "log.jsonl"
+    log.write_text(json.dumps(
+        {"ts": "2026-12-19T00:20:00+00:00", "mode": "report", "gate": "fired", "bank": "default",
+         "items": 1, "summaries": 1, "llm": {"calls": 2, "validated": 1, "failed": 1,
+                                             "errors": 9}}) + "\n", encoding="utf-8")
+    assert sched.summarize(log, now=_at("2026-12-21"), days=7)["llm"]["failed"] == 1
