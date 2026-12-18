@@ -26,7 +26,9 @@ there but never claimed by ``sleep()``).
 ``SLEEP_BATCH_SIZE`` is a module global, and the Loci server runs tools on
 several worker threads, so every capped run holds ``_LOCK`` for its whole
 duration: two concurrent runs would otherwise save and restore each other's
-value (review of #565: a 5000-row pass inside a capped run).
+value (review of #565: a 5000-row pass inside a capped run). ``_LOCK`` is
+re-entrant because ``conflict_llm.conflict_validation`` holds it around the
+capped run while it patches the conflict detector's module globals.
 
 Dry runs claim nothing, so repeating them would preview the same rows. One
 preview pass (limited by the library to ``SLEEP_BATCH_SIZE`` rows per session)
@@ -55,7 +57,7 @@ DEFAULT_CAP = 100
 DEFAULT_MAX_PASSES = 50
 DEFAULT_TIME_BUDGET_S = 900
 
-_LOCK = threading.Lock()
+_LOCK = threading.RLock()
 
 logger = logging.getLogger(__name__)
 

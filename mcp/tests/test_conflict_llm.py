@@ -33,9 +33,12 @@ VERDICT_FALSE = {"is_conflict": False, "confidence": 0.8, "correct_fact": None, 
 
 
 class Stub:
-    def __init__(self, status=200, verdict=VERDICT_TRUE):
+    """``content`` (a raw string) overrides ``verdict`` as the reply content."""
+
+    def __init__(self, status=200, verdict=VERDICT_TRUE, content=None):
         self.status = status
         self.verdict = verdict
+        self.content = content
         self.requests: list[dict] = []
         stub = self
 
@@ -49,7 +52,8 @@ class Stub:
                     self.send_response(stub.status)
                     self.end_headers()
                     return
-                out = json.dumps({"choices": [{"message": {"content": json.dumps(stub.verdict)}}],
+                content = stub.content if stub.content is not None else json.dumps(stub.verdict)
+                out = json.dumps({"choices": [{"message": {"content": content}}],
                                   "usage": {"prompt_tokens": 10, "completion_tokens": 5}}).encode()
                 self.send_response(200)
                 self.send_header("Content-Type", "application/json")
@@ -102,7 +106,9 @@ def test_validation_goes_to_the_configured_endpoint_with_model_and_key(stub):
     assert req["auth"] == "Bearer test-key"
     assert req["json"]["model"] == "simple-tier"
     assert stats.as_dict() == {"enabled": True, "model": "simple-tier", "max_calls": 20,
-                               "calls": 1, "errors": 0, "confirmed": 1, "skipped_cap": 0}
+                               "calls": 1, "validated": 1, "failed": 0, "transport_errors": 0,
+                               "parse_errors": 0, "validate_errors": 0, "confirmed": 1,
+                               "skipped_cap": 0}
 
 
 def test_a_no_conflict_verdict_counts_a_call_but_not_a_confirmation():
@@ -112,7 +118,7 @@ def test_a_no_conflict_verdict_counts_a_call_but_not_a_confirmation():
             assert det.validate_conflict_pair("a b c", "a b d", "default") == (False, 0.8, None)
     finally:
         s.close()
-    assert (stats.calls, stats.confirmed, stats.errors) == (1, 0, 0)
+    assert (stats.calls, stats.validated, stats.confirmed, stats.failed) == (1, 1, 0, 0)
 
 
 def test_cap_is_respected_exactly(stub):
@@ -148,7 +154,8 @@ def test_endpoint_failure_fails_open_with_a_counted_error(_no_backoff):
     assert verdict == (False, 0.0, None)            # no invalidation
     assert len(s.requests) == 3                     # library: 1 try + 2 retries
     assert _no_backoff == [1.0, 2.0]
-    assert (stats.calls, stats.errors, stats.confirmed) == (1, 1, 0)
+    assert (stats.calls, stats.validated, stats.failed, stats.transport_errors,
+            stats.parse_errors, stats.confirmed) == (1, 0, 1, 1, 0, 0)
 
 
 # ── endpoint safety ─────────────────────────────────────────────────────────
@@ -163,7 +170,7 @@ def test_plain_http_with_a_key_to_a_remote_host_stays_refused(stub):
         assert det.conflict_endpoint_is_safe() is False
         assert det.validate_conflict_pair("a b c", "a b d", "default") == (False, 0.0, None)
     assert stub.requests == []
-    assert (stats.calls, stats.errors) == (1, 1)
+    assert (stats.calls, stats.validated, stats.failed, stats.transport_errors) == (1, 0, 1, 1)
 
 
 def test_context_restores_the_detector_module(stub):
@@ -250,7 +257,8 @@ def test_preview_counts_capped_pairs_and_validates_up_to_the_cap(stub):
     with cl.conflict_validation(_cfg(stub.url, max_calls=3), det, beam_mod) as stats:
         out = cl.preview_conflicts(fb, planned, det)
     assert fb.detect_calls == [["w0", "w1", "w2", "w3"], ["w4", "w5", "w6", "w7", "w8", "w9"]]
-    assert out == {"pairs_detected": 4, "pairs_validated": 3, "would_invalidate": 3}
+    assert out == {"pairs_detected": 4, "pairs_validated": 3, "pairs_failed": 0,
+                   "would_invalidate": 3}
     assert len(stub.requests) == 3
     assert stats.skipped_cap == 1
     assert [r[0] for r in fb.conn.execute("SELECT superseded_by FROM working_memory")] == [None] * 10
@@ -261,5 +269,244 @@ def test_preview_without_validation_still_counts_pairs(stub):
     planned = [{"source": "s", "item_count": 2, "ids": ["w0", "w1"]}]
     with cl.conflict_validation(_cfg(stub.url, enabled=False), det, beam_mod):
         out = cl.preview_conflicts(fb, planned, det)
-    assert out == {"pairs_detected": 1, "pairs_validated": 0, "would_invalidate": 0}
+    assert out == {"pairs_detected": 1, "pairs_validated": 0, "pairs_failed": 0,
+                   "would_invalidate": 0}
     assert stub.requests == []
+
+
+# ── review fixes: lock, honest counts, shared budget, guards ─────────────────
+
+import consolidation_cap as cc  # noqa: E402
+
+DETECTOR_NAMES = ("LLM_CONFLICT_DETECTION_ENABLED", "CONFLICT_LLM_BASE_URL", "CONFLICT_LLM_API_KEY",
+                  "CONFLICT_LLM_MODEL", "conflict_endpoint_is_safe",
+                  "_call_conflict_llm_with_retry", "validate_conflict_pair")
+
+
+def _detector_state():
+    return tuple(getattr(det, n) for n in DETECTOR_NAMES) + (beam_mod._CONFLICT_PAIR_BUDGET,)
+
+
+class SignallingLock:
+    """The real re-entrant lock, with an event set when ``thread_name`` starts
+    to acquire it (before it blocks)."""
+
+    def __init__(self, thread_name):
+        self._lock = threading.RLock()
+        self.thread_name = thread_name
+        self.waiting = threading.Event()
+
+    def acquire(self, *a, **k):
+        if threading.current_thread().name == self.thread_name:
+            self.waiting.set()
+        return self._lock.acquire(*a, **k)
+
+    def release(self):
+        self._lock.release()
+
+    __enter__ = acquire
+
+    def __exit__(self, *exc):
+        self.release()
+
+
+def test_overlapping_runs_restore_the_original_detector(monkeypatch, stub):
+    """A enters, B tries to enter while A is inside, A leaves, B leaves.
+    Without the lock B saved A's patched values as originals and restored them:
+    detection stayed on, with the key and a dead wrapper. With it, B waits."""
+    lock = SignallingLock("run-B")
+    monkeypatch.setattr(cc, "_LOCK", lock)
+    original = _detector_state()
+    a_inside, release_a, b_started = threading.Event(), threading.Event(), threading.Event()
+    b_inside = threading.Event()
+    seen_by_b = []
+
+    def run_a():
+        with cl.conflict_validation(_cfg(stub.url, key="key-A", max_calls=3), det, beam_mod):
+            a_inside.set()
+            release_a.wait(10)
+
+    def run_b():
+        b_started.set()
+        with cl.conflict_validation(_cfg(stub.url, key="key-B", max_calls=4), det, beam_mod):
+            b_inside.set()
+            seen_by_b.append((det.CONFLICT_LLM_API_KEY, beam_mod._CONFLICT_PAIR_BUDGET))
+
+    ta = threading.Thread(target=run_a, name="run-A")
+    tb = threading.Thread(target=run_b, name="run-B")
+    ta.start()
+    assert a_inside.wait(10)
+    tb.start()
+    assert b_started.wait(10)
+    assert lock.waiting.wait(10)            # B reached the lock ...
+    b_entered_while_a_inside = b_inside.is_set()
+    release_a.set()
+    ta.join(10)
+    tb.join(10)
+    assert b_entered_while_a_inside is False    # ... and did not get past it
+    assert seen_by_b == [("key-B", 4)]
+    assert _detector_state() == original
+
+
+def test_sequential_runs_each_restore_the_detector(stub):
+    """Twin: the same two configs one after the other."""
+    original = _detector_state()
+    for key in ("key-A", "key-B"):
+        with cl.conflict_validation(_cfg(stub.url, key=key), det, beam_mod):
+            assert det.CONFLICT_LLM_API_KEY == key
+    assert _detector_state() == original
+
+
+def test_conflict_validation_holds_the_consolidation_lock(stub):
+    with cl.conflict_validation(_cfg(stub.url), det, beam_mod):
+        assert cc._LOCK._is_owned() is True
+    assert cc._LOCK._is_owned() is False
+
+
+def test_http_500_is_a_failed_pair_not_a_validated_one(_no_backoff):
+    s = Stub(status=500)
+    try:
+        fb = FakeBeam(pairs=[("w0", "w1")])
+        with cl.conflict_validation(_cfg(s.url), det, beam_mod) as stats:
+            out = cl.preview_conflicts(fb, [{"ids": ["w0", "w1"]}], det)
+    finally:
+        s.close()
+    assert out == {"pairs_detected": 1, "pairs_validated": 0, "pairs_failed": 1,
+                   "would_invalidate": 0}
+    assert (stats.calls, stats.validated, stats.failed, stats.transport_errors,
+            stats.parse_errors) == (1, 0, 1, 1, 0)
+
+
+@pytest.mark.parametrize("content", [
+    "I think these conflict.",                                       # not JSON
+    json.dumps({"is_conflict": "yes", "confidence": 0.9}),           # wrong type
+    json.dumps({"is_conflict": False, "confidence": 1.7}),           # out of range
+    json.dumps(["is_conflict", True]),                               # not an object
+])
+def test_a_reply_that_is_not_a_verdict_is_a_parse_failure(content):
+    """The library returns (False, 0.0, None) for these, the same tuple as a
+    real "no conflict"; they used to read as a clean validation."""
+    s = Stub(content=content)
+    try:
+        fb = FakeBeam(pairs=[("w0", "w1")])
+        with cl.conflict_validation(_cfg(s.url), det, beam_mod) as stats:
+            out = cl.preview_conflicts(fb, [{"ids": ["w0", "w1"]}], det)
+    finally:
+        s.close()
+    assert len(s.requests) == 1
+    assert out == {"pairs_detected": 1, "pairs_validated": 0, "pairs_failed": 1,
+                   "would_invalidate": 0}
+    assert (stats.calls, stats.validated, stats.failed, stats.transport_errors,
+            stats.parse_errors) == (1, 0, 1, 0, 1)
+
+
+@pytest.mark.parametrize("content,would", [
+    (json.dumps({"is_conflict": False, "confidence": 0.0, "correct_fact": None}), 0),
+    ("```json\n" + json.dumps({"is_conflict": True, "confidence": 1, "correct_fact": "b"})
+     + "\n```", 1),
+])
+def test_a_valid_verdict_counts_as_validated(content, would):
+    """Twin: a real verdict, including (False, 0.0, None) as the model's own
+    answer and a fenced reply, is validated."""
+    s = Stub(content=content)
+    try:
+        fb = FakeBeam(pairs=[("w0", "w1")])
+        with cl.conflict_validation(_cfg(s.url), det, beam_mod) as stats:
+            out = cl.preview_conflicts(fb, [{"ids": ["w0", "w1"]}], det)
+    finally:
+        s.close()
+    assert out == {"pairs_detected": 1, "pairs_validated": 1, "pairs_failed": 0,
+                   "would_invalidate": would}
+    assert (stats.calls, stats.validated, stats.failed, stats.confirmed) == (1, 1, 0, would)
+
+
+def test_an_exception_from_the_validator_is_a_counted_failure(monkeypatch, stub):
+    calls = []
+
+    def boom(*a, **k):
+        calls.append(a[:2])
+        raise RuntimeError("validator broke")
+
+    monkeypatch.setattr(det, "validate_conflict_pair", boom)
+    with cl.conflict_validation(_cfg(stub.url), det, beam_mod) as stats:
+        verdict = det.validate_conflict_pair("a", "b", "default")
+    assert verdict == (False, 0.0, None)
+    assert calls == [("a", "b")]
+    assert (stats.calls, stats.validated, stats.failed, stats.validate_errors) == (1, 0, 1, 1)
+
+
+def test_a_shared_budget_caps_the_whole_run_not_each_bank(stub):
+    """Two banks, one budget of 3: bank 1 spends 2, bank 2 gets 1 and skips 1,
+    and the library's own pair budget is set to what is left."""
+    budget = cl.CallBudget(3)
+    with cl.conflict_validation(_cfg(stub.url, max_calls=3), det, beam_mod, budget) as s1:
+        assert beam_mod._CONFLICT_PAIR_BUDGET == 3
+        for i in range(2):
+            det.validate_conflict_pair(f"old {i}", f"new {i}", "default")
+    with cl.conflict_validation(_cfg(stub.url, max_calls=3), det, beam_mod, budget) as s2:
+        assert beam_mod._CONFLICT_PAIR_BUDGET == 1
+        for i in range(2):
+            det.validate_conflict_pair(f"old b{i}", f"new b{i}", "default")
+    assert len(stub.requests) == 3
+    assert (s1.calls, s1.skipped_cap, s2.calls, s2.skipped_cap) == (2, 0, 1, 1)
+    assert (budget.used, budget.remaining) == (3, 0)
+
+
+def test_without_a_shared_budget_each_run_gets_the_full_cap(stub):
+    """Twin: separate budgets, each context may spend its own 3."""
+    for _ in range(2):
+        with cl.conflict_validation(_cfg(stub.url, max_calls=3), det, beam_mod) as st:
+            assert beam_mod._CONFLICT_PAIR_BUDGET == 3
+            for i in range(2):
+                det.validate_conflict_pair(f"old {i}", f"new {i}", "default")
+        assert (st.calls, st.skipped_cap) == (2, 0)
+    assert len(stub.requests) == 4
+
+
+@pytest.mark.parametrize("url", ["http://user:pw@127.0.0.1:4000", "http://:pw@127.0.0.1:4000",
+                                 "http://user@127.0.0.1:4000"])
+def test_loopback_with_userinfo_stays_refused(url, stub):
+    with cl.conflict_validation(_cfg(url), det, beam_mod) as stats:
+        assert det.conflict_endpoint_is_safe() is False
+        assert det.validate_conflict_pair("a b c", "a b d", "default") == (False, 0.0, None)
+    assert stub.requests == []
+    assert (stats.calls, stats.transport_errors) == (1, 1)
+
+
+def test_preview_does_not_validate_when_only_the_library_env_enabled_detection(monkeypatch, stub):
+    """Loci's validation off, but MNEMOSYNE_* env switched the detector on and
+    points it at a keyless http endpoint: the preview must not spend calls it
+    cannot account for."""
+    monkeypatch.setattr(det, "LLM_CONFLICT_DETECTION_ENABLED", True)
+    monkeypatch.setattr(det, "CONFLICT_LLM_BASE_URL", stub.url)
+    monkeypatch.setattr(det, "CONFLICT_LLM_API_KEY", "")
+    fb = FakeBeam(pairs=[("w0", "w1")])
+    with cl.conflict_validation(_cfg(stub.url, enabled=False), det, beam_mod):
+        out = cl.preview_conflicts(fb, [{"ids": ["w0", "w1"]}], det)
+    assert out == {"pairs_detected": 1, "pairs_validated": 0, "pairs_failed": 0,
+                   "would_invalidate": 0}
+    assert stub.requests == []
+
+
+def test_preview_validates_when_loci_enabled_it(monkeypatch, stub):
+    """Twin: same fixture with Loci's validation on."""
+    fb = FakeBeam(pairs=[("w0", "w1")])
+    with cl.conflict_validation(_cfg(stub.url), det, beam_mod):
+        out = cl.preview_conflicts(fb, [{"ids": ["w0", "w1"]}], det)
+    assert out == {"pairs_detected": 1, "pairs_validated": 1, "pairs_failed": 0,
+                   "would_invalidate": 1}
+    assert len(stub.requests) == 1
+
+
+def test_preview_cost_entries_go_to_the_given_db(tmp_path, stub):
+    cost = tmp_path / "cost.db"
+    fb = FakeBeam(pairs=[("w0", "w1"), ("w2", "w3")])
+    with cl.conflict_validation(_cfg(stub.url), det, beam_mod):
+        cl.preview_conflicts(fb, [{"ids": ["w0", "w1", "w2", "w3"]}], det, cost)
+    conn = sqlite3.connect(cost)
+    try:
+        rows = conn.execute("SELECT session_id, memory_count, token_count, model "
+                            "FROM cost_entries").fetchall()
+    finally:
+        conn.close()
+    assert rows == [("default", 2, 15, "simple-tier")] * 2

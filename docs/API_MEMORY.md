@@ -328,10 +328,17 @@ Off unless `LOCI_CONFLICT_LLM=1`. When on, real runs send each detected conflict
 the key from `LOCI_CONFLICT_LLM_API_KEY`, `LOCI_LITELLM_API_KEY` or `LITELLM_MASTER_KEY` in
 `LOCI_LITELLM_ENV_FILE` (default `%LOCALAPPDATA%\litellm\.env`). At most
 `LOCI_CONFLICT_LLM_MAX_PER_RUN` (default 20) calls per run; pairs past the cap are counted
-in `skipped_cap`. A failed call fails open (no invalidation) and counts in `errors`. Plain
-http is allowed only to a loopback host. `result.conflict_llm` reports
-`{enabled, model, max_calls, calls, errors, confirmed, skipped_cap}`; the key is never
-returned. Dry runs make no LLM calls.
+in `skipped_cap`. A failed call fails open (no invalidation). `validated` counts only
+replies that parse into a verdict under the library's rules; everything else is `failed`:
+`transport_errors` (no reply, e.g. HTTP 500 after retries), `parse_errors` (a reply that
+is not a verdict; the library returns the same `(False, 0.0, None)` as a real "no
+conflict") and `validate_errors` (the validator raised). Plain http is allowed only to a
+loopback host without userinfo. `result.conflict_llm` reports `{enabled, model,
+max_calls, calls, validated, failed, transport_errors, parse_errors, validate_errors,
+confirmed, skipped_cap}`; the key is never returned. Dry runs make no LLM calls. The
+detector's settings are module globals, so the validation context holds the same
+process-wide (re-entrant) lock as the capped run, from patching to restoring. The
+library records a `cost_entries` row per parsed verdict in the bank's DB.
 
 **Scheduled runner**
 
@@ -339,7 +346,14 @@ returned. Dry runs make no LLM calls.
 the per-job activity gate for each bank and, when it fires, a capped consolidation. For
 `report_days` (7) after `install_date` it only dry-runs and previews conflicts; then it
 switches to real runs if `real_after_report_week` is true, logging a `mode_switch` line.
-Each run appends one JSON line to `~/.loci/logs/mnemosyne_consolidate.jsonl`.
+Each run appends one JSON line to `~/.loci/logs/mnemosyne_consolidate.jsonl`. A bank also
+fires when the gate re-asks for a sleep that left its eligible rows pending
+(`pending_eligible`, `last_fire`). `max_calls_per_run` is one budget shared by every bank
+in a run. The runner sets `MNEMOSYNE_LLM_ENABLED` from `mnemosyne_llm_enabled` (default
+false) before importing mnemosyne. Report-mode previews write the library's
+`cost_entries` rows to `~/.loci/logs/mnemosyne_conflict_cost.db`, not the bank and not
+`~/.mnemosyne/data/cost_log.db`; `summary` sums `validated`/`failed` and
+`pairs_validated`/`pairs_failed`.
 
 **Returns**
 

@@ -201,8 +201,10 @@ def test_memory_consolidate_configures_conflict_validation_from_env(wired, monke
     out = json.loads(server.memory_consolidate(dry_run=True))
     assert out["status"] == "ok"
     assert seen_inside == [(True, "http://127.0.0.1:4000", "simple-tier", "sk-test")]
-    assert out["result"]["conflict_llm"] == {"enabled": True, "model": "simple-tier", "max_calls": 5,
-                                             "calls": 0, "errors": 0, "confirmed": 0, "skipped_cap": 0}
+    assert out["result"]["conflict_llm"] == {
+        "enabled": True, "model": "simple-tier", "max_calls": 5, "calls": 0, "validated": 0,
+        "failed": 0, "transport_errors": 0, "parse_errors": 0, "validate_errors": 0,
+        "confirmed": 0, "skipped_cap": 0}
     assert det.LLM_CONFLICT_DETECTION_ENABLED is False          # restored
     assert "sk-test" not in json.dumps(out)
 

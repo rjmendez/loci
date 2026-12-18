@@ -10148,6 +10148,9 @@ def _capped_sleep_all_sessions(m, dry_run: bool):
         result = _capped_run(_cc, m, dry_run, cap, beam_module, chrono_sql, passes, budget)
         result["conflict_llm"] = {"enabled": False, "reason": "mnemosyne conflict detector unavailable"}
         return result
+    # conflict_validation holds consolidation_cap._LOCK (re-entrant) from
+    # patching the detector's module globals to restoring them; the capped run
+    # inside takes the same lock again.
     with _cl.conflict_validation(conflict_cfg, detector, beam_module) as stats:
         result = _capped_run(_cc, m, dry_run, cap, beam_module, chrono_sql, passes, budget)
     result["conflict_llm"] = stats.as_dict()

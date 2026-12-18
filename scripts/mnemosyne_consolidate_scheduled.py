@@ -7,10 +7,12 @@ nothing in WSL runs cron. This script is the runner instead:
 
 1. the gate (mnemosyne_activity_check.evaluate, job ``loci-scheduled-consolidate``)
    counts, per bank, the working memory a sleep pass would consolidate and
-   fires when that count grew;
+   fires when that count grew, or when it stayed pending past the gate's
+   cooldown after its last fire (a sleep that did not happen is retried);
 2. for each bank that fired, the capped consolidation (mcp/consolidation_cap)
    runs with Mnemosyne's LLM conflict validation pointed at the LiteLLM proxy
-   (mcp/conflict_llm), capped per run;
+   (mcp/conflict_llm). ``max_calls_per_run`` is one budget for the whole run,
+   shared by every bank;
 3. one JSON line per fired bank (or one idle line) is appended to
    ~/.loci/logs/mnemosyne_consolidate.jsonl.
 
@@ -28,6 +30,15 @@ Commands:
 
 The LiteLLM key is read the way start_loci.ps1 reads it (LOCI_LITELLM_API_KEY,
 else LITELLM_MASTER_KEY in %LOCALAPPDATA%\\litellm\\.env) and never logged.
+
+``run`` sets MNEMOSYNE_LLM_ENABLED from the config (``mnemosyne_llm_enabled``,
+default false: AAAK summaries, no local summarisation model) before mnemosyne
+is imported, instead of inheriting whatever the task's environment holds.
+
+Cost log: the library records a ``cost_entries`` row per parsed conflict
+verdict. In real runs it writes the bank's own DB; report-mode previews write
+~/.loci/logs/mnemosyne_conflict_cost.db (``DEFAULT_COST_DB``), never the bank and
+never ~/.mnemosyne/data/cost_log.db.
 """
 from __future__ import annotations
 
@@ -49,6 +60,7 @@ LOCI_DIR = Path(os.path.expanduser("~/.loci"))
 DEFAULT_CONFIG = LOCI_DIR / "mnemosyne_consolidate.json"
 DEFAULT_LOG = LOCI_DIR / "logs" / "mnemosyne_consolidate.jsonl"
 DEFAULT_STATE = LOCI_DIR / "state" / "mnemosyne_consolidate_state.json"
+DEFAULT_COST_DB = LOCI_DIR / "logs" / "mnemosyne_conflict_cost.db"
 STALE_LOCK_S = 2 * 3600
 
 
@@ -68,6 +80,7 @@ def default_config(install_date: str) -> dict:
         "max_items_per_summary": 100,
         "max_passes": 50,
         "time_budget_s": 900,
+        "mnemosyne_llm_enabled": False,
         "conflict_llm": {"enabled": True, "base_url": "http://127.0.0.1:4000",
                          "model": "simple-tier", "max_calls_per_run": 20},
     }
@@ -108,6 +121,10 @@ def mode_for(cfg: Mapping[str, Any], today: date) -> str:
     return "real" if cfg.get("real_after_report_week") is True else "report"
 
 
+def max_calls_per_run(cfg: Mapping[str, Any]) -> int:
+    return int((cfg.get("conflict_llm") or {}).get("max_calls_per_run") or 20)
+
+
 def conflict_env(cfg: Mapping[str, Any], base_env: Mapping[str, str]) -> dict:
     """Environment for conflict_llm.config_from_env: the config's settings over
     the process env (which keeps supplying the key)."""
@@ -116,7 +133,7 @@ def conflict_env(cfg: Mapping[str, Any], base_env: Mapping[str, str]) -> dict:
     env["LOCI_CONFLICT_LLM"] = "1" if c.get("enabled") else "0"
     env["LOCI_CONFLICT_LLM_BASE_URL"] = str(c.get("base_url") or "http://127.0.0.1:4000")
     env["LOCI_CONFLICT_LLM_MODEL"] = str(c.get("model") or "simple-tier")
-    env["LOCI_CONFLICT_LLM_MAX_PER_RUN"] = str(int(c.get("max_calls_per_run") or 20))
+    env["LOCI_CONFLICT_LLM_MAX_PER_RUN"] = str(max_calls_per_run(cfg))
     return env
 
 
@@ -141,30 +158,42 @@ def record_from_result(result: Mapping[str, Any], llm_stats: Mapping[str, Any],
     return rec
 
 
-def consolidate_bank(bank: str, dry_run: bool, cfg: Mapping[str, Any]) -> dict:
-    """Capped consolidation of one bank with LLM conflict validation (library-backed)."""
+def consolidate_bank(bank: str, dry_run: bool, cfg: Mapping[str, Any],
+                     budget: Any = None, cost_db: Path | None = None) -> dict:
+    """Capped consolidation of one bank with LLM conflict validation
+    (library-backed). ``budget`` is the run's shared conflict_llm.CallBudget."""
     import consolidation_cap as cc
     import conflict_llm as cl
     import mnemosyne_banks as banks
     from mnemosyne.core import beam as B
     from mnemosyne.core import llm_conflict_detector as det
 
-    bm = B.BeamMemory(session_id="default", db_path=str(banks.bank_db(bank)))
-    ccfg = cl.config_from_env(conflict_env(cfg, os.environ))
-    with cl.conflict_validation(ccfg, det, B) as stats:
-        result = cc.capped_sleep_all_sessions(
-            bm, dry_run=dry_run, cap=int(cfg.get("max_items_per_summary", 100)),
-            beam_module=B,
-            order_rows=lambda ids: cc.sqlite_order_rows(bm.conn, ids, B._SQL_CHRONO_TS),
-            max_passes=int(cfg.get("max_passes", 50)),
-            session_sleep=cc.library_session_sleeper(bm),
-            time_budget_s=float(cfg.get("time_budget_s", 900)))
-        preview = None
-        if dry_run:
-            planned = [p for sr in result.get("session_results") or []
-                       for p in sr.get("planned_summaries") or []]
-            preview = cl.preview_conflicts(bm, planned, det)
+    db_path = str(banks.bank_db(bank))
+    bm = B.BeamMemory(session_id="default", db_path=db_path)
+    try:
+        ccfg = cl.config_from_env(conflict_env(cfg, os.environ))
+        with cl.conflict_validation(ccfg, det, B, budget) as stats:
+            result = cc.capped_sleep_all_sessions(
+                bm, dry_run=dry_run, cap=int(cfg.get("max_items_per_summary", 100)),
+                beam_module=B,
+                order_rows=lambda ids: cc.sqlite_order_rows(bm.conn, ids, B._SQL_CHRONO_TS),
+                max_passes=int(cfg.get("max_passes", 50)),
+                session_sleep=cc.library_session_sleeper(bm),
+                time_budget_s=float(cfg.get("time_budget_s", 900)))
+            preview = None
+            if dry_run:
+                planned = [p for sr in result.get("session_results") or []
+                           for p in sr.get("planned_summaries") or []]
+                preview = cl.preview_conflicts(bm, planned, det,
+                                               Path(cost_db or DEFAULT_COST_DB))
+    finally:
+        B.close_thread_connection(db_path, allow_main_thread=True)
     return record_from_result(result, stats.as_dict(), preview)
+
+
+def _new_budget(cfg: Mapping[str, Any]) -> Any:
+    import conflict_llm as cl
+    return cl.CallBudget(max_calls_per_run(cfg))
 
 
 def _gate_eval(job: str) -> dict:
@@ -197,7 +226,7 @@ def _take_lock(lock: Path) -> bool:
 
 def run(cfg: Mapping[str, Any], *, now: datetime, log_path: Path, state_path: Path,
         gate_eval: Callable[[str], dict] = _gate_eval,
-        consolidate: Callable[[str, bool, Mapping[str, Any]], dict] | None = None) -> int:
+        consolidate: Callable[[str, bool, Mapping[str, Any], Any], dict] | None = None) -> int:
     consolidate = consolidate or consolidate_bank
     ts = now.isoformat()
     mode = mode_for(cfg, now.date())
@@ -220,15 +249,21 @@ def run(cfg: Mapping[str, Any], *, now: datetime, log_path: Path, state_path: Pa
 
         result = gate_eval(JOB)
         warnings = [f"{n}: {e}" for n, e in result.get("blind") or []]
-        if not result.get("grew"):
+        fired = [(bank, {"eligible_from": before, "eligible_to": after})
+                 for bank, before, after in result.get("grew") or []]
+        fired += [(bank, {"pending_eligible": count,
+                          "last_fire": last.isoformat(sep=" ") if last else None})
+                  for bank, count, last in result.get("pending") or []]
+        if not fired:
             _append(log_path, {"ts": ts, "mode": mode, "gate": "idle", "warnings": warnings})
             return 0
         rc = 0
-        for bank, before, after in result["grew"]:
-            line = {"ts": ts, "mode": mode, "gate": "fired", "bank": bank,
-                    "eligible_from": before, "eligible_to": after, "warnings": warnings}
+        budget = _new_budget(cfg)       # one conflict-validation budget for every bank
+        for bank, why in fired:
+            line = {"ts": ts, "mode": mode, "gate": "fired", "bank": bank, **why,
+                    "warnings": warnings}
             try:
-                line.update(consolidate(bank, mode == "report", cfg))
+                line.update(consolidate(bank, mode == "report", cfg, budget))
             except Exception as exc:  # one bank failing must not hide the others
                 line["error"] = f"{type(exc).__name__}: {exc}"
                 rc = 1
@@ -246,8 +281,11 @@ def summarize(log_path: Path, *, now: datetime, days: int = 7) -> dict:
     out: dict[str, Any] = {
         "since": since.isoformat(), "until": now.isoformat(), "runs": 0, "idle": 0, "fired": 0,
         "errors": 0, "skipped_locked": 0, "unparsed_lines": 0, "modes": {}, "mode_switches": [],
-        "banks": {}, "llm": {"calls": 0, "errors": 0, "confirmed": 0, "skipped_cap": 0},
-        "conflict_preview": {"pairs_detected": 0, "pairs_validated": 0, "would_invalidate": 0},
+        "banks": {}, "llm": {"calls": 0, "validated": 0, "failed": 0, "transport_errors": 0,
+                             "parse_errors": 0, "validate_errors": 0, "confirmed": 0,
+                             "skipped_cap": 0},
+        "conflict_preview": {"pairs_detected": 0, "pairs_validated": 0, "pairs_failed": 0,
+                             "would_invalidate": 0},
     }
     try:
         text = Path(log_path).read_text(encoding="utf-8")
@@ -320,6 +358,9 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     if args.cmd == "run":
         cfg = load_config(Path(args.config))
+        # Read by mnemosyne at import: set before consolidate_bank imports it.
+        os.environ["MNEMOSYNE_LLM_ENABLED"] = (
+            "true" if cfg.get("mnemosyne_llm_enabled") is True else "false")
         return run(cfg, now=_now(), log_path=Path(args.log), state_path=Path(args.state),
                    consolidate=consolidate_bank)
     print(json.dumps(summarize(Path(args.log), now=_now(), days=args.days), indent=2))
