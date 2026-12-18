@@ -65,6 +65,7 @@ def test_memory_health_still_fails_when_the_main_name_resolves_to_nothing():
 
 def test_retrieval_selftest_does_not_call_an_aliased_collection_missing(monkeypatch):
     c = _client_with_alias()
+    monkeypatch.setattr(server, "QDRANT_COLLECTION_PREFIX", "loci_memory")
     monkeypatch.setattr(server, "_qdrant_client_readonly", lambda: (c, "loci_memory"))
     monkeypatch.setattr(server, "_embed_uncached", lambda text: [0.1, 0.1, 0.1, 0.1])
     out = json.loads(server.retrieval_selftest(scope="queried"))
