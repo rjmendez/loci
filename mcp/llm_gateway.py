@@ -24,6 +24,12 @@ if (_REPO / "loci" / "litellm_client.py").is_file() and str(_REPO) not in sys.pa
 import backends  # noqa: E402
 from loci import litellm_client  # noqa: E402
 
+# Every importer of this module is Loci itself (the server, decide, teacher_pilot, ... and their __main__s): its cwd
+# is the deploy checkout, not the caller's work, so its calls must not claim that checkout's branch as their
+# x-loci-session (the proxy's merge labeller would credit it). An explicit session (LOCI_SESSION, `session=`) still
+# goes out. The plain library client (a CLI tool importing loci.litellm_client alone) keeps deriving.
+litellm_client.SESSION_FROM_CWD = False
+
 logger = logging.getLogger("loci-mcp.llm_gateway")
 
 DEFAULT_LOCAL_MODELS = ("loci-local", "embedding")
