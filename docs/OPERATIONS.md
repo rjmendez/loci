@@ -457,10 +457,16 @@ persisted as `last_status=error` with reason instead of being executed.
 **mnemosyne-consolidation** and **mnemosyne-session-summarizer** each run their own
 wrapper around `mnemosyne_activity_check.py --job <name>` as the pre-flight gate, so
 each job keeps its own last-seen count per bank (`~/.hermes/mnemosyne/gate/<job>/<bank>.count`,
-override `MNEMOSYNE_GATE_STATE_DIR`). The gate counts the rows a sleep pass would
-consolidate (unconsolidated, unpinned, unsuperseded, older than the sleep cutoff, not
+override `MNEMOSYNE_GATE_STATE_DIR`). The consolidation gate counts the rows a sleep pass
+would consolidate (unconsolidated, unpinned, unsuperseded, older than the sleep cutoff, not
 source `session-summary`); sleep stamps `consolidated_at` rather than deleting, so that
-count drops after a sleep. Every observed count is stored, so the drop resets the baseline. Bank names and
+count drops after a sleep. It fires on a rise, and again while the count stays at or
+above `MNEMOSYNE_GATE_REFIRE_MIN` (default 1) with no rise for
+`MNEMOSYNE_GATE_REFIRE_HOURS` (default 6) since its last fire (`<bank>.fired`), so a
+skipped or failed sleep is asked for again. The summarizer gate counts every
+working_memory row not written by itself, any age, so it fires on the rows written since
+its last look instead of waiting ~84 h for them to pass the sleep cutoff. Every observed
+count is stored, so a drop resets the baseline. Bank names and
 paths come from `scripts/mnemosyne_banks.py`, the same list `mnemosyne_sleep_all.sh`
 iterates; the prompts sleep exactly the banks the gate names. They differ in the
 agent prompt: consolidation runs a lightweight `mnemosyne_sleep` pass, while the

@@ -598,10 +598,11 @@ exists, to prune expired working memory.
 has never run.
 
 ### `scripts/mnemosyne_activity_check.py`
-Per-job gate (`--job <name>`): prints a line when consolidatable working_memory (what a
-sleep pass would take; `session-summary` rows excluded) grew in a bank from
-`scripts/mnemosyne_banks.py` since that job's last run, a WARNING when a bank cannot be
-read, nothing when idle. Wrapped by `mnemosyne_gate_consolidation.py` and
+Per-job gate (`--job <name>`, `--count eligible|new`): for consolidation, prints a line
+when consolidatable working_memory (what a sleep pass would take) grew in a bank from
+`scripts/mnemosyne_banks.py`, or stayed pending past a cooldown after its last fire; for
+the summarizer, when new rows of any age were written since its last look. Both exclude
+`session-summary` rows. A WARNING when a bank cannot be read, nothing when idle. Wrapped by `mnemosyne_gate_consolidation.py` and
 `mnemosyne_gate_session_summarizer.py` for the two declared agent jobs, both every 20m.
 Neither job has run.
 
