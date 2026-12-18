@@ -874,10 +874,14 @@ the cited lines that fall inside changed hunks. It never demotes or retracts.
 - Cold and retracted findings are skipped (re-checked under the investigation
   `.lock` at enqueue time). Each repo only reaches the investigations in its scope
   (`DEFAULT_SCOPES`, or `--config`).
-- A file changed by more than `--churn-threshold` (3) of the repo's last
-  `--churn-window` (20) merges is churned. A merge whose every cited file is
-  churned is marked `low_priority`, and an item whose merges are all low priority
-  has `priority: low`. It is still queued.
+- A file changed by more than `--churn-threshold` (3) of the repo's merges in the
+  last `--churn-days` (14) is churned. The window is time-based, so a repo merging
+  150 PRs a week is weighed over the same span as one merging three. A merge whose
+  every cited file is churned is marked `low_priority`, and an item whose merges
+  are all low priority has `priority: low`. It is still queued.
+- `--config` takes `{repo: [investigation globs]}`, or per repo
+  `{"investigations": [...], "churn_days": N, "churn_threshold": K}` to override
+  the churn settings for that repo.
 - First run per repo: only merges from the last `--initial-days` (7) count, and the
   mark is always set (`--initial-days 0` queues nothing and starts the mark now).
 - A PR whose items could not all be written keeps the mark before it, so the next

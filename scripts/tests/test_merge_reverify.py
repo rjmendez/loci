@@ -446,7 +446,7 @@ def test_churned_files_mark_items_low_priority_but_still_queue(tmp_path):
     prs = [_pr(n, shas[n], f"2026-12-{n + 5:02d}T10:00:00Z") for n in range(1, 6)]
     files = {n: [_file("ci/manifest.toml")] for n in range(1, 5)}
     files[5] = [_file("ci/manifest.toml"), _file("mcp/server.py")]
-    report = _run(root, FakeGh(prs, files), churn_window=20, churn_threshold=3)
+    report = _run(root, FakeGh(prs, files), churn_days=14, churn_threshold=3)
 
     notes = {i["scope_targets"][0]: json.loads(i["notes"]) for i in _queue(root, "loci-a")}
     assert notes["f-churn"]["priority"] == "low"
@@ -464,10 +464,71 @@ def test_churn_threshold_is_strictly_more_than(tmp_path):
     root = _corpus(tmp_path / "mem", {"loci-a": [{"id": "f-churn", "text": "see ci/manifest.toml", "tier": "warm"}]})
     prs = [_pr(n, str(n) * 40, f"2026-12-{n + 5:02d}T10:00:00Z") for n in range(1, 4)]
     files = {n: [_file("ci/manifest.toml")] for n in range(1, 4)}
-    _run(root, FakeGh(prs, files), churn_window=20, churn_threshold=3)
+    _run(root, FakeGh(prs, files), churn_days=14, churn_threshold=3)
     notes = json.loads(_queue(root, "loci-a")[0]["notes"])
     assert notes["priority"] == "normal"
     assert notes["merges"][0]["files"][0]["recent_merges_touching"] == 3
+
+
+def _by_repo(fakes):
+    def gh(args):
+        repo = args[args.index("--repo") + 1] if "--repo" in args else args[-1].split("/pulls/")[0][len("repos/"):]
+        return fakes[repo](args)
+    return gh
+
+
+def test_churn_window_is_time_based_not_a_merge_count(tmp_path):
+    # A busy repo: 30 merges in 12 days. ci/manifest.toml changed 4 times inside the
+    # 14-day window (once more before it). A 20-merge window would see only 2 of them.
+    root = _corpus(tmp_path / "mem", {"loci-a": [{"id": "f-ci", "text": "see ci/manifest.toml", "tier": "warm"}]})
+    prs, files = [], {}
+    for n in range(1, 31):
+        day, hour = 1 + (n - 1) * 11 // 29, (n * 7) % 24
+        prs.append(_pr(n, f"{n:040d}", f"2026-12-{day:02d}T{hour:02d}:00:00Z"))
+        files[n] = [_file(f"src/m{n}.py")]
+    for n in (1, 5, 10, 30):
+        files[n].append(_file("ci/manifest.toml"))
+    prs.append(_pr(99, "9" * 40, "2026-11-20T10:00:00Z"))
+    files[99] = [_file("ci/manifest.toml")]
+    gh = FakeGh(prs, files)
+    _run(root, gh, churn_days=14, churn_threshold=3)
+    churn_call = [c for c in gh.calls if c[:2] == ["pr", "list"]][1]
+    assert churn_call[churn_call.index("--search") + 1] == "merged:>=2026-11-29"
+    notes = json.loads(_queue(root, "loci-a")[0]["notes"])
+    assert [m["pr"] for m in notes["merges"]] == [30]
+    assert notes["merges"][0]["files"][0]["recent_merges_touching"] == 4
+    assert notes["merges"][0]["low_priority"] is True
+    assert notes["priority"] == "low"
+
+
+QUIET = "acme/quiet"
+
+
+@pytest.mark.parametrize("override, touching, low", [
+    (None, 4, True),                       # default 14 days: all four changes count
+    ({"churn_days": 3}, 2, False),         # per-repo 3 days: only 12-11 and 12-12
+    ({"churn_threshold": 10}, 4, False),   # per-repo threshold
+])
+def test_churn_settings_can_be_overridden_per_repo(tmp_path, override, touching, low):
+    root = _corpus(tmp_path / "mem", {
+        "loci-a": [{"id": "f-busy", "text": "see ci/manifest.toml", "tier": "warm"}],
+        "quiet-a": [{"id": "f-quiet", "text": "see ci/manifest.toml", "tier": "warm"}],
+    })
+    dates = ["2026-12-05T10:00:00Z", "2026-12-08T10:00:00Z", "2026-12-11T10:00:00Z", "2026-12-12T10:00:00Z"]
+    busy = FakeGh([_pr(n + 1, f"{n + 1:040d}", d) for n, d in enumerate(dates)],
+                  {n + 1: [_file("ci/manifest.toml")] for n in range(4)})
+    quiet = FakeGh([_pr(n + 11, f"{n + 11:040d}", d) for n, d in enumerate(dates)],
+                   {n + 11: [_file("ci/manifest.toml")] for n in range(4)})
+    quiet_cfg = ["quiet-*"] if override is None else {"investigations": ["quiet-*"], **override}
+    _run(root, _by_repo({REPO: busy, QUIET: quiet}),
+         scopes={REPO: ["loci-*"], QUIET: quiet_cfg}, churn_days=14, churn_threshold=3)
+    q = json.loads(_queue(root, "quiet-a")[0]["notes"])
+    assert [m["files"][0]["recent_merges_touching"] for m in q["merges"]][-1] == touching
+    assert q["merges"][-1]["low_priority"] is low
+    # The other repo keeps the defaults whatever the quiet repo overrides.
+    b = json.loads(_queue(root, "loci-a")[0]["notes"])
+    assert b["merges"][-1]["files"][0]["recent_merges_touching"] == 4
+    assert b["merges"][-1]["low_priority"] is True
 
 
 def test_parse_hunks_reads_old_and_new_ranges():
