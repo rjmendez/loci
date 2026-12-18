@@ -180,3 +180,7 @@ _ = cleanup_target_async
 # scripts/tests/test_issue_proposer.py: fails any test that writes the
 # operator's real queue/dashboard/ledger files instead of its tmp paths.
 _ = _production_files_untouched
+
+# scripts/tests/test_audit_retention.py: requested by name as a test argument;
+# it only shortens the findings-lock wait, so the tests never read its value.
+_ = fast_lock
