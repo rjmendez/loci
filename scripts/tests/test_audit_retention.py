@@ -84,7 +84,7 @@ def test_dry_run_reports_and_changes_nothing(store):
     assert {k: report[k] for k in ("status", "applied", "files", "dropped_dispatch", "dropped_other",
                                     "kept_cited", "kept")} == {
         "status": "ok", "applied": False, "files": 2, "dropped_dispatch": 2, "dropped_other": 2,
-        "kept_cited": 2, "kept": 5}
+        "kept_cited": 2, "kept": 3}
 
 
 def test_apply_drops_exactly_the_expired_uncited_rows(store):
@@ -136,3 +136,133 @@ def test_default_now_is_the_clock(store, monkeypatch):
     mem, g, s = store
     monkeypatch.setattr(time, "time", lambda: NOW)
     assert groom.pass_audit_retention(memory_dir=mem)["dropped_dispatch"] == 2
+
+
+# --- review fixes (#567) ------------------------------------------------------------------------------------------
+
+import contextlib  # noqa: E402
+import sys  # noqa: E402
+
+sys.path.insert(0, str(_SCRIPTS.parent / "mcp"))
+import inv_store  # noqa: E402
+
+
+@pytest.fixture
+def fast_lock(monkeypatch):
+    """Bound the wait on a held findings lock so the locked-file tests stay fast."""
+    monkeypatch.setattr(groom, "_AUDIT_FINDINGS_LOCK_TIMEOUT_S", 0.2)
+
+
+def test_apply_aborts_when_a_findings_file_is_locked(store, fast_lock):
+    """An append in flight holds findings.jsonl (mandatory on Windows, flock on POSIX). Its citations cannot be
+    read, so --apply must not drop anything: before the fix d-cited was dropped because the read failed silently."""
+    mem, g, s = store
+    before = (g.read_bytes(), s.read_bytes())
+    with inv_store._locked_file(mem / "inv-a" / "findings.jsonl", "a", exclusive=True):
+        report = _run(mem, apply=True)
+    assert (g.read_bytes(), s.read_bytes()) == before
+    assert {k: report[k] for k in ("status", "applied", "dropped_dispatch", "dropped_other")} == {
+        "status": "aborted", "applied": False, "dropped_dispatch": 0, "dropped_other": 0}
+    assert report["unreadable_findings"] == [str(mem / "inv-a" / "findings.jsonl")]
+
+
+def test_apply_drops_as_before_when_the_findings_file_is_readable(store, fast_lock):
+    """Twin of the locked case: same store, no lock held -> the expired uncited rows go, the cited ones stay."""
+    mem, g, s = store
+    report = _run(mem, apply=True)
+    assert {k: report[k] for k in ("status", "applied", "dropped_dispatch", "dropped_other")} == {
+        "status": "ok", "applied": True, "dropped_dispatch": 2, "dropped_other": 2}
+    assert report["unreadable_findings"] == []
+    assert _ids(g) == ["d-new", "d-cited", "h-mid"]
+
+
+def test_dry_run_reports_a_locked_findings_file_as_degraded(store, fast_lock):
+    mem, g, s = store
+    with inv_store._locked_file(mem / "inv-a" / "findings.jsonl", "a", exclusive=True):
+        report = _run(mem)
+    assert (report["status"], report["applied"]) == ("degraded", False)
+    assert report["unreadable_findings"] == [str(mem / "inv-a" / "findings.jsonl")]
+
+
+def _recording_lock(monkeypatch, before_enter=None):
+    """Wrap inv_store._locked_file: record (event, file, mode, exclusive, size) at enter and exit; optionally run a
+    side effect just before the lock is taken."""
+    real = inv_store._locked_file
+    events = []
+
+    @contextlib.contextmanager
+    def wrapper(path, mode, *, exclusive=True, timeout_s=None):
+        path = pathlib.Path(path)
+        if before_enter:
+            before_enter(path, mode)
+        with real(path, mode, exclusive=exclusive, timeout_s=timeout_s) as fh:
+            events.append(("enter", path.name, mode, exclusive, path.stat().st_size))
+            yield fh
+            fh.flush()
+            events.append(("exit", path.name, mode, exclusive, path.stat().st_size))
+
+    monkeypatch.setattr(inv_store, "_locked_file", wrapper)
+    return events
+
+
+def test_rewrite_happens_inside_the_exclusive_lock(store, monkeypatch):
+    mem, g, s = store
+    sizes = (g.stat().st_size, s.stat().st_size)
+    events = _recording_lock(monkeypatch)
+    _run(mem, apply=True)
+    rewrites = [e for e in events if e[1] in (g.name, s.name)]
+    assert rewrites == [
+        ("enter", g.name, "r+", True, sizes[0]), ("exit", g.name, "r+", True, g.stat().st_size),
+        ("enter", s.name, "r+", True, sizes[1]), ("exit", s.name, "r+", True, s.stat().st_size),
+    ]
+    assert g.stat().st_size < sizes[0] and s.stat().st_size < sizes[1]
+
+
+def test_finding_stored_during_the_pass_protects_its_receipt(store, monkeypatch):
+    """A finding citing h-old lands after the pass started, just before the global log is rewritten. The citations
+    are re-read under that file's lock, so h-old stays."""
+    mem, g, s = store
+
+    def store_finding(path, mode):
+        if path == g and mode == "r+":
+            inv_store._append_jsonl(mem / "inv-a" / "findings.jsonl",
+                                    {"id": "f3", "text": "late", "metadata": {"receipt_ids": ["h-old"]}})
+
+    _recording_lock(monkeypatch, store_finding)
+    report = _run(mem, apply=True)
+    assert _ids(g) == ["d-new", "d-cited", "h-mid", "h-old"]
+    assert (report["dropped_other"], report["kept_cited"]) == (1, 3)
+
+
+def test_without_a_late_finding_the_same_receipt_is_dropped(store, monkeypatch):
+    """Twin: same wrapper, no finding stored -> h-old is dropped."""
+    mem, g, s = store
+    _recording_lock(monkeypatch)
+    _run(mem, apply=True)
+    assert _ids(g) == ["d-new", "d-cited", "h-mid"]
+
+
+def test_findings_locked_mid_pass_stops_the_remaining_rewrites(store, fast_lock, monkeypatch):
+    """The global log is rewritten; then an append takes findings.jsonl before the investigation log's rewrite and
+    is still writing (the file has changed, the lock is held). Its citations are unknown, so that rewrite (and any
+    after it) is skipped and the pass reports aborted. (A locked file that has not changed since it was read keeps
+    its known citations: the stamp check never needs the lock.)"""
+    mem, g, s = store
+    s_before = s.read_bytes()
+    held = contextlib.ExitStack()
+
+    def lock_findings(path, mode):
+        if path == s and mode == "r+":
+            fh = held.enter_context(real_lock(mem / "inv-a" / "findings.jsonl", "a", exclusive=True))
+            fh.write(json.dumps({"id": "f4", "text": "mid-append", "metadata": {"receipt_ids": ["s-old"]}}) + "\n")
+            fh.flush()
+
+    real_lock = inv_store._locked_file
+    _recording_lock(monkeypatch, lock_findings)
+    with held:
+        report = _run(mem, apply=True)
+    assert _ids(g) == ["d-new", "d-cited", "h-mid"]
+    assert s.read_bytes() == s_before
+    assert {k: report[k] for k in ("status", "applied", "files_rewritten", "unreadable_findings")} == {
+        "status": "aborted", "applied": False, "files_rewritten": 1,
+        "unreadable_findings": [str(mem / "inv-a" / "findings.jsonl")]}
