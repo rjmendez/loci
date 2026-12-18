@@ -1313,17 +1313,28 @@ def _read_tail_lines(path: Path, *, max_lines: int, max_bytes: int) -> list[str]
     return text.splitlines()[-max_lines:]
 
 
-def _prune_signature_observations(observations: dict) -> dict:
+def _prune_signature_observations(observations: dict, protect: Optional[set] = None) -> dict:
+    """Bound a signature-observation map to ``REFLECTION_SIGNATURE_MAP_LIMIT`` entries.
+
+    Dict order is recency (``_reflection_filter_signatures`` moves every sighting to the end). Over the bound, the
+    least valuable entries go: lowest observation count first, oldest first among equals. Signatures in
+    ``protect`` (the ones seen this tick) go last, so a new pattern is kept even when every older entry has been
+    seen more often. Keeping the top-N by count instead (before 2026-12) dropped every new pattern once the map
+    filled, because a new pattern always has the lowest count.
+    """
     if not isinstance(observations, dict):
         return {}
-    if len(observations) <= REFLECTION_SIGNATURE_MAP_LIMIT:
-        return {str(k): int(v) for k, v in observations.items()}
+    clean = {str(k): int(v) for k, v in observations.items()}
+    excess = len(clean) - REFLECTION_SIGNATURE_MAP_LIMIT
+    if excess <= 0:
+        return clean
+    protect = protect or set()
     ranked = sorted(
-        ((str(k), int(v)) for k, v in observations.items()),
-        key=lambda item: item[1],
-        reverse=True,
-    )[:REFLECTION_SIGNATURE_MAP_LIMIT]
-    return dict(ranked)
+        enumerate(clean.items()),
+        key=lambda item: (item[1][0] in protect, item[1][1], item[0]),
+    )
+    evict = {key for _, (key, _count) in ranked[:excess]}
+    return {k: v for k, v in clean.items() if k not in evict}
 
 
 def _ensure_investigation_exists(investigation_id: str, *, title: str, context: str) -> None:
@@ -1349,6 +1360,24 @@ def _ensure_investigation_exists(investigation_id: str, *, title: str, context: 
         _save_manifest(manifest)
 
 
+# Harness context injected into a transcript (CLAUDE.md, tool and MCP notices, task reminders) arrives wrapped in
+# <system-reminder>; it is the harness talking, never a failure. A closed block goes wherever it is; an unclosed
+# one runs to the end of the text only when the tag opens a line (a block the transcript cut short). A tag named
+# mid-line is prose ("the parser strips <system-reminder> blocks") and the rest of the text is kept.
+_REFLECTION_SYSTEM_REMINDER_RE = re.compile(r"<system-reminder\b[^>]*>.*?</system-reminder>", re.S | re.I)
+_REFLECTION_SYSTEM_REMINDER_UNCLOSED_RE = re.compile(r"(?:^|\n)[ \t]*<system-reminder\b[^>]*>.*\Z", re.S | re.I)
+
+
+def _reflection_strip_harness_context(text: str) -> str:
+    out = _REFLECTION_SYSTEM_REMINDER_RE.sub(" ", str(text or ""))
+    return _REFLECTION_SYSTEM_REMINDER_UNCLOSED_RE.sub("\n", out)
+
+
+# "tool": "Bash" (JSON), tool=Bash, toolName: Bash. The name must start with a word character: the old pattern
+# matched the ':' of '"tool": "Bash"' and reported the tool ":".
+_REFLECTION_TOOL_FIELD_RE = re.compile(r"\btool(?:Name|_name)?\"?\s*[=:]\s*\"?([A-Za-z0-9_][A-Za-z0-9_.:-]*)")
+
+
 @dataclass
 class _ReflectionScan:
     event_counts: Counter = field(default_factory=Counter)
@@ -1360,6 +1389,9 @@ class _ReflectionScan:
     sampling_mode: str = "full"
 
     def scan_line(self, line: str, severity: str | None = None) -> None:
+        line = _reflection_strip_harness_context(line)
+        if not line.strip():
+            return
         line = _reflection_scrub(line)
         canon = _canonicalize_reflection_signature(line)
         severity = severity or _reflection_line_severity(line)
@@ -1383,7 +1415,37 @@ def _scan_temp_ingest(file_path: Path, scan: "_ReflectionScan") -> None:
         scan.scan_line(content[:20000])
 
 
+def _scan_copilot_session_event(event_type: str, data: dict, scan: "_ReflectionScan",
+                                call_tools: dict) -> None:
+    """Copilot CLI session-state events ({"type": "tool.execution_start", "data": {...}}).
+
+    Only the model's own text and real failures are scanned; user, system and hook events are the harness.
+    """
+    if event_type == "tool.execution_start":
+        name = str(data.get("toolName") or "")
+        if name:
+            scan.tool_counts[name] += 1
+            call_tools[str(data.get("toolCallId") or "")] = name
+    elif event_type == "tool.execution_complete":
+        if data.get("success") is False:
+            err = data.get("error")
+            msg = err.get("message") if isinstance(err, dict) else err
+            first = next((ln for ln in _reflection_text_of(msg or "").splitlines() if ln.strip()), "")
+            name = call_tools.get(str(data.get("toolCallId") or ""), "unknown")
+            scan.event_counts["tool_result_error"] += 1
+            scan.scan_line(f"copilot tool error: {name}: {first[:160]}", severity="error")
+    elif event_type == "session.error":
+        scan.scan_line(
+            f"copilot session error: {data.get('errorType') or 'unknown'}: "
+            f"{_reflection_text_of(data.get('message') or '')[:160]}",
+            severity="error",
+        )
+    elif event_type == "assistant.message":
+        scan.scan_line(_reflection_text_of(data.get("content") or ""))
+
+
 def _scan_session_event(file_path: Path, scan: "_ReflectionScan", max_lines: int) -> None:
+    call_tools: dict[str, str] = {}
     with file_path.open("r", encoding="utf-8", errors="ignore") as fh:
         for raw in fh:
             if scan.lines_scanned >= max_lines:
@@ -1400,6 +1462,9 @@ def _scan_session_event(file_path: Path, scan: "_ReflectionScan", max_lines: int
                 continue
             event_type = str(event.get("type") or event.get("event") or "unknown")
             scan.event_counts[event_type] += 1
+            if isinstance(event.get("data"), dict):
+                _scan_copilot_session_event(event_type, event["data"], scan, call_tools)
+                continue
             tool_name = event.get("tool_start_name") or event.get("tool_complete_name") or event.get("tool_name")
             if tool_name:
                 scan.tool_counts[str(tool_name)] += 1
@@ -1437,7 +1502,8 @@ _CLAUDE_HARNESS_GUARD_RE = re.compile(
     r"remove-item on system path .{0,200}? is blocked|"
     r"refusing to (?:read|write) |"
     r"the server-side auto mode classifier gave no verdict|"
-    r"output does not match required schema)",
+    r"output does not match required schema|"
+    r"this call has not run, because a message for you came first)",
     re.I,
 )
 
@@ -1456,7 +1522,7 @@ def _scan_claude_blocks(blocks: list, scan: "_ReflectionScan") -> None:
     for block in blocks:
         if not isinstance(block, dict) or block.get("type") != "tool_result":
             continue
-        text = _reflection_text_of(block.get("content"))[:600]
+        text = _reflection_strip_harness_context(_reflection_text_of(block.get("content"))).strip()[:600]
         if _CLAUDE_PERMISSION_DENIED_RE.search(text):
             scan.event_counts["permission_denied"] += 1
             scan.scan_line("claude tool permission denied", severity="warning")
@@ -1466,12 +1532,64 @@ def _scan_claude_blocks(blocks: list, scan: "_ReflectionScan") -> None:
                 scan.event_counts["harness_guard"] += 1
                 continue
             scan.event_counts["tool_result_error"] += 1
-            scan.scan_line(f"claude tool_result error: {first[:160]}", severity="error")
+            # A failed result whose only content was harness context still failed; say so readably.
+            scan.scan_line(f"claude tool_result error: {first[:160] or '(empty)'}", severity="error")
+
+
+_HERMES_AUDIT_FLAGGED = ("WARN", "DENY", "BLOCK", "INJECTION")
+
+
+def _hermes_audit_verdict(decision: str) -> str:
+    """``WARN(dangerous:rm -rf (recursive)) paths=[...]`` -> ``WARN(dangerous:rm -rf (recursive))``.
+
+    The label and its balanced parenthesised reason; trailing per-call detail (matched paths) is dropped.
+    """
+    start = decision.find("(")
+    if start < 0:
+        return decision.split()[0] if decision.split() else ""
+    depth = 0
+    for i in range(start, len(decision)):
+        if decision[i] == "(":
+            depth += 1
+        elif decision[i] == ")":
+            depth -= 1
+            if depth == 0:
+                return decision[:i + 1]
+    return decision  # unbalanced: keep it all
+
+
+def _scan_hermes_audit_record(raw: str, scan: "_ReflectionScan") -> bool:
+    """tool-audit.log record: {"ts", "session", "tool", "decision", "input_preview"}. True when it was one.
+
+    A JSON line without a ``decision`` (an errors.log or agent.log entry that names a tool) is not an audit
+    record: it falls through to the levelled scan so a real error is still an error.
+
+    The input preview is the command the agent asked for, not output, so it is never scanned; a call the guard
+    flagged is one warning keyed by decision and tool.
+    """
+    if not raw.lstrip().startswith("{"):
+        return False
+    try:
+        record = json.loads(raw)
+    except ValueError:
+        return False
+    if not isinstance(record, dict) or not record.get("tool") or "decision" not in record:
+        return False
+    tool = str(record["tool"])
+    scan.tool_counts[tool] += 1
+    decision = str(record.get("decision") or "")
+    if decision.upper().startswith(_HERMES_AUDIT_FLAGGED):
+        # The verdict and its reason only; trailing detail (matched paths, previews) varies per call.
+        verdict = _hermes_audit_verdict(decision.strip())
+        scan.scan_line(f"hermes tool-audit {verdict[:80]}: {tool}", severity="warning")
+    return True
 
 
 def _scan_hermes_log_line(raw: str, scan: "_ReflectionScan") -> None:
     scan.lines_scanned += 1
     scan.bytes_scanned += len(raw.encode("utf-8", errors="ignore"))
+    if _scan_hermes_audit_record(raw, scan):
+        return
     level = _HERMES_LEVEL_RE.search(raw[:80])
     if level:
         lv = level.group(1).upper()
@@ -1484,7 +1602,7 @@ def _scan_hermes_log_line(raw: str, scan: "_ReflectionScan") -> None:
         scan.scan_line(raw, severity="error")
     else:
         scan.scan_line(raw)
-    m = re.search(r"\btool(?:Name|_name)?[=:\"]+\s*([a-zA-Z0-9_.:-]+)", raw)
+    m = _REFLECTION_TOOL_FIELD_RE.search(raw)
     if m:
         scan.tool_counts[m.group(1)] += 1
 
@@ -1521,7 +1639,10 @@ def _scan_claude_code_event(file_path: Path, scan: "_ReflectionScan", max_lines:
             # Claude Code event schema: {"type": "...", "message": {...}, "attachments": [...]}
             event_type = str(event.get("type") or "unknown")
             scan.event_counts[event_type] += 1
-            # Tool names appear in attachments list as {"toolName": "..."} entries
+            # "api-request-blob" is the request Claude Code sent: a replay of earlier turns plus the system and
+            # user context the harness injected (tool and MCP notices, reminders). Nothing in it is new.
+            if event_type == "api-request-blob":
+                continue
             for attachment in (event.get("attachments") or []):
                 if isinstance(attachment, dict):
                     tool_name = attachment.get("toolName") or attachment.get("tool_name")
@@ -1529,8 +1650,14 @@ def _scan_claude_code_event(file_path: Path, scan: "_ReflectionScan", max_lines:
                         scan.tool_counts[str(tool_name)] += 1
             # Message content is nested under "message" with role/content structure
             message = event.get("message") or {}
+            role = message.get("role") if isinstance(message, dict) else None
             if isinstance(message, dict):
                 content = message.get("content") or ""
+                if isinstance(content, list) and event_type == "assistant":
+                    # Tool calls are tool_use blocks in the model's own messages.
+                    for block in content:
+                        if isinstance(block, dict) and block.get("type") == "tool_use" and block.get("name"):
+                            scan.tool_counts[str(block["name"])] += 1
                 if isinstance(content, list):
                     # content may be a list of blocks: [{"type": "text", "text": "..."}]
                     _scan_claude_blocks(content, scan)
@@ -1547,7 +1674,7 @@ def _scan_claude_code_event(file_path: Path, scan: "_ReflectionScan", max_lines:
             # A user-role message is a prompt, a pasted report or a harness notice (workflow task text, teammate
             # messages, system notifications), never a runtime failure. Failed tool results arrive in user-role
             # events too, but as blocks, and _scan_claude_blocks has already read those.
-            if event_type != "user":
+            if event_type != "user" and role not in ("user", "system"):
                 scan.scan_line(joined)
             # API error entries: assistant message flagged isApiErrorMessage, or a system api_error.
             if event.get("isApiErrorMessage") or event.get("subtype") == "api_error" or event.get("error"):
@@ -1568,7 +1695,7 @@ def _scan_process_log(file_path: Path, scan: "_ReflectionScan", max_lines: int) 
             scan.lines_scanned += 1
             scan.bytes_scanned += len(raw.encode("utf-8", errors="ignore"))
             scan.scan_line(raw)
-            m = re.search(r"\btool(?:Name)?[=:\"]+([a-zA-Z0-9_.:-]+)", raw)
+            m = _REFLECTION_TOOL_FIELD_RE.search(raw)
             if m:
                 scan.tool_counts[m.group(1)] += 1
     else:
@@ -1579,7 +1706,7 @@ def _scan_process_log(file_path: Path, scan: "_ReflectionScan", max_lines: int) 
                 scan.lines_scanned += 1
                 scan.bytes_scanned += len(raw.encode("utf-8", errors="ignore"))
                 scan.scan_line(raw)
-                m = re.search(r"\btool(?:Name)?[=:\"]+([a-zA-Z0-9_.:-]+)", raw)
+                m = _REFLECTION_TOOL_FIELD_RE.search(raw)
                 if m:
                     scan.tool_counts[m.group(1)] += 1
 
@@ -4681,8 +4808,10 @@ def _reflection_filter_signatures(
     suppressed_hits = 0
     suppressed_signatures = 0
     for sig, count in raw.items():
-        observed_count = int(observations.get(sig) or 0)
+        # pop + re-insert: dict order is recency, which _prune_signature_observations evicts by.
+        observed_count = int(observations.pop(sig, 0) or 0)
         if observed_count >= REFLECTION_SIGNATURE_OBSERVE_LIMIT:
+            observations[sig] = observed_count
             suppressed_hits += count
             suppressed_signatures += 1
             continue
@@ -5077,8 +5206,10 @@ def reflection_loop_tick(
         {"signature": sig, "count": count}
         for sig, count in batch_warning_signatures.most_common(5)
     ]
-    stats["error_signature_observations"] = _prune_signature_observations(error_observations)
-    stats["warning_signature_observations"] = _prune_signature_observations(warning_observations)
+    stats["error_signature_observations"] = _prune_signature_observations(
+        error_observations, protect=set(batch_error_signatures))
+    stats["warning_signature_observations"] = _prune_signature_observations(
+        warning_observations, protect=set(batch_warning_signatures))
 
     findings_written += _reflection_requeue_dropped(
         queue, dropped_items, investigation_id, store_item_findings

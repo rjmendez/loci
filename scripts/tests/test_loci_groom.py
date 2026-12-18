@@ -7,6 +7,7 @@ the vocabulary it was handed may reach a proposal.
 """
 import importlib.util
 import json
+import os
 import pathlib
 import sys
 import unittest
@@ -98,7 +99,7 @@ class TestIndexPass(unittest.TestCase):
         # startup purge, which is the damage this pass exists to repair.
         fake_ops._retention_days.return_value = 0
         fake_ops._get_qdrant.return_value = (client, "loci_memory")
-        fake_ops._qdrant_upsert.side_effect = lambda pid, text, payload: client.upserts.append(pid)
+        fake_ops._qdrant_upsert.side_effect = lambda pid, text, payload: client.upserts.append(pid) or True
         with mock.patch.dict(sys.modules, {"qdrant_ops": fake_ops}), \
              mock.patch.object(groom, "MEMORY_DIR", tmp):
             return groom.pass_index(apply=apply, limit=limit), client
@@ -148,6 +149,108 @@ class TestIndexPass(unittest.TestCase):
                 report = groom.pass_index()
         self.assertEqual(report["status"], "degraded")
         self.assertEqual(report["applied"], 0)
+
+
+def test_index_excludes_cold_and_counts_only_successful_writes(monkeypatch, tmp_path):
+    rows = [
+        {"id": "cold-missing", "text": "cold", "tier": "cold"},
+        {"id": "warm", "text": "warm", "tier": "warm"},
+        {"id": "legacy", "text": "legacy"},
+        {"id": "hot", "text": "hot", "tier": "hot"},
+        {"id": "empty", "text": "", "tier": "warm"},
+        {"id": "cold-present", "text": "cold", "tier": "cold"},
+        {"id": "indexed", "text": "already indexed", "tier": "warm"},
+    ]
+    client = _Client(["indexed", "cold-present"])
+    calls = []
+
+    def upsert(pid, text, payload):
+        calls.append((pid, text, payload["id"]))
+        if pid == "hot":
+            raise OSError("fake backend failure")
+        return pid == "legacy"
+
+    fake_ops = mock.Mock()
+    fake_ops._retention_days.return_value = 0
+    fake_ops._get_qdrant.return_value = (client, "loci_memory")
+    fake_ops._qdrant_upsert.side_effect = upsert
+    monkeypatch.setitem(sys.modules, "qdrant_ops", fake_ops)
+    monkeypatch.setattr(groom, "MEMORY_DIR", _corpus(tmp_path, {"inv": rows}))
+
+    dry = groom.pass_index()
+    assert dry == {
+        "pass": "index", "on_disk": 7, "eligible": 5, "cold": 2, "retracted": 0,
+        "indexed": 2, "missing": 4, "applied": 0, "failed": 0,
+        "status": "ok", "coverage": 0.2,
+        "sample_missing": ["warm", "legacy", "hot", "empty"],
+    }
+    assert calls == []
+
+    report = groom.pass_index(apply=True)
+    assert report == {
+        "pass": "index", "on_disk": 7, "eligible": 5, "cold": 2, "retracted": 0,
+        "indexed": 2, "missing": 4, "applied": 1, "failed": 3,
+        "skipped_now_cold": 0, "skipped_now_retracted": 0, "skipped_now_gone": 0,
+        "rolled_back_now_cold": 0, "flagged_now_retracted": 0, "rolled_back_now_gone": 0,
+        "status": "degraded", "coverage": 0.2,
+        "detail": "Some missing findings could not be indexed.",
+    }
+    assert calls == [("warm", "warm", "warm"), ("legacy", "legacy", "legacy"),
+                     ("hot", "hot", "hot")]
+
+    calls.clear()
+    limited = groom.pass_index(apply=True, limit=2)
+    assert (limited["applied"], limited["failed"], limited["status"]) == (1, 1, "degraded")
+    assert calls == [("warm", "warm", "warm"), ("legacy", "legacy", "legacy")]
+
+
+def test_index_all_cold_is_fully_covered_without_writes(monkeypatch, tmp_path):
+    fake_ops = mock.Mock()
+    fake_ops._retention_days.return_value = 0
+    fake_ops._get_qdrant.return_value = (_Client([]), "loci_memory")
+    calls = []
+    fake_ops._qdrant_upsert.side_effect = lambda *args: calls.append(args) or True
+    monkeypatch.setitem(sys.modules, "qdrant_ops", fake_ops)
+    monkeypatch.setattr(groom, "MEMORY_DIR",
+                        _corpus(tmp_path, {"inv": [{"id": "cold", "text": "x", "tier": "cold"}]}))
+    report = groom.pass_index(apply=True)
+    assert report == {
+        "pass": "index", "on_disk": 1, "eligible": 0, "cold": 1, "retracted": 0,
+        "indexed": 0, "missing": 0, "applied": 0, "failed": 0,
+        "skipped_now_cold": 0, "skipped_now_retracted": 0, "skipped_now_gone": 0,
+        "rolled_back_now_cold": 0, "flagged_now_retracted": 0, "rolled_back_now_gone": 0,
+        "status": "ok", "coverage": 1.0,
+    }
+    assert calls == []
+
+
+def test_index_cli_returns_degraded_for_false_upsert(monkeypatch, capsys, tmp_path):
+    fake_ops = mock.Mock()
+    fake_ops._retention_days.return_value = 0
+    fake_ops._get_qdrant.return_value = (_Client([]), "loci_memory")
+    calls = []
+    outcome = [True]
+
+    def upsert(pid, text, payload):
+        calls.append(pid)
+        return outcome[0]
+
+    fake_ops._qdrant_upsert.side_effect = upsert
+    monkeypatch.setitem(sys.modules, "qdrant_ops", fake_ops)
+    monkeypatch.setattr(groom, "MEMORY_DIR",
+                        _corpus(tmp_path, {"inv": [{"id": "warm", "text": "x", "tier": "warm"}]}))
+    monkeypatch.setattr(groom, "load_env", lambda: {})
+    assert groom.main(["index", "--apply", "--json"]) == 0
+    success = json.loads(capsys.readouterr().out)[0]
+    assert (success["status"], success["applied"], success["failed"]) == ("ok", 1, 0)
+    assert calls == ["warm"]
+
+    outcome[0] = False
+    calls.clear()
+    assert groom.main(["index", "--apply", "--json"]) == 3
+    failure = json.loads(capsys.readouterr().out)[0]
+    assert (failure["status"], failure["applied"], failure["failed"]) == ("degraded", 0, 1)
+    assert calls == ["warm"]
 
 
 class TestVocabulary(unittest.TestCase):
@@ -665,3 +768,491 @@ class TestDistinctiveness(unittest.TestCase):
     def test_a_long_lowercase_identifier_still_counts(self):
         self.assertTrue(groom._is_distinctive("triangulationsolver"))
         self.assertFalse(groom._is_distinctive("triangulate"))
+
+
+# --- index pass vs. a concurrent memory_demote --------------------------------
+#
+# memory_demote (mcp/server.py _change_finding_tier) rewrites every row of the
+# finding to tier=cold under the investigation's .lock, then deletes the Qdrant
+# point outside it. pass_index decides eligibility from a snapshot taken before
+# it scrolls the index, so without a re-check a demotion landing after the
+# snapshot is undone by the re-upsert.
+
+_inv_store = None
+
+
+def _load_inv_store():
+    global _inv_store
+    if _inv_store is None:
+        sys.path.insert(0, str(_SCRIPTS.parent / "mcp"))
+        import inv_store
+        _inv_store = inv_store
+    return _inv_store
+
+
+def _demote(inv_dir, fid, points):
+    """What _change_finding_tier does for new_tier=cold: rewrite all rows, delete the point."""
+    path = inv_dir / "findings.jsonl"
+    rows = [json.loads(line) for line in path.read_text().splitlines() if line.strip()]
+    with open(path, "w") as fh:
+        for r in rows:
+            if r.get("id") == fid:
+                r = {**r, "tier": "cold"}
+            fh.write(json.dumps(r) + "\n")
+    points.discard(fid)
+
+
+def _lock_held(inv_dir):
+    """True when another holder has inv_dir/.lock (probed with a fresh handle)."""
+    inv_store = _load_inv_store()
+    try:
+        with inv_store._locked_file(inv_dir / ".lock", "a+", exclusive=True, timeout_s=0.05):
+            return False
+    except inv_store.StoreBusyError:
+        return True
+
+
+class _Index:
+    """A Qdrant stand-in that keeps the point set, so the end state can be asserted."""
+
+    def __init__(self, points, on_scroll=None):
+        self.points = set(points)
+        self._on_scroll = on_scroll
+        self.deletes = []
+
+    def scroll(self, offset=None, **_kw):
+        if self._on_scroll is not None:
+            hook, self._on_scroll = self._on_scroll, None
+            hook()
+        return [_Point(i) for i in sorted(self.points)], None
+
+    def delete(self, collection_name, points_selector, **_kw):
+        # A plain id list, which QdrantClient.delete accepts as points_selector.
+        assert isinstance(points_selector, list), points_selector
+        ids = [str(p) for p in points_selector]
+        self.deletes.append((collection_name, ids))
+        self.points.difference_update(ids)
+
+
+def _index_ops(monkeypatch, index, upsert):
+    fake_ops = mock.Mock()
+    fake_ops._retention_days.return_value = 0
+    fake_ops._get_qdrant.return_value = (index, "loci_memory")
+    fake_ops._qdrant_upsert.side_effect = upsert
+    monkeypatch.setitem(sys.modules, "qdrant_ops", fake_ops)
+    # CI's script-test job has no qdrant_client: the pass must not need it.
+    monkeypatch.setitem(sys.modules, "qdrant_client", None)
+    monkeypatch.setitem(sys.modules, "qdrant_client.models", None)
+
+
+def _backdate(inv_dir, seconds=60):
+    """Make the investigation's logs look settled: written a minute ago."""
+    import time as _time
+    old = _time.time_ns() - seconds * 1_000_000_000
+    for name in ("findings.jsonl", "retractions.jsonl"):
+        if (inv_dir / name).exists():
+            os.utime(inv_dir / name, ns=(old, old))
+
+
+def test_index_skips_a_finding_demoted_after_the_snapshot(monkeypatch, tmp_path):
+    root = _corpus(tmp_path, {"inv": [
+        {"id": "demoted", "text": "demoted between snapshot and upsert", "tier": "warm"},
+        {"id": "stays-warm", "text": "warm twin", "tier": "warm"},
+    ]})
+    monkeypatch.setattr(groom, "MEMORY_DIR", root)
+    index = _Index([], on_scroll=lambda: _demote(root / "inv", "demoted", index.points))
+    upserts = []
+
+    def upsert(pid, text, payload):
+        upserts.append((pid, payload["tier"]))
+        index.points.add(pid)
+        return True
+
+    _index_ops(monkeypatch, index, upsert)
+    report = groom.pass_index(apply=True)
+
+    assert upserts == [("stays-warm", "warm")]
+    assert index.points == {"stays-warm"}
+    assert index.deletes == []
+    assert report == {
+        "pass": "index", "on_disk": 2, "eligible": 2, "cold": 0, "retracted": 0,
+        "indexed": 0, "missing": 2, "applied": 1, "failed": 0,
+        "skipped_now_cold": 1, "skipped_now_retracted": 0, "skipped_now_gone": 0,
+        "rolled_back_now_cold": 0, "flagged_now_retracted": 0, "rolled_back_now_gone": 0,
+        "status": "ok", "coverage": 0.0,
+    }
+
+
+def test_index_removes_its_own_upsert_when_a_demotion_lands_during_it(monkeypatch, tmp_path):
+    # The tier re-check passed (still warm), then memory_demote rewrote the row
+    # and deleted the point while the embedding ran; the stale upsert lands last.
+    root = _corpus(tmp_path, {"inv": [
+        {"id": "demoted", "text": "demoted during the upsert", "tier": "warm"},
+        {"id": "stays-warm", "text": "warm twin", "tier": "warm"},
+    ]})
+    monkeypatch.setattr(groom, "MEMORY_DIR", root)
+    index = _Index([])
+    lock_during_upsert = []
+
+    def upsert(pid, text, payload):
+        lock_during_upsert.append((pid, _lock_held(root / "inv")))
+        if pid == "demoted":
+            _demote(root / "inv", "demoted", index.points)
+        index.points.add(pid)
+        return True
+
+    lock_during_delete = []
+    real_delete = index.delete
+
+    def delete(collection_name, points_selector, **kw):
+        lock_during_delete.append(_lock_held(root / "inv"))
+        return real_delete(collection_name, points_selector, **kw)
+
+    index.delete = delete
+    _index_ops(monkeypatch, index, upsert)
+    report = groom.pass_index(apply=True)
+
+    assert index.points == {"stays-warm"}
+    assert index.deletes == [("loci_memory", ["demoted"])]
+    # The embedding runs without the investigation lock (store calls time out at
+    # 1.5 s); the compensating delete runs under it, so a promote cannot slip in
+    # between the tier check and the delete.
+    assert lock_during_upsert == [("demoted", False), ("stays-warm", False)]
+    assert lock_during_delete == [True]
+    assert report == {
+        "pass": "index", "on_disk": 2, "eligible": 2, "cold": 0, "retracted": 0,
+        "indexed": 0, "missing": 2, "applied": 1, "failed": 0,
+        "skipped_now_cold": 0, "skipped_now_retracted": 0, "skipped_now_gone": 0,
+        "rolled_back_now_cold": 1, "flagged_now_retracted": 0, "rolled_back_now_gone": 0,
+        "status": "ok", "coverage": 0.0,
+    }
+
+
+def test_index_rechecks_the_latest_row_for_the_finding(monkeypatch, tmp_path):
+    # Duplicate rows for one id: the last one is the current state, both ways.
+    root = _corpus(tmp_path, {"inv": [
+        {"id": "now-cold", "text": "first row warm", "tier": "warm"},
+        {"id": "now-warm", "text": "first row cold", "tier": "cold"},
+        {"id": "now-cold", "text": "last row cold", "tier": "cold"},
+        {"id": "now-warm", "text": "last row warm", "tier": "warm"},
+    ]})
+    monkeypatch.setattr(groom, "MEMORY_DIR", root)
+    index = _Index([])
+    upserts = []
+    _index_ops(monkeypatch, index,
+               lambda pid, text, payload: upserts.append((pid, text)) or index.points.add(pid) or True)
+    report = groom.pass_index(apply=True)
+
+    assert upserts == [("now-warm", "last row warm")]
+    assert index.points == {"now-warm"}
+    assert (report["on_disk"], report["eligible"], report["cold"], report["applied"],
+            report["skipped_now_cold"]) == (2, 1, 1, 1, 0)
+
+
+def test_index_does_not_write_into_a_locked_investigation(monkeypatch, tmp_path):
+    root = _corpus(tmp_path, {
+        "busy": [{"id": "in-busy", "text": "investigation held by a writer", "tier": "warm"}],
+        "free": [{"id": "in-free", "text": "unlocked twin", "tier": "warm"}],
+    })
+    monkeypatch.setattr(groom, "MEMORY_DIR", root)
+    monkeypatch.setattr(groom, "_INDEX_LOCK_TIMEOUT_S", 0.05)
+    index = _Index([])
+    upserts = []
+    _index_ops(monkeypatch, index,
+               lambda pid, text, payload: upserts.append(pid) or index.points.add(pid) or True)
+    inv_store = _load_inv_store()
+    with inv_store._locked_file(root / "busy" / ".lock", "a+", exclusive=True):
+        report = groom.pass_index(apply=True)
+
+    assert upserts == ["in-free"]
+    assert index.points == {"in-free"}
+    assert (report["applied"], report["failed"], report["status"]) == (1, 1, "degraded")
+
+
+def test_index_skips_a_finding_whose_row_vanished_after_the_snapshot(monkeypatch, tmp_path):
+    root = _corpus(tmp_path, {"inv": [
+        {"id": "vanished", "text": "row removed after the snapshot", "tier": "warm"},
+        {"id": "kept", "text": "kept twin", "tier": "warm"},
+    ]})
+    monkeypatch.setattr(groom, "MEMORY_DIR", root)
+    path = root / "inv" / "findings.jsonl"
+
+    def drop_row():
+        rows = [line for line in path.read_text().splitlines() if '"vanished"' not in line]
+        path.write_text("\n".join(rows) + "\n")
+
+    index = _Index([], on_scroll=drop_row)
+    upserts = []
+    _index_ops(monkeypatch, index,
+               lambda pid, text, payload: upserts.append(pid) or index.points.add(pid) or True)
+    report = groom.pass_index(apply=True)
+
+    assert upserts == ["kept"]
+    assert (report["applied"], report["skipped_now_gone"], report["skipped_now_cold"],
+            report["status"]) == (1, 1, 0, "ok")
+
+
+def _retract(inv_dir, fid, active=True):
+    """What memory_retract / memory_restore append to retractions.jsonl."""
+    with open(inv_dir / "retractions.jsonl", "a") as fh:
+        fh.write(json.dumps({"finding_id": fid, "ts": "2026-12-17T00:00:00+00:00",
+                             "active": active}) + "\n")
+
+
+def test_index_never_reindexes_a_retracted_finding(monkeypatch, tmp_path):
+    # memory_retract keeps the point and flags its payload; a re-upsert from the
+    # JSONL row would write the point back without the flag.
+    root = _corpus(tmp_path, {
+        "inv": [
+            {"id": "retracted", "text": "a retracted hallucination", "tier": "warm"},
+            {"id": "restored", "text": "retracted then restored", "tier": "warm"},
+            {"id": "live", "text": "live twin", "tier": "warm"},
+        ],
+        "other": [{"id": "same-id-elsewhere", "text": "retracted only in inv", "tier": "warm"}],
+    })
+    _retract(root / "inv", "retracted")
+    _retract(root / "inv", "restored")
+    _retract(root / "inv", "restored", active=False)
+    _retract(root / "inv", "same-id-elsewhere")
+    monkeypatch.setattr(groom, "MEMORY_DIR", root)
+    index = _Index([])
+    upserts = []
+    _index_ops(monkeypatch, index,
+               lambda pid, text, payload: upserts.append(pid) or index.points.add(pid) or True)
+
+    dry = groom.pass_index()
+    assert (dry["on_disk"], dry["eligible"], dry["cold"], dry["retracted"], dry["missing"]) == \
+        (4, 3, 0, 1, 3)
+
+    report = groom.pass_index(apply=True)
+    assert upserts == ["restored", "live", "same-id-elsewhere"]
+    assert index.points == {"restored", "live", "same-id-elsewhere"}
+    assert (report["applied"], report["failed"], report["status"]) == (3, 0, "ok")
+
+
+def test_index_handles_a_retraction_racing_the_pass(monkeypatch, tmp_path):
+    root = _corpus(tmp_path, {"inv": [
+        {"id": "before-upsert", "text": "retracted after the snapshot", "tier": "warm"},
+        {"id": "during-upsert", "text": "retracted while embedding", "tier": "warm"},
+        {"id": "live", "text": "live twin", "tier": "warm"},
+    ]})
+    monkeypatch.setattr(groom, "MEMORY_DIR", root)
+    index = _Index([], on_scroll=lambda: _retract(root / "inv", "before-upsert"))
+    flags = []
+    index.set_payload = lambda collection_name, payload, points, **kw: flags.append(
+        (collection_name, payload, list(points)))
+    upserts = []
+
+    def upsert(pid, text, payload):
+        upserts.append(pid)
+        if pid == "during-upsert":
+            _retract(root / "inv", "during-upsert")
+        index.points.add(pid)
+        return True
+
+    _index_ops(monkeypatch, index, upsert)
+    report = groom.pass_index(apply=True)
+
+    assert upserts == ["during-upsert", "live"]
+    # The point written mid-retraction is flagged the way memory_retract flags one.
+    assert index.points == {"during-upsert", "live"}
+    assert index.deletes == []
+    assert flags == [("loci_memory", {"retracted": True, "retracted_at": "2026-12-17T00:00:00+00:00"},
+                      ["during-upsert"])]
+    assert (report["applied"], report["skipped_now_retracted"], report["flagged_now_retracted"],
+            report["failed"], report["status"]) == (1, 1, 1, 0, "ok")
+
+
+# --- review fixes: bounded lock spans, cache keys, per-finding errors ----------
+
+
+def _parse_recorder(monkeypatch, name, inv_dir):
+    """Wrap a groom parser; record (file name, whether inv_dir/.lock was held)."""
+    real = getattr(groom, name)
+    calls = []
+
+    def wrapper(path):
+        calls.append((path.name, _lock_held(inv_dir)))
+        return real(path)
+
+    monkeypatch.setattr(groom, name, wrapper)
+    return calls
+
+
+def test_index_parses_an_unchanged_investigation_once_and_never_under_the_lock(monkeypatch, tmp_path):
+    root = _corpus(tmp_path, {"inv": [
+        {"id": f"w{i}", "text": f"warm finding {i}", "tier": "warm"} for i in range(4)]})
+    _retract(root / "inv", "unrelated-id")
+    _backdate(root / "inv")
+    monkeypatch.setattr(groom, "MEMORY_DIR", root)
+    f_calls = _parse_recorder(monkeypatch, "_parse_findings_file", root / "inv")
+    r_calls = _parse_recorder(monkeypatch, "_parse_retractions_file", root / "inv")
+    index = _Index([])
+    upserts = []
+    _index_ops(monkeypatch, index,
+               lambda pid, text, payload: upserts.append(pid) or index.points.add(pid) or True)
+    report = groom.pass_index(apply=True)
+
+    assert upserts == ["w0", "w1", "w2", "w3"]
+    assert f_calls == [("findings.jsonl", False)]
+    assert r_calls == [("retractions.jsonl", False)]
+    assert (report["applied"], report["failed"], report["status"]) == (4, 0, "ok")
+
+
+def test_index_reparses_an_investigation_that_changed_during_the_pass(monkeypatch, tmp_path):
+    root = _corpus(tmp_path, {"inv": [
+        {"id": "w0", "text": "first", "tier": "warm"},
+        {"id": "w1", "text": "second", "tier": "warm"},
+    ]})
+    _backdate(root / "inv")
+    # The append grows the file, so the key changes; no racy-window re-parse needed.
+    monkeypatch.setattr(groom, "_RACY_WINDOW_NS", 0)
+    monkeypatch.setattr(groom, "MEMORY_DIR", root)
+    f_calls = _parse_recorder(monkeypatch, "_parse_findings_file", root / "inv")
+    index = _Index([])
+    upserts = []
+
+    def upsert(pid, text, payload):
+        upserts.append(pid)
+        if pid == "w0":  # a live store lands in the same investigation
+            with open(root / "inv" / "findings.jsonl", "a") as fh:
+                fh.write(json.dumps({"id": "new", "text": "stored mid-pass", "tier": "warm"}) + "\n")
+        index.points.add(pid)
+        return True
+
+    _index_ops(monkeypatch, index, upsert)
+    report = groom.pass_index(apply=True)
+
+    assert upserts == ["w0", "w1"]
+    assert f_calls == [("findings.jsonl", False), ("findings.jsonl", False)]
+    assert (report["applied"], report["failed"]) == (2, 0)
+
+
+def test_index_sees_a_retraction_appended_within_the_same_mtime(monkeypatch, tmp_path):
+    # An mtime-only cache key misses an append that keeps the mtime; size must count.
+    root = _corpus(tmp_path, {"inv": [
+        {"id": "retracted-mid-upsert", "text": "retracted while embedding", "tier": "warm"},
+        {"id": "live", "text": "live twin", "tier": "warm"},
+    ]})
+    _retract(root / "inv", "unrelated-id")
+    monkeypatch.setattr(groom, "MEMORY_DIR", root)
+    log = root / "inv" / "retractions.jsonl"
+    index = _Index([])
+    mtimes = []
+    flags = []
+    index.set_payload = lambda collection_name, payload, points, **kw: flags.append(
+        (collection_name, payload, list(points)))
+
+    def upsert(pid, text, payload):
+        if pid == "retracted-mid-upsert":
+            st = os.stat(log)
+            _retract(root / "inv", pid)
+            os.utime(log, ns=(st.st_atime_ns, st.st_mtime_ns))
+            mtimes.append((st.st_mtime_ns, os.stat(log).st_mtime_ns))
+        index.points.add(pid)
+        return True
+
+    _index_ops(monkeypatch, index, upsert)
+    report = groom.pass_index(apply=True)
+
+    assert len(mtimes) == 1 and mtimes[0][0] == mtimes[0][1]  # the append kept the mtime
+    assert flags == [("loci_memory", {"retracted": True, "retracted_at": "2026-12-17T00:00:00+00:00"},
+                      ["retracted-mid-upsert"])]
+    assert index.deletes == []
+    assert (report["applied"], report["flagged_now_retracted"], report["failed"]) == (1, 1, 0)
+
+
+def test_index_unreadable_retraction_log_fails_only_its_investigation(monkeypatch, tmp_path):
+    root = _corpus(tmp_path, {
+        "broken": [{"id": "in-broken", "text": "retraction log unreadable", "tier": "warm"}],
+        "fine": [{"id": "in-fine", "text": "readable twin", "tier": "warm"}],
+    })
+    (root / "broken" / "retractions.jsonl").mkdir()  # opening it raises an OSError
+    monkeypatch.setattr(groom, "MEMORY_DIR", root)
+    index = _Index([])
+    upserts = []
+    _index_ops(monkeypatch, index,
+               lambda pid, text, payload: upserts.append(pid) or index.points.add(pid) or True)
+    report = groom.pass_index(apply=True)
+
+    assert upserts == ["in-fine"]
+    assert (report["applied"], report["failed"], report["status"]) == (1, 1, "degraded")
+    assert report["retractions_unreadable"] == ["broken"]
+
+
+def test_index_upserts_the_current_row_not_the_snapshot(monkeypatch, tmp_path):
+    root = _corpus(tmp_path, {"inv": [
+        {"id": "promoted", "text": "promoted after the snapshot", "tier": "warm"},
+        {"id": "unchanged", "text": "unchanged twin", "tier": "warm"},
+    ]})
+    monkeypatch.setattr(groom, "MEMORY_DIR", root)
+    path = root / "inv" / "findings.jsonl"
+
+    def promote():
+        rows = [json.loads(line) for line in path.read_text().splitlines() if line.strip()]
+        path.write_text("".join(json.dumps({**r, "tier": "hot"} if r["id"] == "promoted" else r) + "\n"
+                                for r in rows))
+
+    index = _Index([], on_scroll=promote)
+    payloads = []
+    _index_ops(monkeypatch, index,
+               lambda pid, text, payload: payloads.append((pid, payload["tier"])) or True)
+    groom.pass_index(apply=True)
+
+    assert payloads == [("promoted", "hot"), ("unchanged", "warm")]
+
+
+def test_index_failed_upsert_is_not_rolled_back(monkeypatch, tmp_path):
+    root = _corpus(tmp_path, {"inv": [
+        {"id": "failed-then-demoted", "text": "upsert fails, then demoted", "tier": "warm"},
+        {"id": "ok-then-demoted", "text": "upsert lands, then demoted", "tier": "warm"},
+    ]})
+    monkeypatch.setattr(groom, "MEMORY_DIR", root)
+    index = _Index([])
+
+    def upsert(pid, text, payload):
+        _demote(root / "inv", pid, index.points)
+        if pid == "ok-then-demoted":
+            index.points.add(pid)
+            return True
+        return False
+
+    _index_ops(monkeypatch, index, upsert)
+    report = groom.pass_index(apply=True)
+
+    assert index.deletes == [("loci_memory", ["ok-then-demoted"])]
+    assert index.points == set()
+    assert (report["applied"], report["failed"], report["rolled_back_now_cold"]) == (0, 1, 1)
+
+
+def test_index_sees_a_same_size_rewrite_within_one_timestamp_tick(monkeypatch, tmp_path):
+    # warm -> cold keeps the size; rewritten in place the inode stays, and on a
+    # coarse clock the mtime can too. A log written moments before it was parsed
+    # is not trusted from the cache.
+    root = _corpus(tmp_path, {"inv": [
+        {"id": "demoted", "text": "demoted in place", "tier": "warm"},
+        {"id": "stays-warm", "text": "warm twin", "tier": "warm"},
+    ]})
+    monkeypatch.setattr(groom, "MEMORY_DIR", root)
+    path = root / "inv" / "findings.jsonl"
+    index = _Index([])
+    keys = []
+
+    def upsert(pid, text, payload):
+        if pid == "demoted":
+            before = os.stat(path)
+            path.write_text(path.read_text().replace('"tier": "warm"}', '"tier": "cold"}', 1))
+            os.utime(path, ns=(before.st_atime_ns, before.st_mtime_ns))
+            after = os.stat(path)
+            keys.append(((before.st_ino, before.st_mtime_ns, before.st_size),
+                         (after.st_ino, after.st_mtime_ns, after.st_size)))
+        index.points.add(pid)
+        return True
+
+    _index_ops(monkeypatch, index, upsert)
+    report = groom.pass_index(apply=True)
+
+    assert len(keys) == 1 and keys[0][0] == keys[0][1]  # the file key did not change
+    assert index.deletes == [("loci_memory", ["demoted"])]
+    assert index.points == {"stays-warm"}
+    assert (report["applied"], report["rolled_back_now_cold"], report["failed"]) == (1, 1, 0)
