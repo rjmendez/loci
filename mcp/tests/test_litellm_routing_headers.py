@@ -32,6 +32,7 @@ def _clean(monkeypatch, tmp_path):
     monkeypatch.setenv("GIT_CEILING_DIRECTORIES", str(tmp_path.parent))
     for name in ("LOCI_SESSION", "LOCI_TASK_CLASS", "LOCI_CLIENT"):
         monkeypatch.delenv(name, raising=False)
+    monkeypatch.setattr(lc, "SESSION_FROM_CWD", True)   # the library default; importing server turns it off
     lc._SESSION_CACHE.clear()
     yield
     lc._SESSION_CACHE.clear()
@@ -200,3 +201,72 @@ def test_the_litellm_call_tool_without_them_sends_the_server_defaults(tmp_path, 
     json.loads(_tools()["litellm_call"](model="medium-tier", messages=[{"role": "user", "content": "p"}]))
     headers = fake.calls[0]["headers"]
     assert {k: v for k, v in headers.items() if k.startswith("x-loci-")} == {"x-loci-client": "loci-mcp"}
+
+
+# --- review fixes ------------------------------------------------------------------------------
+
+def test_a_deleted_working_directory_gives_no_session_and_the_call_still_goes_out(tmp_path, monkeypatch):
+    seen = []
+
+    def gone():
+        seen.append("getcwd")
+        raise FileNotFoundError(2, "No such file or directory")
+
+    monkeypatch.setattr(lc.os, "getcwd", gone)
+    assert (lc.git_session(), lc.cwd_session()) == ("", "")
+    fake = FakeOpenAI(monkeypatch, chat_reply("hi"))
+    assert lc.call_litellm_proxy("m", [{"role": "user", "content": "p"}], base_url="http://proxy:4000").content == "hi"
+    assert sorted(k for k in fake.calls[0]["headers"] if k.startswith("x-loci-")) == ["x-loci-client"]
+    assert seen == ["getcwd"] * 3
+
+
+def test_with_cwd_derivation_off_no_session_is_derived(tmp_path, monkeypatch):
+    repo = git_repo(tmp_path / "r", "https://github.com/rjmendez/loci.git", "feat/x")
+    monkeypatch.chdir(repo)
+    monkeypatch.setattr(lc, "SESSION_FROM_CWD", False)
+    assert lc.routing_headers(task_class="build") == {"x-loci-client": "loci-mcp", "x-loci-task-class": "build"}
+    monkeypatch.setenv("LOCI_SESSION", "rjmendez/loci@feat/y")
+    assert lc.routing_headers()["x-loci-session"] == "rjmendez/loci@feat/y"   # an explicit session still goes out
+
+
+_SERVER_PROBE = """
+import importlib.util, sys
+spec = importlib.util.spec_from_file_location("loci_hermetic", sys.argv[1] + "/testsupport/loci_hermetic.py")
+h = importlib.util.module_from_spec(spec); sys.modules["loci_hermetic"] = h; spec.loader.exec_module(h); h.install()
+sys.path[:0] = [sys.argv[1], sys.argv[1] + "/mcp"]
+from loci import litellm_client as lc
+before = lc.SESSION_FROM_CWD
+if sys.argv[2] == "server":
+    import server  # noqa: F401
+print(before, lc.SESSION_FROM_CWD)
+"""
+
+
+@pytest.mark.parametrize("imports, expected", [("server", "True False"), ("library", "True True")])
+def test_importing_the_mcp_server_turns_cwd_derivation_off(imports, expected):
+    root = str(Path(__file__).resolve().parents[2])
+    env = {k: v for k, v in os.environ.items() if k != "LOCI_TESTS_LIVE"}
+    proc = subprocess.run([sys.executable, "-c", _SERVER_PROBE, root, imports], capture_output=True, text=True,
+                          timeout=300, env=env)
+    assert (proc.returncode, proc.stdout.strip().splitlines()[-1]) == (0, expected), proc.stderr[-2000:]
+
+
+@pytest.mark.parametrize("remote, branch, expected", [
+    ("https://github.com/RJMendez/Loci.git", "Feat/Mixed", "rjmendez/loci@Feat/Mixed"),
+    ("https://gitlab.com/group/sub/repo.git", "main", "group/sub/repo@main"),
+    ("git@gitlab.com:group/sub/repo.git", "dev", "group/sub/repo@dev"),
+])
+def test_the_whole_repo_path_is_kept_and_owner_repo_is_case_folded(tmp_path, remote, branch, expected):
+    assert lc.git_session(str(git_repo(tmp_path / "r", remote, branch))) == expected
+
+
+@pytest.mark.parametrize("remote", ["/srv/git/repo.git", "C:/srv/repo.git", "file:///srv/git/repo.git", "../repo"])
+def test_a_local_path_remote_has_no_session(tmp_path, remote):
+    assert lc.git_session(str(git_repo(tmp_path / "r", remote, "main"))) == ""
+
+
+def test_an_explicit_or_env_session_has_its_owner_repo_case_folded(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    assert lc.routing_headers(session="RJMendez/Loci@Feat/X")["x-loci-session"] == "rjmendez/loci@Feat/X"
+    monkeypatch.setenv("LOCI_SESSION", "RJMendez/BMA@zynq/A")
+    assert lc.routing_headers()["x-loci-session"] == "rjmendez/bma@zynq/A"

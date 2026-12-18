@@ -13565,6 +13565,12 @@ def _apply_tool_allowlist() -> None:
 # Applied at import, after the last registration, so launchers that skip main() (server.mcp.run(), `fastmcp run`) are limited too.
 _apply_tool_allowlist()
 
+# The server's cwd is its deploy checkout, not the work of whoever called it: its LiteLLM calls must not claim that
+# checkout's branch as their x-loci-session (the proxy's merge labeller would credit it). An explicit session
+# (litellm_call's `session`, LOCI_SESSION) still goes out. Applied at import, like the allowlist above.
+from loci import litellm_client as _loci_litellm_client  # noqa: E402
+_loci_litellm_client.SESSION_FROM_CWD = False
+
 
 def main() -> None:
     # Warm-ping so the first RAG/dedup call doesn't eat the ~9s nomic cold-load; non-blocking, fail-open.
