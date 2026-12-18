@@ -831,8 +831,37 @@ more than half of this host's points in one run unless `--force-prune` is also g
 
 ```bash
 $LOCI/scripts/loci_groom_cron.sh index          # dry run: reports coverage, writes nothing
-$LOCI/scripts/loci_groom_cron.sh index --apply  # upsert the missing findings
+$LOCI/scripts/loci_groom_cron.sh index --apply  # upsert missing hot/warm findings
 ```
+
+Index coverage and missing counts exclude intentional cold-tier findings; legacy
+findings without a tier remain eligible. The report retains total `on_disk` and
+collection-wide `indexed` counts, adds `eligible` and `cold` counts, and reports
+failed writes (including missing text) as `failed` with status `degraded`.
+
+Retracted findings (folded from the investigation's `retractions.jsonl`) are not
+eligible either and are counted as `retracted`: `memory_retract` keeps the Qdrant
+point and flags its payload, and a re-upsert from the JSONL row would write the
+point back without that flag.
+
+`memory_demote` and `memory_retract` can land while `--apply` runs, after the pass
+took its snapshot. Each write therefore re-reads the finding's current state (last
+row for the id, plus the retraction log) under the investigation `.lock` first,
+skips it if it is now cold, retracted or gone (`skipped_now_cold`,
+`skipped_now_retracted`, `skipped_now_gone`), and upserts the row it just read.
+After a successful upsert it checks again under the same lock: a finding demoted
+during the embedding has the point just written deleted (`rolled_back_now_cold`,
+`rolled_back_now_gone`); one retracted meanwhile has it flagged `retracted` as
+`memory_retract` would (`flagged_now_retracted`). A failed upsert is counted as
+`failed` and not rolled back. The logs are parsed outside the lock and re-parsed
+only when their (inode, mtime_ns, size) changed, so a locked span is two `stat`
+calls; store calls give up on that lock after 1.5 s. A log modified within 2 s of
+its parse is not trusted from the cache (a same-size rewrite in one timestamp tick
+keeps that key) and is re-parsed on each check, under the lock too, until it
+settles. A finding whose check failed
+(busy lock, unreadable log) is counted as `failed`; one whose re-check failed is
+also listed in `unverified`. An investigation whose `retractions.jsonl` cannot be
+read is listed in `retractions_unreadable`.
 
 Exit 3 means the pass refused or degraded; the reason is on stderr. See
 [Passive grooming tier](#passive-grooming-tier).

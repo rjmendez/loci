@@ -108,26 +108,35 @@ REFLECT_MAX_ITEMS = int(os.environ.get("LOCI_GROOM_REFLECT_ITEMS", "3"))
 
 # --- corpus access ----------------------------------------------------------
 
+def _iter_located(root: Path) -> Iterable[tuple]:
+    """Yield `(findings.jsonl path, row)` for every on-disk finding row."""
+    for path in sorted(root.glob("*/findings.jsonl")):
+        yield from _iter_located_file(path)
+
+
+def _iter_located_file(path: Path) -> Iterable[tuple]:
+    try:
+        with open(path, errors="ignore") as fh:
+            lines = fh.readlines()
+    except OSError:
+        return
+    for line in lines:
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            rec = json.loads(line)
+        except ValueError:
+            continue
+        # Legacy access rows are bookkeeping, not findings.
+        if isinstance(rec, dict) and (rec.get("record_type") or rec.get("type") or "") != "access":
+            yield path, rec
+
+
 def iter_findings(memory_dir: Optional[Path] = None) -> Iterable[dict]:
     """Yield every on-disk finding. The JSONL files are the system of record."""
-    root = memory_dir or MEMORY_DIR
-    for path in sorted(root.glob("*/findings.jsonl")):
-        try:
-            with open(path, errors="ignore") as fh:
-                for line in fh:
-                    line = line.strip()
-                    if not line:
-                        continue
-                    try:
-                        rec = json.loads(line)
-                    except ValueError:
-                        continue
-                    # Legacy access rows are bookkeeping, not findings.
-                    if isinstance(rec, dict) and (rec.get("record_type") or rec.get("type") or "") == "access":
-                        continue
-                    yield rec
-        except OSError:
-            continue
+    for _path, rec in _iter_located(memory_dir or MEMORY_DIR):
+        yield rec
 
 
 def _proposal(pass_name: str, subject_id: str, kind: str, value, **extra) -> dict:
@@ -221,33 +230,183 @@ def indexed_ids(client, col: str) -> set:
             return out
 
 
+# A batch job may wait longer for an investigation lock than a store call does.
+_INDEX_LOCK_TIMEOUT_S = 10.0
+
+
+def _parse_findings_file(path: Path) -> dict:
+    """`{id: row}` for one findings.jsonl; the last row for an id wins."""
+    rows: dict = {}
+    for _p, rec in _iter_located_file(path):
+        fid = rec.get("id")
+        if fid:
+            rows[str(fid)] = rec
+    return rows
+
+
+def _parse_retractions_file(path: Path) -> dict:
+    """`{finding_id: (active, ts)}` for one retractions.jsonl; the last entry wins.
+
+    Same fold as `inv_store._fold_retracted_ids`, read without its mtime-keyed
+    cache. A missing log is empty; any other OSError propagates.
+    """
+    out: dict = {}
+    try:
+        raw = path.read_bytes().decode("utf-8", errors="replace")
+    except FileNotFoundError:
+        return out
+    for line in raw.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            rec = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(rec, dict) and rec.get("finding_id"):
+            out[str(rec["finding_id"])] = (bool(rec.get("active", True)), str(rec.get("ts") or ""))
+    return out
+
+
+def _file_key(path: Path):
+    """What identifies a version of a file: inode (an atomic rewrite makes a new
+    file), mtime_ns and size (an append inside one mtime tick still grows it)."""
+    try:
+        st = os.stat(path)
+    except FileNotFoundError:
+        return None
+    return (st.st_ino, st.st_mtime_ns, st.st_size)
+
+
+# A file whose mtime is this close to the moment it was stat'ed is "racy" (as in
+# git's racily-clean index): a same-size write in the same timestamp tick would
+# leave (inode, mtime_ns, size) unchanged, so such an entry is never reused.
+# 2 s covers the coarsest common filesystem clocks.
+_RACY_WINDOW_NS = 2_000_000_000
+
+
+class _StateCache:
+    """Parsed findings/retraction logs per investigation, re-parsed only on change.
+
+    A large investigation's findings.jsonl takes ~0.5 s to parse. The pass
+    refreshes outside the investigation lock; `state` runs under it and costs
+    two stats when nothing changed since the refresh. A log written within
+    `_RACY_WINDOW_NS` of its parse is re-parsed on every lookup, under the lock
+    too, until it settles: its key cannot prove it unchanged.
+    """
+
+    def __init__(self):
+        self._files: dict = {}
+
+    def _get(self, path: Path, parse):
+        now_ns = time.time_ns()
+        key = _file_key(path)
+        hit = self._files.get(path)
+        if hit is not None and hit[0] == key and not hit[2]:
+            return hit[1]
+        # Stat before parse: the content is at least as new as the key, so a
+        # change in between only costs one more parse later.
+        value = parse(path) if key is not None else {}
+        racy = key is not None and key[1] >= now_ns - _RACY_WINDOW_NS
+        self._files[path] = (key, value, racy)
+        return value
+
+    def findings(self, inv_dir: Path) -> dict:
+        return self._get(inv_dir / "findings.jsonl", _parse_findings_file)
+
+    def retractions(self, inv_dir: Path) -> dict:
+        return self._get(inv_dir / "retractions.jsonl", _parse_retractions_file)
+
+    def state(self, inv_dir: Path, finding_id: str):
+        """`(state, row, retracted_ts)`; state is gone, cold, retracted or indexable.
+
+        A row without a tier is a legacy finding and reads as warm, as
+        `_change_finding_tier` treats it. Findings are never hard-deleted, so a
+        vanished row is only reported, never indexed.
+        """
+        row = self.findings(inv_dir).get(finding_id)
+        if row is None:
+            return "gone", None, None
+        if (row.get("tier") or "warm") == "cold":
+            return "cold", row, None
+        active, ts = self.retractions(inv_dir).get(finding_id, (False, ""))
+        if active:
+            return "retracted", row, ts
+        return "indexable", row, None
+
+
+def _investigation_lock(inv_dir: Path):
+    """The lock `_change_finding_tier` and `memory_retract` write under: `<investigation>/.lock`."""
+    import inv_store
+    return inv_store._locked_file(inv_dir / ".lock", "a+", exclusive=True,
+                                  timeout_s=_INDEX_LOCK_TIMEOUT_S)
+
+
 def pass_index(apply: bool = False, limit: Optional[int] = None, **_) -> dict:
     """Reconcile the JSONL corpus against the Qdrant index.
 
     Findings reach Qdrant only via `_qdrant_upsert` at store time, while the
     startup TTL purge deletes by `created_at_ts`. Records past retention stay on
-    disk but disappear from search. This pass restores that reconciliation.
-    """
-    on_disk = {}
-    for f in iter_findings():
-        fid = f.get("id")
-        if fid:
-            on_disk[str(fid)] = f
+    disk but disappear from search. Cold findings are intentionally JSONL-only;
+    coverage and missing counts concern only index-eligible findings. Retracted
+    findings are not eligible either: `memory_retract` keeps an indexed point and
+    flags its payload `retracted`, but a re-upsert here would write a point
+    without that flag.
 
+    memory_demote can run while this pass does: it rewrites the tier to cold
+    under the investigation lock, then deletes the point. The snapshot below can
+    be older than that, so each write re-reads the tier (and retraction) under
+    that lock first (`skipped_now_*`) and upserts the row it read then, and
+    re-reads again after the upsert: a finding that turned cold while it was
+    being embedded has the point just written deleted (`rolled_back_now_cold`);
+    one retracted meanwhile has it flagged the way memory_retract flags an
+    indexed finding (`flagged_now_retracted`). The embedding runs unlocked, and
+    the locked spans are two stats when the logs did not change (`_StateCache`):
+    store calls give up on that lock after 1.5 s.
+    """
+    cache = _StateCache()
+    on_disk = {}
+    where = {}
+    for path in sorted(MEMORY_DIR.glob("*/findings.jsonl")):
+        for fid, f in cache.findings(path.parent).items():
+            on_disk[fid] = f
+            where[fid] = path.parent
+
+    # Retraction is per investigation: an id is retracted in the log beside its row.
+    retracted = set()
+    unreadable = []
+    for inv_dir in sorted({d for d in where.values()}):
+        try:
+            log = cache.retractions(inv_dir)
+        except OSError as exc:
+            # Its findings stay eligible here; the per-finding re-check fails them.
+            unreadable.append(inv_dir.name)
+            logger.warning("index: retraction log unreadable in %s: %r", inv_dir.name, exc)
+            continue
+        retracted |= {fid for fid, (active, _ts) in log.items() if active and where.get(fid) == inv_dir}
+    cold = {fid for fid, f in on_disk.items() if f.get("tier") == "cold"}
+    eligible = {fid: f for fid, f in on_disk.items() if fid not in cold and fid not in retracted}
     report = {
         "pass": "index",
         "on_disk": len(on_disk),
+        "eligible": len(eligible),
+        "cold": len(cold),
+        "retracted": len(retracted - cold),
         "indexed": 0,
         "missing": 0,
         "applied": 0,
+        "failed": 0,
         "status": "ok",
     }
+    if unreadable:
+        report["retractions_unreadable"] = unreadable
 
     client, col, refusal = connect()
     if refusal:
         report.update(**refusal)
         return report
     import qdrant_ops
+    import inv_store
 
     try:
         indexed = indexed_ids(client, col)
@@ -256,25 +415,81 @@ def pass_index(apply: bool = False, limit: Optional[int] = None, **_) -> dict:
         return report
 
     # `_qdrant_upsert` stores the finding id verbatim as the point id.
-    missing = [f for fid, f in on_disk.items() if fid not in indexed]
+    missing = [f for fid, f in eligible.items() if fid not in indexed]
 
     report["indexed"] = len(indexed)
     report["missing"] = len(missing)
-    report["coverage"] = round(1.0 - len(missing) / max(len(on_disk), 1), 4)
+    report["coverage"] = round(1.0 - len(missing) / max(len(eligible), 1), 4)
 
     if not apply:
         report["sample_missing"] = [f.get("id") for f in missing[:5]]
         return report
 
+    for state in ("cold", "retracted", "gone"):
+        report[f"skipped_now_{state}"] = 0
+    report["rolled_back_now_cold"] = 0
+    report["rolled_back_now_gone"] = 0
+    report["flagged_now_retracted"] = 0
+
+    def check(inv_dir, fid):
+        cache.findings(inv_dir)            # any re-parse happens here, unlocked
+        cache.retractions(inv_dir)
+        with _investigation_lock(inv_dir):
+            # Two stats when nothing changed since the line above.
+            return cache.state(inv_dir, fid)
+
     for finding in missing[: (limit or len(missing))]:
-        text = str(finding.get("text") or "")
+        fid = str(finding["id"])
+        inv_dir = where[fid]
+        try:
+            state, row, _ts = check(inv_dir, fid)
+        except (inv_store.StoreBusyError, OSError) as exc:
+            report["failed"] += 1
+            logger.warning("index: could not check %s before upsert: %r", fid, exc)
+            continue
+        if state != "indexable":
+            report[f"skipped_now_{state}"] += 1
+            continue
+        # The current row, not the snapshot: a promote since then changed its payload.
+        text = str(row.get("text") or "")
         if not text:
+            report["failed"] += 1
             continue
         try:
-            qdrant_ops._qdrant_upsert(str(finding["id"]), text, finding)
-            report["applied"] += 1
+            ok = qdrant_ops._qdrant_upsert(fid, text, row) is True
         except Exception:
+            ok = False
+        if not ok:
+            # Nothing was written, so there is nothing to roll back.
+            report["failed"] += 1
             continue
+        try:
+            cache.findings(inv_dir)
+            cache.retractions(inv_dir)
+            with _investigation_lock(inv_dir):
+                state, _row, ts = cache.state(inv_dir, fid)
+                if state == "retracted":
+                    # What memory_retract does to an indexed finding: flag, keep the point.
+                    client.set_payload(collection_name=col,
+                                       payload={"retracted": True, "retracted_at": ts},
+                                       points=[fid], wait=True)
+                    report["flagged_now_retracted"] += 1
+                    continue
+                if state != "indexable":
+                    # A plain id list: no qdrant_client import needed here.
+                    client.delete(collection_name=col, points_selector=[fid], wait=True)
+                    report[f"rolled_back_now_{state}"] += 1
+                    continue
+        except Exception as exc:
+            # The point may now index a cold or retracted finding: say so, the
+            # next pass cannot see it as missing.
+            report["failed"] += 1
+            report.setdefault("unverified", []).append(fid)
+            logger.warning("index: could not re-check %s after upsert: %r", fid, exc)
+            continue
+        report["applied"] += 1
+    if report["failed"]:
+        report.update(status="degraded", detail="Some missing findings could not be indexed.")
     return report
 
 
