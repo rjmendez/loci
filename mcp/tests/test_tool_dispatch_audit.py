@@ -29,6 +29,7 @@ import asyncio
 import json
 import re
 import threading
+import time
 from datetime import datetime, timedelta, timezone
 
 import pytest
@@ -924,3 +925,66 @@ def test_a_braced_value_past_the_cap_falls_back_to_the_unquoted_value():
     """Twin: one character past the cap the brace is not taken whole; the unquoted value redacts up to the '}'."""
     body = "a" * (tool_audit._BRACED_MAX + 1)
     assert tool_audit.scrub("Pwd={" + body + "};Uid=x") == "Pwd=<redacted>};Uid=x"
+
+
+# ---- round 4 of #576: '"}' closing a JSON string, a JSON boundary inside an ODBC brace, linear time ---------------
+
+@pytest.mark.parametrize("secret,expected", [
+    ('{"a": "pwd={x"}', '{"a": "pwd=<redacted>"}'),
+    ('{"a": "pwd={x"}, "b": "public"}', '{"a": "pwd=<redacted>"}, "b": "public"}'),
+    ('["pwd={x"]', '["pwd=<redacted>"]'),
+    ('{"a": {"b": "pwd={x"}}', '{"a": {"b": "pwd=<redacted>"}}'),
+])
+def test_an_unterminated_brace_keeps_the_quote_and_brace_that_close_a_json_string(secret, expected):
+    """'"}' followed by , ] } or the end of the text closes a JSON string and object; the brace must not eat it."""
+    assert tool_audit.scrub(secret) == expected
+
+
+@pytest.mark.parametrize("secret,expected", [
+    ('Pwd={a"};Uid=x', "Pwd=<redacted>;Uid=x"),
+    ('Pwd={a"} Uid=x', "Pwd=<redacted> Uid=x"),
+    # At the end of the text Pwd={a"} reads exactly like a JSON string closing; JSON wins, so only the trailing '"'
+    # of such a password stays visible.
+    ('Pwd={a"}', 'Pwd=<redacted>"}'),
+])
+def test_a_braced_value_ending_in_a_quote_is_whole_unless_it_closes_json(secret, expected):
+    """Twin: '"}' followed by ';' or a space is the end of an ODBC value, not of a JSON string."""
+    assert tool_audit.scrub(secret) == expected
+
+
+@pytest.mark.parametrize("secret", ['Pwd={a", "b};Uid=x', 'Pwd={a": "b};Uid=x', 'Pwd={a","b}}c};Uid=x'])
+def test_a_braced_value_holding_a_json_boundary_is_whole_when_its_brace_ends_the_pair(secret):
+    """A '}' followed by ';' ends an ODBC value, so a '", "' inside it is part of the password."""
+    assert tool_audit.scrub(secret) == "Pwd=<redacted>;Uid=x"
+
+
+@pytest.mark.xfail(strict=True, reason="follow-up: at the end of the text {a\", \"b} cannot be told apart from a "
+                                       "JSON object holding pwd={a; JSON wins and the tail after the boundary shows")
+def test_a_braced_value_holding_a_json_boundary_at_the_end_of_the_text_is_whole():
+    assert tool_audit.scrub('Pwd={a", "b}') == "Pwd=<redacted>"
+
+
+def _best_scrub_seconds(text: str, runs: int = 5) -> float:
+    best = float("inf")
+    for _ in range(runs):
+        t0 = time.perf_counter()
+        tool_audit.scrub(text)
+        best = min(best, time.perf_counter() - t0)
+    return best
+
+
+@pytest.mark.parametrize("unit", [
+    "pwd={a ",                # unterminated braces (5a86ae54 scanned each to the end of the text: ratio ~240)
+    'pwd={a", "',             # a JSON boundary right after each brace
+    'pwd={a"}, ',             # a '"}' boundary after each brace
+    'pwd=a"b ',               # a mid-token quote in each unquoted value
+    "x; PWD=/a ",             # the PWD look-back
+    '"pwd": "a", ',           # quoted JSON pairs
+])
+def test_scrub_time_grows_linearly_with_the_input(unit):
+    """The regex runs in C, so its steps cannot be counted from Python; compare best-of-5 times for n and 8n copies
+    instead. That is a ratio, not a budget: linear code gives ~8, the quadratic brace scan of 5a86ae54 gave ~240,
+    and the bound of 24 leaves 3x headroom for a noisy runner."""
+    small = _best_scrub_seconds(unit * 250)
+    big = _best_scrub_seconds(unit * 2000)
+    assert big / small < 24
