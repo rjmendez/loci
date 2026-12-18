@@ -32,6 +32,7 @@ import json
 import logging
 from typing import Callable, Optional
 
+from ..budget import BudgetExhausted, Deadline, bounded_call
 from ..verdict import Verdict, make_signature, new_verdict, redact_excerpt
 from .contradiction import (
     EWC_HIGH_THRESH,
@@ -137,6 +138,42 @@ def _prepare(findings: list[dict], max_findings: int) -> list[tuple[str, str, di
     return prepared
 
 
+# Texts per embedding request when a cache or a deadline is in play: small enough
+# that the deadline is checked often, large enough to keep request overhead low.
+_EMBED_CHUNK = 64
+
+
+def _embed_prepared(
+    texts: list[str],
+    embed_fn: Callable[[list[str]], list[list[float]]],
+    cache=None,
+    deadline: Optional[Deadline] = None,
+) -> list:
+    """Vectors for ``texts``: cached ones from ``cache``, the misses from ``embed_fn``.
+
+    Without a cache and a deadline this is exactly ``embed_fn(texts)``. Otherwise the
+    misses go out in chunks, each chunk is cached as it arrives (so a run cut short by
+    its budget still saves its progress), and ``BudgetExhausted`` is raised when the
+    deadline passes. Returns ``[]`` when the embedder gives nothing back.
+    """
+    if cache is None and deadline is None:
+        return embed_fn(texts)
+    vectors = cache.get_vectors(texts) if cache is not None else [None] * len(texts)
+    missing = [i for i, v in enumerate(vectors) if v is None]
+    for start in range(0, len(missing), _EMBED_CHUNK):
+        idx = missing[start:start + _EMBED_CHUNK]
+        batch = [texts[i] for i in idx]
+        got = bounded_call(embed_fn, batch, deadline, "embed",
+                           len(texts) - len(missing) + start, len(texts))
+        if not got or len(got) != len(batch):
+            return []
+        for i, v in zip(idx, got):
+            vectors[i] = v
+        if cache is not None:
+            cache.put_vectors(batch, got)
+    return vectors
+
+
 def _gate_and_judge(
     prepared: list[tuple[str, str, dict]],
     vectors: list[list[float]],
@@ -144,6 +181,8 @@ def _gate_and_judge(
     cosine_fn: Callable[[list[float], list[float]], float],
     subject_threshold: float,
     max_pairs: int,
+    cache=None,
+    deadline: Optional[Deadline] = None,
 ) -> list[Verdict]:
     """Stage 1 (cosine subject gate) + Stage 2 (LLM polarity judge) over vectors."""
     # Stage 1: subject gate - collect same-subject candidate pairs by cosine.
@@ -168,16 +207,23 @@ def _gate_and_judge(
 
     # Stage 2: polarity judge - LLM confirms a true factual contradiction.
     verdicts: list[Verdict] = []
-    for cos_val, i, j in candidates:
+    for done, (cos_val, i, j) in enumerate(candidates):
         id_a, text_a, raw_a = prepared[i]
         id_b, text_b, raw_b = prepared[j]
         prompt = _JUDGE_PROMPT.format(a=text_a[:1500], b=text_b[:1500])
-        try:
-            reply = llm_fn(prompt)
-        except Exception as exc:  # noqa: BLE001 - fail-open per pair
-            _log.debug("llm judge failed for pair (%s,%s): %r", id_a, id_b, exc)
-            continue
-        parsed = extract_json(reply or "")
+        parsed = cache.get_judgement(prompt) if cache is not None else None
+        if parsed is None:
+            try:
+                reply = bounded_call(llm_fn, prompt, deadline, "judge", done, len(candidates))
+            except BudgetExhausted:
+                raise
+            except Exception as exc:  # noqa: BLE001 - fail-open per pair
+                _log.debug("llm judge failed for pair (%s,%s): %r", id_a, id_b, exc)
+                continue
+            parsed = extract_json(reply or "")
+            # Only a well-formed answer is worth keeping; a failed reply is retried next run.
+            if cache is not None and isinstance(parsed, dict) and "contradict" in parsed:
+                cache.put_judgement(prompt, parsed)
         if not parsed or not bool(parsed.get("contradict")):
             continue
 
@@ -265,6 +311,8 @@ def verify_and_merge(
     subject_threshold: float = DEFAULT_SUBJECT_THRESHOLD,
     max_findings: int = _MAX_FINDINGS,
     max_pairs: int = _MAX_JUDGE_PAIRS,
+    cache=None,
+    deadline: Optional[Deadline] = None,
 ) -> list[Verdict]:
     """Return the LLM-verified contradiction set, or the lexical set on failure.
 
@@ -274,13 +322,19 @@ def verify_and_merge(
     missed. When embeddings/LLM are unreachable, the lexical verdicts are
     returned unchanged, so an endpoint outage never silently erases the cheap
     signal. This is the only place the two checks are reconciled.
+
+    ``cache`` (a ``memcheck.cache.MemcheckCache``) reuses embeddings and judge replies
+    from earlier runs. ``deadline`` bounds the pass: ``BudgetExhausted`` propagates
+    when it passes, and the caller must treat the investigation as unchecked.
     """
     embed_fn, llm_fn, cosine_fn = _wire(embed_fn, llm_fn, cosine_fn)
     prepared = _prepare(findings, max_findings)
     if len(prepared) < 2:
         return lexical_verdicts
     try:
-        vectors = embed_fn([p[1] for p in prepared])
+        vectors = _embed_prepared([p[1] for p in prepared], embed_fn, cache, deadline)
+    except BudgetExhausted:
+        raise
     except Exception as exc:  # noqa: BLE001 - fail-open
         _log.debug("verify_and_merge embed failed, keeping lexical: %r", exc)
         return lexical_verdicts
@@ -288,5 +342,6 @@ def verify_and_merge(
         # Embeddings genuinely unavailable -> cannot verify; keep lexical.
         return lexical_verdicts
     return _gate_and_judge(
-        prepared, vectors, llm_fn, cosine_fn, subject_threshold, max_pairs
+        prepared, vectors, llm_fn, cosine_fn, subject_threshold, max_pairs,
+        cache=cache, deadline=deadline,
     )

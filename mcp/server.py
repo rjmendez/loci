@@ -2111,7 +2111,8 @@ def _cited_global_receipts(findings: list[dict]) -> list[dict]:
     return out
 
 
-def _compute_self_check(investigation_id: str, llm_verify: bool = False) -> dict:
+def _compute_self_check(investigation_id: str, llm_verify: bool = False, *,
+                        deadline=None, cache=None) -> dict:
     """Run provenance + contradiction inline over an investigation's JSONL.
 
     Pure over the JSONL — does NOT require qdrant. Returns the raw verdict lists
@@ -2127,6 +2128,10 @@ def _compute_self_check(investigation_id: str, llm_verify: bool = False) -> dict
     false positives and adds the semantic negations token overlap misses. Stays
     fail-open — if embeddings/LLM are unreachable the lexical verdicts pass
     through unchanged.
+
+    ``deadline``/``cache`` go to the LLM pass (see memory_self_check). A deadline that
+    passes mid-pass raises ``memcheck.budget.BudgetExhausted``: the investigation was
+    not fully checked, so no partial result is returned for it.
     """
     raw_findings = _read_jsonl(_inv_dir(investigation_id) / "findings.jsonl")
     retracted = _load_retracted_ids(investigation_id)
@@ -2175,11 +2180,15 @@ def _compute_self_check(investigation_id: str, llm_verify: bool = False) -> dict
         check_status["supersession"] = f"failed: {exc!r}"
 
     if llm_verify:
+        from memcheck.budget import BudgetExhausted
         try:
             from memcheck.checks.contradiction_llm import verify_and_merge
 
-            contradictions = verify_and_merge(findings, contradictions)
+            contradictions = verify_and_merge(findings, contradictions,
+                                              cache=cache, deadline=deadline)
             check_status["llm_verify"] = "applied"
+        except BudgetExhausted:
+            raise
         except Exception as exc:  # fail-open — keep lexical verdicts on any error
             logger.warning("llm contradiction verify failed, keeping lexical: %r", exc)
             check_status["llm_verify"] = f"fallback_lexical: {exc!r}"
@@ -6413,12 +6422,52 @@ def _record_verdicts(verdicts: list) -> bool:
         return False
 
 
+# Default wall-clock budget for memory_self_check. The MCP client gives up at 240 s;
+# this leaves room for recording and the reply. Override: LOCI_SELF_CHECK_BUDGET_S.
+_SELF_CHECK_DEFAULT_BUDGET_S = 150.0
+# The budget's clock; tests replace it with a deterministic one.
+_self_check_clock = time.monotonic
+
+
+def _self_check_budget(budget_s: Optional[float]) -> Optional[float]:
+    """Seconds of budget, or None for no budget. Raises ValueError on a negative value."""
+    if budget_s is None:
+        raw = os.environ.get("LOCI_SELF_CHECK_BUDGET_S", "").strip()
+        budget_s = float(raw) if raw else _SELF_CHECK_DEFAULT_BUDGET_S
+    budget_s = float(budget_s)
+    if budget_s < 0:
+        raise ValueError(f"budget_s must be >= 0 (0 = no budget), got {budget_s:g}")
+    return budget_s or None
+
+
+def _memcheck_cache():
+    """The LLM pass's embedding/judge cache, or None when LOCI_MEMCHECK_CACHE=off.
+
+    Default file: ``MEMORY_DIR/_memcheck_cache.sqlite`` (a file, so investigation
+    listings, which take directories, never see it).
+    """
+    raw = os.environ.get("LOCI_MEMCHECK_CACHE", "").strip()
+    if raw.lower() in ("off", "0", "false", "no", "none"):
+        return None
+    try:
+        from memcheck import llm as _mc_llm
+        from memcheck.cache import MemcheckCache
+
+        path = Path(raw) if raw else MEMORY_DIR / "_memcheck_cache.sqlite"
+        return MemcheckCache(path, embed_model=_mc_llm._embed_model(),
+                             judge_model=_mc_llm._llm_model())
+    except Exception as exc:  # fail-open: no cache only costs time
+        logger.warning("memcheck cache unavailable, running uncached: %r", exc)
+        return None
+
+
 @mcp.tool()
 def memory_self_check(
     investigation_id: Optional[str] = None,
     checks: str = "provenance,contradiction",
     record: bool = True,
     llm_verify: bool = False,
+    budget_s: Optional[float] = None,
 ) -> str:
     """
     Run the server's advisory memory self-check over stored findings.
@@ -6448,7 +6497,16 @@ def memory_self_check(
             catching semantic negations it misses. Default ``False`` keeps the
             check pure/offline. Also enabled by env
             ``MEMCHECK_LLM_CONTRADICTION=1``. Fail-open: lexical verdicts pass
-            through if embeddings or the LLM are unavailable.
+            through if embeddings or the LLM are unavailable. Embeddings and
+            judge replies are cached (``MEMORY_DIR/_memcheck_cache.sqlite``,
+            ``LOCI_MEMCHECK_CACHE`` = path or ``off``), so a re-run pays only for
+            new findings.
+        budget_s: Wall-clock budget in seconds; 0 = none. Default
+            ``LOCI_SELF_CHECK_BUDGET_S`` or 150. When it runs out the tool returns
+            what it has with ``partial: true``: investigations not fully checked
+            are listed in ``unchecked_investigations`` with the reason, carry no
+            verdicts and are not recorded. The cache keeps the work done, so
+            re-running continues where the last run stopped.
 
     Returns:
         JSON with advisory verdicts and per-investigation counts. ``degraded`` is
@@ -6459,6 +6517,10 @@ def memory_self_check(
     llm_verify = llm_verify or os.environ.get(
         "MEMCHECK_LLM_CONTRADICTION", ""
     ).strip().lower() in ("1", "true", "yes", "on")
+    try:
+        budget = _self_check_budget(budget_s)
+    except ValueError as exc:
+        return json.dumps({"error": str(exc)})
     requested = {c.strip().lower() for c in (checks or "").split(",") if c.strip()}
     if not requested:
         requested = {"provenance", "contradiction"}
@@ -6477,16 +6539,38 @@ def memory_self_check(
     else:
         targets = []
 
+    from memcheck.budget import BudgetExhausted, Deadline
+
+    deadline = Deadline(budget, clock=_self_check_clock) if budget else None
+    started = _self_check_clock()
+    use_llm = llm_verify and "contradiction" in requested
+    cache = _memcheck_cache() if use_llm else None
     qdrant_available = _get_qdrant()[0] is not None
     all_verdicts: list = []
     all_candidates: list[dict] = []
     per_investigation: list[dict] = []
     skipped_investigations: list[dict] = []
+    unchecked_investigations: list[dict] = []
     degraded_checks: list[str] = []
 
     for inv_id in targets:
+        if deadline is not None and deadline.expired():
+            unchecked_investigations.append({
+                "investigation_id": inv_id,
+                "reason": "budget exhausted before the check started",
+            })
+            continue
         try:
-            computed = _compute_self_check(inv_id, llm_verify=llm_verify)
+            computed = _compute_self_check(inv_id, llm_verify=use_llm,
+                                           deadline=deadline, cache=cache)
+        except BudgetExhausted as exc:
+            what = ("judged {} of {} pairs" if exc.stage == "judge"
+                    else "embedded {} of {} findings").format(exc.done, exc.total)
+            unchecked_investigations.append({
+                "investigation_id": inv_id,
+                "reason": f"budget exhausted during llm_verify: {what}",
+            })
+            continue
         except Exception as exc:
             if investigation_id is not None:
                 raise
@@ -6538,8 +6622,12 @@ def memory_self_check(
             entry["audit_lane"] = lane
         per_investigation.append(entry)
 
+    if cache is not None:
+        cache.close()
+    elapsed = _self_check_clock() - started
     recorded = False
-    if record and qdrant_available:
+    if record and qdrant_available and all_verdicts:
+        # Only fully checked investigations contributed verdicts; unchecked ones record nothing.
         recorded = _record_verdicts(all_verdicts)
 
     result = {
@@ -6565,7 +6653,24 @@ def memory_self_check(
         # A crashed check reports zero verdicts; degraded says those zeros are not clean.
         "degraded": bool(degraded_checks),
         "degraded_checks": degraded_checks,
+        # partial: the budget ran out; counts cover the checked investigations only.
+        "partial": bool(unchecked_investigations),
+        "budget": {
+            "budget_s": budget,
+            "elapsed_s": round(elapsed, 1),
+            "investigations_total": len(targets) - len(skipped_investigations),
+            "investigations_checked": len(per_investigation),
+            "investigations_unchecked": len(unchecked_investigations),
+        },
+        "unchecked_investigations": unchecked_investigations,
     }
+    if unchecked_investigations:
+        result["advisory"] += (
+            f" PARTIAL: the {budget:g} s budget ran out; "
+            f"{len(unchecked_investigations)} investigation(s) were not checked and "
+            "their absence from the counts is not a clean result. Re-run to continue: "
+            "cached embeddings and judge replies carry the finished work forward."
+        )
     if llm_verify:
         result["llm_verify_applied"] = not any(":llm_verify:" in d for d in degraded_checks)
     if investigation_id is not None:
