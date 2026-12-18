@@ -12,6 +12,8 @@ And 43,711 eligible findings were missing from the index, so the next
 """
 import importlib.util
 import json
+import os
+import time
 import pathlib
 import sys
 import types
@@ -122,6 +124,8 @@ def live_like(monkeypatch, tmp_path):
         with open(d / "findings.jsonl", "w") as fh:
             for r in rows:
                 fh.write(json.dumps({"investigation_id": "inv", **r}) + "\n")
+        settled = time.time_ns() - 60 * 10**9  # out of the racy window: no settle wait
+        os.utime(d / "findings.jsonl", ns=(settled, settled))
         monkeypatch.setattr(groom, "MEMORY_DIR", tmp_path)
         return tmp_path
     return corpus
@@ -306,11 +310,12 @@ def test_with_only_indexable_ids_nothing_is_listed_unindexable(live_like):
 
 
 def test_a_dry_run_reports_unindexable_ids_apart_from_missing(live_like):
-    live_like([{"id": A, "text": "alpha"}, {"id": "17", "text": "uint id"},
-               {"id": "not-a-uuid", "text": "beta"}])
+    # A digit-string id is unindexable too: Qdrant takes ints, not "17".
+    live_like([{"id": A, "text": "alpha"}, {"id": B.upper(), "text": "upper-case uuid"},
+               {"id": "17", "text": "digit string"}, {"id": "not-a-uuid", "text": "beta"}])
     report = groom.pass_index()
     assert (report["missing"], report["would_apply"], report["coverage"]) == (2, 2, 0.0)
-    assert (report["unindexable"], report["unindexable_ids"]) == (1, ["not-a-uuid"])
+    assert (report["unindexable"], report["unindexable_ids"]) == (2, ["17", "not-a-uuid"])
 
 
 def test_the_unindexable_list_is_capped_but_the_count_is_not(live_like, monkeypatch):
@@ -318,3 +323,230 @@ def test_the_unindexable_list_is_capped_but_the_count_is_not(live_like, monkeypa
     live_like([{"id": f"bad-{i}", "text": f"t{i}"} for i in range(3)])
     report = groom.pass_index()
     assert (report["unindexable"], report["unindexable_ids"]) == (3, ["bad-0", "bad-1"])
+
+
+# --- review of #568: point-id rule, id normalisation, --limit, order, lock spans ----
+
+@pytest.mark.parametrize("pid", [
+    "00000000-0000-4000-8000-000000000001",
+    "00000000-0000-4000-8000-00000000000A".upper(),
+    "{00000000-0000-4000-8000-000000000001}",
+    "urn:uuid:00000000-0000-4000-8000-000000000001",
+    "00000000000040008000000000000001",
+    0,
+    2**64 - 1,
+])
+def test_valid_point_id_accepts_what_qdrant_takes(pid):
+    assert qdrant_ops._valid_point_id(pid) is True
+
+
+@pytest.mark.parametrize("pid", [
+    "123",            # _qdrant_upsert sends str ids; Qdrant rejects a digit string
+    "\u0661\u0662",   # Arabic-Indic digits pass str.isdigit()
+    "\u00b2",         # superscript two passes str.isdigit()
+    "browser-analysis-icepick-20261029",
+    "",
+    -1,
+    2**64,
+    True,
+    None,
+    1.0,
+])
+def test_valid_point_id_rejects_what_qdrant_rejects(pid):
+    assert qdrant_ops._valid_point_id(pid) is False
+
+
+def test_an_upper_case_uuid_on_disk_matches_its_canonical_point(live_like):
+    live_like([{"id": A.upper(), "text": "alpha"}, {"id": "{" + B + "}", "text": "beta"}])
+    _RecordingClient.seed_points = [A, B]  # scroll returns the canonical form
+    report = groom.pass_index()
+    assert (report["missing"], report["indexed_eligible"], report["foreign_points"]) == (0, 2, 0)
+
+
+def test_a_differently_cased_uuid_that_is_not_indexed_stays_missing(live_like):
+    live_like([{"id": A.upper(), "text": "alpha"}, {"id": "{" + B + "}", "text": "beta"}])
+    _RecordingClient.seed_points = [A, X1]
+    report = groom.pass_index()
+    assert (report["missing"], report["indexed_eligible"], report["foreign_points"]) == (1, 1, 1)
+    assert report["sample_missing"] == ["{" + B + "}"]
+
+
+@pytest.mark.parametrize("bad", [0, -5])
+def test_a_non_positive_limit_is_rejected(live_like, bad):
+    live_like(_rows(3))
+    with pytest.raises(ValueError, match=r"--limit must be a positive integer, got " + str(bad)):
+        groom.pass_index(apply=True, limit=bad)
+    assert _RecordingClient.instances == []
+
+
+def test_a_non_positive_limit_is_rejected_on_the_command_line(live_like, monkeypatch, capsys):
+    monkeypatch.setattr(groom, "load_env", lambda: {})
+    live_like(_rows(3))
+    with pytest.raises(SystemExit) as exc:
+        groom.main(["index", "--apply", "--limit", "-5"])
+    assert exc.value.code == 2
+    assert "--limit must be a positive integer, got -5" in capsys.readouterr().err
+    assert _RecordingClient.instances == []
+
+
+def test_a_positive_limit_twin_applies_that_many(live_like, monkeypatch, capsys):
+    monkeypatch.setattr(groom, "load_env", lambda: {})
+    live_like(_rows(3))
+    assert groom.main(["index", "--apply", "--limit", "1", "--json"]) == 0
+    [report] = json.loads(capsys.readouterr().out)
+    assert (report["applied"], report["cap"], report["backlog"]) == (1, 1, 2)
+
+
+def test_dry_run_samples_missing_newest_first(live_like):
+    live_like(_rows(7))
+    report = groom.pass_index()
+    assert report["sample_missing"] == [_uid(6), _uid(5), _uid(4), _uid(3), _uid(2)]
+
+
+def test_dry_run_samples_untimestamped_findings_in_file_order(live_like):
+    live_like([{"id": _uid(i), "text": f"t{i}"} for i in range(3)])
+    report = groom.pass_index()
+    assert report["sample_missing"] == [_uid(0), _uid(1), _uid(2)]
+
+
+def test_the_summary_line_names_unindexable_beside_coverage(live_like, monkeypatch, capsys):
+    monkeypatch.setattr(groom, "load_env", lambda: {})
+    live_like([{"id": A, "text": "alpha"}, {"id": "bad-id", "text": "beta"}])
+    groom.main(["index"])
+    line = capsys.readouterr().out.strip()
+    assert " unindexable=1 " in line and " coverage=0.0 " in line
+
+
+def test_the_summary_line_twin_shows_zero_unindexable(live_like, monkeypatch, capsys):
+    monkeypatch.setattr(groom, "load_env", lambda: {})
+    live_like([{"id": A, "text": "alpha"}])
+    groom.main(["index"])
+    line = capsys.readouterr().out.strip()
+    assert " unindexable=0 " in line and " coverage=0.0 " in line
+
+
+# Lock spans. Store calls give up on the investigation lock after 1.5 s, and a log
+# written within the racy window is re-parsed on every lookup, so a check on a
+# just-written investigation must not parse it under the lock.
+
+class _Clock:
+    """groom's clock: sleep advances it, so the racy window passes deterministically."""
+
+    def __init__(self, now_ns):
+        self.now = now_ns
+        self.slept = []
+
+    def time_ns(self):
+        return self.now
+
+    def sleep(self, s):
+        self.slept.append(s)
+        self.now += int(s * 1e9)
+
+
+def _lock_spans(monkeypatch, root):
+    """Record every parse with whether groom holds an investigation lock at that moment."""
+    held = []
+    parses = []
+    real_lock = groom._investigation_lock
+
+    import contextlib
+
+    @contextlib.contextmanager
+    def lock(inv_dir):
+        with real_lock(inv_dir):
+            held.append(inv_dir.name)
+            try:
+                yield
+            finally:
+                held.pop()
+
+    monkeypatch.setattr(groom, "_investigation_lock", lock)
+    for name in ("_parse_findings_file", "_parse_retractions_file"):
+        real = getattr(groom, name)
+
+        def wrapper(path, _real=real):
+            parses.append((path.parent.name, path.name, bool(held)))
+            return _real(path)
+        monkeypatch.setattr(groom, name, wrapper)
+    return parses
+
+
+def _write_inv(root, name, rows, mtime_ns):
+    d = root / name
+    d.mkdir(parents=True, exist_ok=True)
+    with open(d / "findings.jsonl", "w") as fh:
+        for r in rows:
+            fh.write(json.dumps({"investigation_id": name, **r}) + "\n")
+    os.utime(d / "findings.jsonl", ns=(mtime_ns, mtime_ns))
+
+
+def test_a_just_written_investigation_is_never_parsed_under_the_lock(live_like, monkeypatch, tmp_path):
+    live_like([])
+    clock = _Clock(time.time_ns())
+    monkeypatch.setattr(groom, "time", clock)
+    _write_inv(tmp_path, "inv", [{"id": _uid(i), "text": f"t{i}", "created_at_ts": i} for i in range(3)],
+               clock.now)  # written "now": racy for the whole window
+    parses = _lock_spans(monkeypatch, tmp_path)
+    report = groom.pass_index(apply=True)
+    assert (report["applied"], report["failed"]) == (3, 0)
+    assert [p for p in parses if p[2]] == []
+    assert clock.slept == [(groom._RACY_WINDOW_NS + 1) / 1e9]
+
+
+def test_a_write_between_refresh_and_lock_costs_exactly_one_locked_parse(live_like, monkeypatch, tmp_path):
+    # Twin: the recorder does see a parse under the lock when one happens.
+    live_like([])
+    clock = _Clock(time.time_ns())
+    monkeypatch.setattr(groom, "time", clock)
+    _write_inv(tmp_path, "inv", [{"id": A, "text": "alpha"}], clock.now - 60 * 10**9)  # settled
+    parses = _lock_spans(monkeypatch, tmp_path)
+    real_lock = groom._investigation_lock
+    import contextlib
+    landed = []
+
+    @contextlib.contextmanager
+    def writer_then_lock(inv_dir):
+        if not landed:  # a store lands just before the first locked check
+            landed.append(1)
+            with open(inv_dir / "findings.jsonl", "a") as fh:
+                fh.write(json.dumps({"id": B, "text": "stored now"}) + "\n")
+            os.utime(inv_dir / "findings.jsonl", ns=(clock.now, clock.now))
+        with real_lock(inv_dir):
+            yield
+
+    monkeypatch.setattr(groom, "_investigation_lock", writer_then_lock)
+    report = groom.pass_index(apply=True)
+    assert (report["applied"], report["failed"]) == (1, 0)
+    assert [p for p in parses if p[2]] == [("inv", "findings.jsonl", True)]
+
+
+def test_a_racy_investigation_is_requeued_behind_settled_ones(live_like, monkeypatch, tmp_path):
+    live_like([])
+    clock = _Clock(time.time_ns())
+    monkeypatch.setattr(groom, "time", clock)
+    _write_inv(tmp_path, "busy", [{"id": A, "text": "newest, just written", "created_at_ts": 20}], clock.now)
+    _write_inv(tmp_path, "quiet", [{"id": B, "text": "older, settled", "created_at_ts": 10}],
+               clock.now - 60 * 10**9)
+    upserted = []
+    real = qdrant_ops._qdrant_upsert
+    monkeypatch.setattr(qdrant_ops, "_qdrant_upsert",
+                        lambda pid, text, payload: upserted.append(pid) or real(pid, text, payload))
+    report = groom.pass_index(apply=True)
+    assert upserted == [B, A]
+    assert report["applied"] == 2
+
+
+def test_with_nothing_racy_the_batch_keeps_newest_first(live_like, monkeypatch, tmp_path):
+    live_like([])
+    clock = _Clock(time.time_ns())
+    monkeypatch.setattr(groom, "time", clock)
+    _write_inv(tmp_path, "busy", [{"id": A, "text": "newest", "created_at_ts": 20}], clock.now - 60 * 10**9)
+    _write_inv(tmp_path, "quiet", [{"id": B, "text": "older", "created_at_ts": 10}], clock.now - 60 * 10**9)
+    upserted = []
+    real = qdrant_ops._qdrant_upsert
+    monkeypatch.setattr(qdrant_ops, "_qdrant_upsert",
+                        lambda pid, text, payload: upserted.append(pid) or real(pid, text, payload))
+    groom.pass_index(apply=True)
+    assert upserted == [A, B]
+    assert clock.slept == []

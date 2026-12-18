@@ -330,6 +330,20 @@ class _StateCache:
         self._files[path] = (key, value, racy)
         return value
 
+    def pending_ns(self, inv_dir: Path) -> int:
+        """Nanoseconds until this investigation's cached logs leave the racy window; 0 if settled.
+
+        Reads only the cache, so it costs no stat and no parse.
+        """
+        now_ns = time.time_ns()
+        out = 0
+        for name in ("findings.jsonl", "retractions.jsonl"):
+            hit = self._files.get(inv_dir / name)
+            if hit is not None and hit[2] and hit[0] is not None:
+                # +1: `_get` counts mtime == now - window as still racy.
+                out = max(out, hit[0][1] + _RACY_WINDOW_NS - now_ns + 1)
+        return out
+
     def findings(self, inv_dir: Path) -> dict:
         return self._get(inv_dir / "findings.jsonl", _parse_findings_file)
 
@@ -359,6 +373,42 @@ def _investigation_lock(inv_dir: Path):
     import inv_store
     return inv_store._locked_file(inv_dir / ".lock", "a+", exclusive=True,
                                   timeout_s=_INDEX_LOCK_TIMEOUT_S)
+
+
+# A finding whose investigation is racy at its locked check goes to the back of the
+# batch this many times before the pass waits the window out instead.
+_MAX_DEFERS = 3
+# Wait-then-refresh rounds before a locked check proceeds on a log still being written.
+_SETTLE_ROUNDS = 3
+
+
+def _settle(cache: "_StateCache", inv_dir: Path) -> None:
+    """Refresh the investigation's logs unlocked until they are out of the racy window.
+
+    A racy log is re-parsed on every lookup, including the one under the lock, and
+    store calls give up on that lock after 1.5 s. Waiting the window out here keeps
+    the locked lookup to two stats; only a write landing between this refresh and
+    the lock costs a parse under it (one per changed log). Bounded: a log written
+    continuously stops being waited for after `_SETTLE_ROUNDS`.
+    """
+    for _ in range(_SETTLE_ROUNDS):
+        cache.findings(inv_dir)
+        cache.retractions(inv_dir)
+        wait = cache.pending_ns(inv_dir)
+        if wait <= 0:
+            return
+        time.sleep(wait / 1e9)
+    cache.findings(inv_dir)
+    cache.retractions(inv_dir)
+
+
+def _canonical_id(fid: str) -> str:
+    """The form Qdrant returns a UUID point id in (lower-case, hyphenated); other ids unchanged."""
+    import uuid
+    try:
+        return str(uuid.UUID(fid))
+    except (ValueError, TypeError, AttributeError):
+        return fid
 
 
 def _created_ts(raw) -> float:
@@ -391,6 +441,8 @@ def pass_index(apply: bool = False, limit: Optional[int] = None, **_) -> dict:
     the locked spans are two stats when the logs did not change (`_StateCache`):
     store calls give up on that lock after 1.5 s.
     """
+    if limit is not None and limit <= 0:
+        raise ValueError(f"--limit must be a positive integer, got {limit}")
     cache = _StateCache()
     on_disk = {}
     where = {}
@@ -445,9 +497,11 @@ def pass_index(apply: bool = False, limit: Optional[int] = None, **_) -> dict:
     # `_qdrant_upsert` stores the finding id verbatim as the point id. An id Qdrant
     # cannot take (not a UUID or unsigned int) can never be indexed: it is listed as
     # `unindexable` and skipped, not retried and failed on every run.
+    # Scroll returns a UUID id canonical; an upper-case, braced or urn id on disk
+    # names the same point.
     missing, unindexable = [], []
     for fid, f in eligible.items():
-        if fid in indexed:
+        if _canonical_id(fid) in indexed:
             continue
         (missing if qdrant_ops._valid_point_id(fid) else unindexable).append(f)
     report["unindexable"] = len(unindexable)
@@ -458,10 +512,14 @@ def pass_index(apply: bool = False, limit: Optional[int] = None, **_) -> dict:
     report["indexed"] = len(indexed)
     indexable = len(eligible) - len(unindexable)
     report["indexed_eligible"] = indexable - len(missing)
-    report["foreign_points"] = len(indexed - set(on_disk))
+    report["foreign_points"] = len(indexed - {_canonical_id(fid) for fid in on_disk})
     report["missing"] = len(missing)
     report["coverage"] = round(1.0 - len(missing) / max(indexable, 1), 4)
 
+    # Newest first: a capped run restores what was lost recently before old backlog.
+    # The sort is stable, so findings without a timestamp keep their file order. A
+    # dry run samples in the same order, so it shows what --apply would do first.
+    missing.sort(key=lambda f: -_created_ts(f.get("created_at_ts")))
     cap = limit or INDEX_MAX_PER_RUN
     report["cap"] = cap
     if not apply:
@@ -469,9 +527,6 @@ def pass_index(apply: bool = False, limit: Optional[int] = None, **_) -> dict:
         report["sample_missing"] = [f.get("id") for f in missing[:5]]
         return report
 
-    # Newest first: a capped run restores what was lost recently before old backlog.
-    # The sort is stable, so findings without a timestamp keep their file order.
-    missing.sort(key=lambda f: -_created_ts(f.get("created_at_ts")))
     batch = missing[:cap]
     report["backlog"] = len(missing) - len(batch)
     if report["backlog"]:
@@ -484,15 +539,22 @@ def pass_index(apply: bool = False, limit: Optional[int] = None, **_) -> dict:
     report["flagged_now_retracted"] = 0
 
     def check(inv_dir, fid):
-        cache.findings(inv_dir)            # any re-parse happens here, unlocked
-        cache.retractions(inv_dir)
+        _settle(cache, inv_dir)            # any re-parse happens here, unlocked
         with _investigation_lock(inv_dir):
             # Two stats when nothing changed since the line above.
             return cache.state(inv_dir, fid)
 
-    for finding in batch:
+    # Newest-first concentrates the batch on investigations still being written.
+    # One whose logs are racy goes to the back (no parse spent on it) so settled
+    # ones proceed; after _MAX_DEFERS, or when nothing else is left, _settle waits.
+    queue = collections.deque((f, 0) for f in batch)
+    while queue:
+        finding, defers = queue.popleft()
         fid = str(finding["id"])
         inv_dir = where[fid]
+        if defers < _MAX_DEFERS and queue and cache.pending_ns(inv_dir) > 0:
+            queue.append((finding, defers + 1))
+            continue
         try:
             state, row, _ts = check(inv_dir, fid)
         except (inv_store.StoreBusyError, OSError) as exc:
@@ -516,8 +578,7 @@ def pass_index(apply: bool = False, limit: Optional[int] = None, **_) -> dict:
             report["failed"] += 1
             continue
         try:
-            cache.findings(inv_dir)
-            cache.retractions(inv_dir)
+            _settle(cache, inv_dir)
             with _investigation_lock(inv_dir):
                 state, _row, ts = cache.state(inv_dir, fid)
                 if state == "retracted":
@@ -1412,13 +1473,24 @@ PASSES = {
 }
 
 
+def _positive_int(raw: str) -> int:
+    """argparse type for --limit: 0 or a negative would bypass or zero every per-run cap."""
+    try:
+        value = int(raw)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"--limit must be a positive integer, got {raw!r}")
+    if value <= 0:
+        raise argparse.ArgumentTypeError(f"--limit must be a positive integer, got {value}")
+    return value
+
+
 def main(argv: Optional[list] = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("passes", nargs="*", default=["all"],
                     help=f"one or more of: {', '.join(PASSES)}, all")
     ap.add_argument("--apply", action="store_true",
                     help="promote results for passes that allow it (index only)")
-    ap.add_argument("--limit", type=int, default=None)
+    ap.add_argument("--limit", type=_positive_int, default=None)
     ap.add_argument("--json", action="store_true")
     ap.add_argument("--no-rerank", action="store_true",
                     help="recall: probe the bi-encoder stage alone, without the cross-encoder")

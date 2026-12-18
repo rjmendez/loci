@@ -1248,7 +1248,11 @@ def test_index_failed_upsert_is_not_rolled_back(monkeypatch, tmp_path):
 def test_index_sees_a_same_size_rewrite_within_one_timestamp_tick(monkeypatch, tmp_path):
     # warm -> cold keeps the size; rewritten in place the inode stays, and on a
     # coarse clock the mtime can too. A log written moments before it was parsed
-    # is not trusted from the cache.
+    # is not trusted from the cache. The pass now waits such a log out of the racy
+    # window before its locked check, so the same-tick rewrite lands inside that
+    # wait (groom's clock is faked so the wait is deterministic and instant); a
+    # rewrite after the wait gets a later mtime, which changes the key.
+    import time as _time
     root = _corpus(tmp_path, {"inv": [
         {"id": "demoted", "text": "demoted in place", "tier": "warm"},
         {"id": "stays-warm", "text": "warm twin", "tier": "warm"},
@@ -1258,21 +1262,30 @@ def test_index_sees_a_same_size_rewrite_within_one_timestamp_tick(monkeypatch, t
     index = _Index([])
     keys = []
 
-    def upsert(pid, text, payload):
-        if pid == "demoted":
-            before = os.stat(path)
-            path.write_text(path.read_text().replace('"tier": "warm"}', '"tier": "cold"}', 1))
-            os.utime(path, ns=(before.st_atime_ns, before.st_mtime_ns))
-            after = os.stat(path)
-            keys.append(((before.st_ino, before.st_mtime_ns, before.st_size),
-                         (after.st_ino, after.st_mtime_ns, after.st_size)))
-        index.points.add(pid)
-        return True
+    class _Clock:
+        def __init__(self):
+            self.now = _time.time_ns()
 
-    _index_ops(monkeypatch, index, upsert)
+        def time_ns(self):
+            return self.now
+
+        def sleep(self, s):
+            if not keys:  # the rewrite, in the same timestamp tick as the parse
+                before = os.stat(path)
+                path.write_text(path.read_text().replace('"tier": "warm"}', '"tier": "cold"}', 1))
+                os.utime(path, ns=(before.st_atime_ns, before.st_mtime_ns))
+                after = os.stat(path)
+                keys.append(((before.st_ino, before.st_mtime_ns, before.st_size),
+                             (after.st_ino, after.st_mtime_ns, after.st_size)))
+            self.now += int(s * 1e9)
+
+    monkeypatch.setattr(groom, "time", _Clock())
+    upserts = []
+    _index_ops(monkeypatch, index, lambda pid, text, payload: upserts.append(pid)
+               or index.points.add(pid) or True)
     report = groom.pass_index(apply=True)
 
     assert len(keys) == 1 and keys[0][0] == keys[0][1]  # the file key did not change
-    assert index.deletes == [("loci_memory", ["demoted"])]
+    assert upserts == ["stays-warm"]
     assert index.points == {"stays-warm"}
-    assert (report["applied"], report["rolled_back_now_cold"], report["failed"]) == (1, 1, 0)
+    assert (report["applied"], report["skipped_now_cold"], report["failed"]) == (1, 1, 0)

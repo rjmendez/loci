@@ -675,21 +675,22 @@ def _embed_uncached(text: str) -> list[float] | None:
 
 
 def _valid_point_id(point_id) -> bool:
-    """True if Qdrant can take ``point_id`` as a point id: an unsigned int or a UUID.
+    """True if Qdrant takes ``point_id`` as a point id: an int in [0, 2**64) or a UUID.
 
-    Anything else is rejected by the server on upsert, so a finding carrying such an
-    id can never be indexed under it.
+    A str must be a UUID (hyphenated, simple, braced or urn form): ``_qdrant_upsert``
+    sends str ids, and Qdrant rejects a digit string such as "123" as a point id.
+    Anything else is rejected on upsert, so a finding carrying such an id can never
+    be indexed under it.
     """
     import uuid
     if isinstance(point_id, bool):
         return False
     if isinstance(point_id, int):
-        return point_id >= 0
-    text = str(point_id)
-    if text.isdigit():
-        return True
+        return 0 <= point_id < 2**64
+    if not isinstance(point_id, str):
+        return False
     try:
-        uuid.UUID(text)
+        uuid.UUID(point_id)
     except ValueError:
         return False
     return True

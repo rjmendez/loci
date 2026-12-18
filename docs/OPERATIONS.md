@@ -852,6 +852,16 @@ owns (other hosts' investigations).
 A finding whose id Qdrant cannot take as a point id (not a UUID or unsigned
 int) can never be indexed: it is counted as `unindexable`, listed in
 `unindexable_ids` (first 20) and skipped, and does not make the run degraded.
+Only UUID strings (any form Qdrant parses; compared in canonical lower-case
+form) and ints in [0, 2**64) are point ids; a digit string such as `"123"` is
+not. `--limit` must be a positive integer. A dry run's `sample_missing` is in
+the order `--apply` takes them, newest first.
+
+Lock spans: a finding whose investigation logs were written within the racy
+window (2 s) goes to the back of the batch (up to 3 times) so settled
+investigations proceed; otherwise the pass waits the window out, unlocked,
+before its locked check. The locked lookup is then two stats, and only a write
+landing between that refresh and the lock costs a parse under it.
 
 `--apply` embeds at most `cap` findings per run (`LOCI_GROOM_INDEX_MAX`, default
 2000, or `--limit`), newest `created_at_ts` first, reports `backlog` (missing
