@@ -16,9 +16,11 @@ maintenance runs once per call, not once per pass. Each pass claims the oldest
 ``cap`` rows per session, so every summary holds at most ``cap`` source ids;
 the library records them (``summary_of``) per summary.
 
-A session whose later-pass sleep raises is recorded in ``error_details`` (as
-the library's ``sleep_all_sessions`` records its own) and dropped from the
-retry set; the other sessions go on and pass 1's writes are still reported. A
+A session whose sleep raises -- in pass 1 (the library's own
+``error_details``) or a later per-session pass -- ends the run as
+``stopped: session_errors`` unless a later pass slept it successfully; a later
+pass's failure is recorded in ``error_details`` (as the library records its
+own) and dropped from the retry set; the other sessions go on and pass 1's writes are still reported. A
 pass that claims nothing for a session ends that session's backlog, even when
 the library's eligible count says rows are left (superseded rows are counted
 there but never claimed by ``sleep()``).
@@ -206,20 +208,26 @@ def _real_run(m: Any, cap: int, session_sleep: Optional[Callable], passes_limit:
     t0 = clock()
     passes: list[dict] = []
     pending: dict[str, int] = {}
-    failed: dict[str, int] = {}     # sessions whose later-pass sleep raised: not retried
+    # Sessions whose sleep raised in any pass (the library's own error_details in
+    # a full pass, ours in a per-session pass), with their last known backlog
+    # (0 when unknown, e.g. a pass-1 failure). A later successful result for the
+    # session (a full pass retries every session) clears it.
+    failed: dict[str, int] = {}
     exact: set[str] = set()
     stopped = "drained"
     while True:
         if passes and session_sleep is not None:
             r = _session_pass(session_sleep, pending)
-            for e in r["error_details"]:
-                failed[e["session_id"]] = pending.get(e["session_id"], 0)
         else:
             r = dict(m.sleep_all_sessions(dry_run=False))
         passes.append(r)
+        for e in r.get("error_details") or []:
+            sid = str(e.get("session_id") or "default")
+            failed[sid] = pending.get(sid, 0)
         new_pending: dict[str, int] = {}
         for sr in r.get("session_results") or []:
             sid = str(sr.get("session_id") or "default")
+            failed.pop(sid, None)
             done = _items(sr)
             if sr.get("eligible") is not None:
                 left = int(sr["eligible"]) - done

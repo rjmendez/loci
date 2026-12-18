@@ -612,3 +612,91 @@ def test_time_budget_one_tick_above_the_elapsed_time_runs_another_pass():
     assert len(m.written) == 3
     assert out["summary_cap"]["passes"] == 3
     assert out["summary_cap"]["backlog_remaining"] == 571
+
+
+# ── review fixes 3: pass-1 failures, the no-eligible fallback ───────────────
+
+def test_a_session_failing_in_pass_1_is_not_reported_as_drained():
+    """The library's sleep_all_sessions caught a failure for 'sess-2' in pass 1
+    (error_details, no session result). The run used to end 'drained'."""
+    beam = FakeBeamModule()
+    rows = _rows(150)
+    m = PerSessionFake(rows, beam, errors_on_pass={1: [{"session_id": "sess-2",
+                                                        "error": "OperationalError('locked')"}]})
+    out = _run_ps(m, beam, max_passes=50)
+    assert out["items_consolidated"] == 150
+    assert out["error_details"] == [{"session_id": "sess-2",
+                                     "error": "OperationalError('locked')", "pass": 1}]
+    assert out["summary_cap"] == {"max_items_per_summary": 100, "applied": True,
+                                  "mode": "batched_passes", "passes": 2,
+                                  "backlog_remaining": 0, "stopped": "session_errors"}
+
+
+def test_without_a_pass_1_failure_the_same_run_drains():
+    """Twin: no error_details."""
+    beam = FakeBeamModule()
+    m = PerSessionFake(_rows(150), beam)
+    out = _run_ps(m, beam, max_passes=50)
+    assert out["items_consolidated"] == 150
+    assert out["errors"] == 0
+    assert out["summary_cap"]["stopped"] == "drained"
+
+
+def test_a_full_pass_that_later_sleeps_the_failed_session_clears_the_failure():
+    """Without a per-session sleeper every pass is the library's full pass, which
+    retries every session: 'default' fails in pass 1 while 'sess-2' keeps the
+    run going, pass 2 sleeps both, so the failure does not end the run."""
+    beam = FakeBeamModule()
+
+    class FlakyFull(FakeMnemosyne):
+        def sleep_all_sessions(self, dry_run=False):
+            if self.calls:
+                return super().sleep_all_sessions(dry_run)
+            every = self.rows                       # pass 1: 'default' raises
+            self.rows = [r for r in every if r[3] != "default"]
+            try:
+                r = super().sleep_all_sessions(dry_run)
+            finally:
+                self.rows = every
+            r["error_details"] = [{"session_id": "default", "error": "boom"}]
+            r["errors"] = 1
+            return r
+
+    m = FlakyFull(_rows(50) + _rows(150, session="sess-2", start=500), beam)
+    out = _run(m, beam, dry_run=False, cap=100)
+    assert len(m.calls) == 2
+    assert out["items_consolidated"] == 200
+    assert out["errors"] == 1
+    assert out["summary_cap"]["stopped"] == "drained"
+
+
+class NoEligibleFake(FakeMnemosyne):
+    """A library that reports no per-session ``eligible`` count."""
+
+    def sleep_all_sessions(self, dry_run=False):
+        r = super().sleep_all_sessions(dry_run)
+        for sr in r["session_results"]:
+            del sr["eligible"]
+        return r
+
+
+def test_a_full_batch_without_an_eligible_count_means_maybe_more():
+    """200 rows, cap 100, no eligible count: a pass that claims exactly the cap
+    (done >= cap) runs another; the third claims nothing and ends the run."""
+    beam = FakeBeamModule()
+    m = NoEligibleFake(_rows(200), beam)
+    out = _run(m, beam, dry_run=False, cap=100)
+    assert [len(ids) for _, _, ids in m.written] == [100, 100]
+    assert len(m.calls) == 3
+    assert out["summary_cap"]["stopped"] == "drained"
+    assert out["items_consolidated"] == 200
+
+
+def test_a_short_batch_without_an_eligible_count_ends_the_run():
+    """Twin: 150 rows, the second pass claims 50 (< cap) and the run stops."""
+    beam = FakeBeamModule()
+    m = NoEligibleFake(_rows(150), beam)
+    out = _run(m, beam, dry_run=False, cap=100)
+    assert [len(ids) for _, _, ids in m.written] == [100, 50]
+    assert len(m.calls) == 2
+    assert out["items_consolidated"] == 150
