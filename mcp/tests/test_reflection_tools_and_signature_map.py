@@ -186,13 +186,21 @@ class TestSignatureMapKeepsNewPatterns(unittest.TestCase):
         self.assertEqual(after["sig 400"], 2)
 
     def test_a_suppressed_resighting_refreshes_recency(self):
-        # All tied at 3: the oldest goes, unless it was seen again this tick.
+        # All tied at 3: the oldest goes, unless it was seen again in an earlier tick.
         before = {f"sig {i:03d}": 3 for i in range(self.LIMIT)}
-        after = self.tick(before, {"sig 000": 4, "brand new failure": 1})
+        middle = self.tick(before, {"sig 000": 4})
+        self.assertEqual(middle["sig 000"], 3)
+        after = self.tick(middle, {"brand new failure": 1})
         self.assertEqual(len(after), self.LIMIT)
         self.assertEqual(after["brand new failure"], 1)
-        self.assertEqual(after["sig 000"], 3)
         self.assertEqual(set(before) - set(after), {"sig 001"})
+
+    def test_without_a_resighting_the_oldest_goes(self):
+        """Twin: same map, no earlier sighting of "sig 000"."""
+        before = {f"sig {i:03d}": 3 for i in range(self.LIMIT)}
+        middle = self.tick(before, {"sig 250": 4})
+        after = self.tick(middle, {"brand new failure": 1})
+        self.assertEqual(set(before) - set(after), {"sig 000"})
 
     def test_several_new_patterns_are_all_kept_within_the_bound(self):
         before = self.full_map()

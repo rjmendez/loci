@@ -186,6 +186,11 @@ class TestHarnessContextIsNotScanned(_Scan):
         self.assertEqual((out["errors"], out["warnings"]), ({}, {}))
         self.assertEqual(out["events"].get("api-request-blob"), 3)
 
+    def test_a_replayed_assistant_turn_is_not_counted_twice(self):
+        text = "WARNING: disk nearly full on /var"
+        out = self.scan(_text_event("assistant", text), self._replay("assistant", text))
+        self.assertEqual(out["warnings"], {"warning: disk nearly full on /var": 1})
+
     def test_the_same_notice_written_by_the_model_is_scanned(self):
         """Positive twin: identical text, now in the model's own output."""
         out = self.scan(_text_event("assistant", self.MCP_NOTICE))
