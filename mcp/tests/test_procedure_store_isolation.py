@@ -13,6 +13,7 @@ negative has a positive twin proving the guard can fire.
 """
 import asyncio
 import json
+import select
 import socket
 import sys
 import threading
@@ -96,9 +97,21 @@ def listener():
         socks.append(s)
         return s.getsockname()[1]
 
+    make.sockets = socks
     yield make
     for s in socks:
         s.close()
+
+
+def _accept_pending(sock, wait=0.5):
+    """Accept whatever connection has reached `sock`'s backlog. select() waits
+    up to `wait` s so a ConnectEx still in flight has time to land; the
+    non-blocking accept() then raises BlockingIOError when nothing arrived."""
+    select.select([sock], [], [], wait)
+    sock.setblocking(False)
+    conn, peer = sock.accept()
+    conn.close()
+    return peer[:2]
 
 
 def test_a_connect_to_the_live_qdrant_endpoint_is_refused_and_recorded(listener, monkeypatch):
@@ -316,9 +329,10 @@ def _new_loop():
 
 async def _open(port):
     reader, writer = await asyncio.open_connection("127.0.0.1", port)
-    peer = writer.get_extra_info("peername")[:2]
+    assert writer.get_extra_info("peername")[:2] == ("127.0.0.1", port)
+    local = writer.get_extra_info("sockname")[:2]
     writer.close()
-    return peer
+    return local
 
 
 def test_an_async_connect_to_the_live_endpoint_is_refused(listener, monkeypatch):
@@ -334,6 +348,9 @@ def test_an_async_connect_to_the_live_endpoint_is_refused(listener, monkeypatch)
         loop.close()
         violations = loci_hermetic.take_violations(start)
     assert violations == [f"socket.connect(('127.0.0.1', {port})) reaches the live Qdrant endpoint"]
+    # The refusal must come before ConnectEx: nothing reached the listener.
+    with pytest.raises(BlockingIOError):
+        _accept_pending(listener.sockets[0])
 
 
 def test_an_async_connect_to_another_port_goes_through(listener, monkeypatch):
@@ -343,10 +360,12 @@ def test_an_async_connect_to_another_port_goes_through(listener, monkeypatch):
     start = loci_hermetic.violation_count()
     loop = _new_loop()
     try:
-        assert loop.run_until_complete(_open(other)) == ("127.0.0.1", other)
+        local = loop.run_until_complete(_open(other))
     finally:
         loop.close()
     assert loci_hermetic.take_violations(start) == []
+    # The connection really reached the other listener, and from this loop's socket.
+    assert _accept_pending(listener.sockets[1]) == local
 
 
 def _refused(host, port) -> bool:
