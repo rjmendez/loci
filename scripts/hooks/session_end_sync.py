@@ -12,7 +12,7 @@ via a lightweight mtime file), exit 0 immediately.
 
 Target latency budget: <500ms (Ollama ~70ms warm + Qdrant ~15ms + overhead).
 """
-import json, sys, os, re, sqlite3, hashlib, datetime, time
+import json, sys, os, math, re, sqlite3, hashlib, datetime, time
 import urllib.request, urllib.error
 
 # Accept the legacy HERMES_* spelling. Deployed copies sit in ~/.claude/hooks
@@ -30,6 +30,9 @@ except Exception:
 
 
 _SURROGATE = re.compile("[\ud800-\udfff]")
+_ESCAPED_SURROGATE = re.compile(r"\\u[dD][89a-fA-F]")
+# Every integer of up to 308 digits is below DBL_MAX (~1.8e308).
+_SAFE_INT_DIGITS = 308
 
 
 def _reject_constant(name):
@@ -38,9 +41,35 @@ def _reject_constant(name):
 
 def _finite_float(text):
     value = float(text)
-    if value in (float("inf"), float("-inf")):
+    if math.isinf(value):
         raise ValueError(f"non-finite number {text}")
     return value
+
+
+def _finite_int(text):
+    value = int(text)
+    if len(text) > _SAFE_INT_DIGITS:
+        # orjson reads an integer past 64 bits as a double; past DBL_MAX it is inf.
+        try:
+            float(value)
+        except OverflowError:
+            raise ValueError(f"non-finite number {text[:20]}...") from None
+    return value
+
+
+def _may_hold_surrogate(text) -> bool:
+    """Cheap pre-screen for the tree walk: only text with an escaped surrogate,
+    or a raw one (never from findings.jsonl, which is decoded with
+    errors="replace"), can parse to a lone surrogate."""
+    if _ESCAPED_SURROGATE.search(text):
+        return True
+    if text.isascii():
+        return False
+    try:
+        text.encode("utf-8")
+    except UnicodeEncodeError:
+        return True
+    return False
 
 
 def _has_lone_surrogate(obj) -> bool:
@@ -58,12 +87,18 @@ def _has_lone_surrogate(obj) -> bool:
     return False
 
 
+# One decoder, built once: json.loads(text, parse_...=) builds a new one per call.
+_STRICT_DECODER = json.JSONDecoder(parse_constant=_reject_constant, parse_float=_finite_float,
+                                   parse_int=_finite_int)
+
+
 def _strict_json_loads(text):
     """json.loads that rejects what orjson rejects and stdlib accepts: NaN,
-    Infinity, -Infinity, floats that overflow to inf, and lone surrogates
-    (a valid escaped pair decodes to one character and is kept)."""
-    obj = json.loads(text, parse_constant=_reject_constant, parse_float=_finite_float)
-    if _has_lone_surrogate(obj):
+    Infinity, -Infinity, floats or integer literals that overflow a double, and
+    lone surrogates (a valid escaped pair decodes to one character and is kept).
+    The surrogate walk runs only on a line whose text could hold one."""
+    obj = _STRICT_DECODER.decode(text)
+    if _may_hold_surrogate(text) and _has_lone_surrogate(obj):
         raise ValueError("lone surrogate in string")
     return obj
 

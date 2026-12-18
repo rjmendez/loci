@@ -65,6 +65,15 @@ FIXTURES = {
     "float_overflow_row": (_dumps(_gap("a", "kept")) + "\n"
                            + '{"id": "b", "text": "big", "record_type": "gap", '
                              '"tags": ["wiring_obligation"], "v": 1e400}\n', 1),
+    "minus_float_overflow_row": (_dumps(_gap("a", "kept")) + "\n"
+                                 + '{"id": "b", "text": "-big", "record_type": "gap", '
+                                   '"tags": ["wiring_obligation"], "v": -1e400}\n', 1),
+    "int_overflow_row": (_dumps(_gap("a", "kept")) + "\n"
+                         + '{"id": "b", "text": "int", "record_type": "gap", '
+                           '"tags": ["wiring_obligation"], "v": 2' + "0" * 308 + '}\n', 1),
+    "max_double_int_row": (_dumps(_gap("a", "kept")) + "\n"
+                           + '{"id": "b", "text": "max", "record_type": "gap", '
+                             '"tags": ["wiring_obligation"], "v": 17976931348623157' + "0" * 292 + '}\n', 2),
     "surrogate_pair_row": (_dumps(_gap("a", "kept")) + "\n"
                            + '{"id": "b", "text": "pair \\ud83d\\ude00", "record_type": "gap", '
                              '"tags": ["wiring_obligation"], "v": 1e300}\n', 2),

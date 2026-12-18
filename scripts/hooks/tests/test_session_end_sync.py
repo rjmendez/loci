@@ -1680,6 +1680,11 @@ ORJSON_REJECTS = {
     "infinity": '{"id": "x", "text": "inf", "record_type": "gap", "tags": ["wiring_obligation"], "v": Infinity}',
     "minus_infinity": '{"id": "x", "text": "-inf", "record_type": "gap", "tags": ["wiring_obligation"], "v": -Infinity}',
     "float_overflow": '{"id": "x", "text": "big", "record_type": "gap", "tags": ["wiring_obligation"], "v": 1e400}',
+    "minus_float_overflow": '{"id": "x", "text": "-big", "record_type": "gap", "tags": ["wiring_obligation"], "v": -1e400}',
+    # orjson reads an integer literal past 64 bits as a double: 2e308 is inf.
+    "int_overflow": '{"id": "x", "text": "int", "record_type": "gap", "tags": ["wiring_obligation"], "v": 2' + "0" * 308 + '}',
+    "minus_int_overflow": '{"id": "x", "text": "-int", "record_type": "gap", "tags": ["wiring_obligation"], "v": -2' + "0" * 308 + '}',
+    "lone_surrogate_upper_escape": '{"id": "x", "text": "upper \\uD800", "record_type": "gap", "tags": ["wiring_obligation"]}',
     "lone_surrogate_value": '{"id": "x", "text": "lone \\ud800", "record_type": "gap", "tags": ["wiring_obligation"]}',
     "lone_surrogate_key": '{"id": "x", "text": "key", "record_type": "gap", "tags": ["wiring_obligation"], "\\udc00": 1}',
     "lone_surrogate_in_list": '{"id": "x", "text": "tag", "record_type": "gap", "tags": ["wiring_obligation", "\\ud83d"]}',
@@ -1699,10 +1704,26 @@ def test_strict_json_loads_rejects_what_orjson_rejects(hook, name):
     ('{"t": "pair \\ud83d\\ude00"}', {"t": "pair \U0001F600"}),
     ('{"\\u00e9": ["\\u2028", "ok"]}', {"\u00e9": ["\u2028", "ok"]}),
     ('[1, "two", null]', [1, "two", None]),
+    ('{"v": 17976931348623157' + "0" * 292 + '}', {"v": 17976931348623157 * 10 ** 292}),
+    ('{"v": -1' + "0" * 308 + '}', {"v": -(10 ** 308)}),
+    ('{"t": "\\uDBFF\\uDFFF"}', {"t": "\U0010ffff"}),
 ])
 def test_strict_json_loads_accepts_finite_numbers_and_paired_surrogates(hook, text, expected):
     """Twin: finite floats, a valid surrogate pair and nested strings parse."""
     assert hook._strict_json_loads(text) == expected
+
+
+def test_strict_json_loads_rejects_a_raw_lone_surrogate(hook):
+    """A str holding an unescaped surrogate (only possible in a caller's str,
+    not in a file decoded with errors="replace") is rejected as orjson does."""
+    with pytest.raises(ValueError, match="lone surrogate"):
+        hook._strict_json_loads('{"t": "raw \ud800", "u": "\u00e9"}')
+
+
+def test_strict_json_loads_accepts_raw_non_bmp_text(hook):
+    """Twin: raw non-ASCII and non-BMP characters parse."""
+    assert hook._strict_json_loads('{"t": "raw \U0001F600", "u": "\u00e9"}') == {
+        "t": "raw \U0001F600", "u": "\u00e9"}
 
 
 @pytest.mark.parametrize("loader", ["default", "stdlib"])
