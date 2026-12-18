@@ -745,7 +745,7 @@ OLLAMA = "http://ollama.invalid:11434"
 FALLBACK_TAG = "gemma-local:4b"
 
 
-def _proxy_alias(monkeypatch, rig, proxy_up):
+def _proxy_alias(monkeypatch, rig, proxy_up, content=CONTRADICT, deployment=None):
     """The local tier is a proxy alias ("fake-judge") with a direct-Ollama fallback; only the transport is faked."""
     sends = []
 
@@ -758,8 +758,9 @@ def _proxy_alias(monkeypatch, rig, proxy_up):
         if base_url == PROXY and not proxy_up:
             raise urllib.error.URLError(ConnectionRefusedError(10061, "refused"))
         rig.now += STEP_S
-        return LiteLLMResponse(model=model, content=CONTRADICT, prompt_tokens=10, completion_tokens=5,
-                               total_tokens=15, latency_ms=1.0, raw={})
+        answered = deployment if (deployment and base_url == PROXY) else model
+        return LiteLLMResponse(model=answered, content=content, prompt_tokens=10, completion_tokens=5,
+                               total_tokens=15, latency_ms=1.0, raw={"model": answered})
     monkeypatch.setattr(mllm, "call_llm", _REAL_CALL_LLM)
     monkeypatch.setattr(llm_gateway, "chat_target", target)
     monkeypatch.setattr(llm_gateway.litellm_client, "call_litellm_proxy", send)
@@ -906,3 +907,64 @@ def test_empty_embedding_blob_is_deleted(tmp_path):
         assert db.execute("SELECT COUNT(*) FROM emb").fetchone()[0] == 1
     finally:
         db.close()
+
+
+# --------------------------------------------------------------------------- #
+# review fixes 3 (PR #572): a failed fallback reply is not cached as the alias's failure
+# --------------------------------------------------------------------------- #
+@pytest.mark.parametrize("bad", ["not json", ""], ids=["unparseable", "empty"])
+def test_a_failed_fallback_reply_is_not_cached_so_the_proxy_is_asked_when_back(monkeypatch, tmp_path, bad):
+    rig = Rig(monkeypatch, tmp_path)
+    sends = _proxy_alias(monkeypatch, rig, proxy_up=False, content=bad)
+    rig.run(budget_s=0, record=False)
+    assert sends.count((OLLAMA, FALLBACK_TAG)) == 9
+    assert _judge_rows(rig) == []
+    sends = _proxy_alias(monkeypatch, rig, proxy_up=True)
+    out = rig.run(budget_s=0, record=False)
+    assert sends == [(PROXY, "fake-judge")] * 9
+    assert out["counts"]["contradiction"] == 9
+
+
+@pytest.mark.parametrize("bad", ["not json", ""], ids=["unparseable", "empty"])
+def test_a_failed_proxy_reply_is_cached_and_not_asked_again(monkeypatch, tmp_path, bad):
+    """Twin: the proxy itself (the alias's chain) failed the pairs; the failures are cached for judge_retry_s."""
+    rig = Rig(monkeypatch, tmp_path)
+    sends = _proxy_alias(monkeypatch, rig, proxy_up=True, content=bad)
+    rig.run(budget_s=0, record=False)
+    assert sends == [(PROXY, "fake-judge")] * 9
+    assert [sorted(r) for r in _judge_rows(rig)] == [["at", "failed"]] * 9
+    sends = _proxy_alias(monkeypatch, rig, proxy_up=True)
+    rig.run(budget_s=0, record=False)
+    assert sends == []
+
+
+def test_an_empty_fallback_reply_reports_the_fallback(monkeypatch, tmp_path):
+    rig = Rig(monkeypatch, tmp_path)
+    _proxy_alias(monkeypatch, rig, proxy_up=False, content="")
+    report: dict = {}
+    assert _REAL_CALL_LLM("judge this", report=report) is None
+    assert report == {"fallback": True}
+
+
+def test_an_empty_proxy_reply_reports_no_fallback(monkeypatch, tmp_path):
+    rig = Rig(monkeypatch, tmp_path)
+    _proxy_alias(monkeypatch, rig, proxy_up=True, content="")
+    report: dict = {}
+    assert _REAL_CALL_LLM("judge this", report=report) is None
+    assert report == {}
+
+
+def test_the_deployment_model_the_proxy_names_is_reported(monkeypatch, tmp_path):
+    rig = Rig(monkeypatch, tmp_path)
+    _proxy_alias(monkeypatch, rig, proxy_up=True, deployment="ollama_chat/qwen3:8b")
+    report: dict = {}
+    assert _REAL_CALL_LLM("judge this", report=report) == CONTRADICT
+    assert report == {"provider": "ollama", "model": "fake-judge", "deployment_model": "ollama_chat/qwen3:8b"}
+
+
+def test_a_proxy_naming_the_alias_adds_no_deployment_model(monkeypatch, tmp_path):
+    rig = Rig(monkeypatch, tmp_path)
+    _proxy_alias(monkeypatch, rig, proxy_up=True, deployment="fake-judge")
+    report: dict = {}
+    assert _REAL_CALL_LLM("judge this", report=report) == CONTRADICT
+    assert report == {"provider": "ollama", "model": "fake-judge"}

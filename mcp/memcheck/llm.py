@@ -291,6 +291,7 @@ def call_llm(
     # A configured provider that cannot transact is not an available provider.
     # Ollama is always last because it is local, free, and needs no credit.
     order = _provider_order()
+    via_fallback = False   # did any attempt reach llm_gateway's direct-Ollama fallback (proxy alias down)?
 
     for provider in order:
         if provider == "anthropic" and not _anthropic_key():
@@ -322,9 +323,16 @@ def call_llm(
                 report["model"] = answered_model
                 if answered.get("fallback"):
                     report["fallback"] = True
+                if answered.get("deployment_model"):
+                    report["deployment_model"] = answered["deployment_model"]
             return out
+        via_fallback = via_fallback or bool(answered.get("fallback"))
         _log.warning("call_llm provider=%s returned nothing, trying next", provider)
     _log.warning("call_llm: every provider failed (tried %s)", ", ".join(order))
+    if via_fallback and report is not None:
+        # The failure came (at least in part) from the fallback tag, not the configured chain: a caller must not
+        # record it as the chain's failure (contradiction_llm would skip the pair for judge_retry_s).
+        report["fallback"] = True
     return None
 
 
@@ -346,11 +354,18 @@ def _call_ollama(prompt: str, json_mode: bool, timeout: float,
         _log.debug("local llm call to %s failed, degrading to None: %r", target.base, exc)
         return None
     _warn_if_truncated(prompt, resp.prompt_tokens, model)
-    fallback = (resp.raw or {}).get("loci_fallback_model") if isinstance(resp.raw, dict) else None
+    raw = resp.raw if isinstance(resp.raw, dict) else {}
+    fallback = raw.get("loci_fallback_model")
     if fallback and answered is not None:
         answered["model"] = str(fallback)
         answered["fallback"] = True
-    return resp.content.strip() or None
+    elif answered is not None:
+        # The proxy names the deployment that served the alias; recorded beside the alias (the cache key cannot
+        # see the proxy remapping the alias, but answered_by can say what answered).
+        deployment = raw.get("model") or getattr(resp, "model", None)
+        if isinstance(deployment, str) and deployment and deployment != model:
+            answered["deployment_model"] = deployment
+    return (resp.content or "").strip() or None
 
 
 def _warn_if_truncated(prompt: str, prompt_tokens: int, model: str) -> None:

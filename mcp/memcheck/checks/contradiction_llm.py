@@ -90,12 +90,19 @@ def _default_judge(prompt: str):
     # answer versus 4 s with JSON mode, which made every pair look like "the judge returned nothing".
     out = _llm.call_llm(prompt, json_mode=True, report=report)
     if not out:
+        if report.get("fallback"):
+            # Empty, but from the fallback tag: carry that, so the failure is not cached as the chain's.
+            reply = JudgeReply("")
+            reply.answered_by = {"fallback": True}
+            return reply
         return out
     reply = JudgeReply(out)
     if report.get("provider"):
         reply.answered_by = {"provider": report["provider"], "model": report.get("model")}
         if report.get("fallback"):
             reply.answered_by["fallback"] = True
+        if report.get("deployment_model"):
+            reply.answered_by["deployment_model"] = report["deployment_model"]
     return reply
 
 
@@ -259,12 +266,14 @@ def _gate_and_judge(
                 _log.debug("llm judge failed for pair (%s,%s): %r", id_a, id_b, exc)
                 reply = None
             parsed = extract_json(reply or "")
+            answered_by = getattr(reply, "answered_by", None)
             if not isinstance(parsed, dict) or "contradict" not in parsed:
                 stats["failed"] += 1
-                if cache is not None:
+                # A failed reply from the fallback tag says nothing about the alias's chain: caching it would skip
+                # the pair for judge_retry_s after the proxy is back.
+                if cache is not None and not (answered_by or {}).get("fallback"):
                     cache.put_judge_failure(prompt)
                 continue
-            answered_by = getattr(reply, "answered_by", None)
             if answered_by:
                 parsed = {**parsed, "answered_by": answered_by}
             # A reply from llm_gateway's direct-Ollama fallback (the proxy alias was
