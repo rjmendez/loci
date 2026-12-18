@@ -270,3 +270,52 @@ def test_an_explicit_or_env_session_has_its_owner_repo_case_folded(tmp_path, mon
     assert lc.routing_headers(session="RJMendez/Loci@Feat/X")["x-loci-session"] == "rjmendez/loci@Feat/X"
     monkeypatch.setenv("LOCI_SESSION", "RJMendez/BMA@zynq/A")
     assert lc.routing_headers()["x-loci-session"] == "rjmendez/bma@zynq/A"
+
+
+_INTERNAL_PROBE = """
+import importlib.util, json, sys
+spec = importlib.util.spec_from_file_location("loci_hermetic", sys.argv[1] + "/testsupport/loci_hermetic.py")
+h = importlib.util.module_from_spec(spec); sys.modules["loci_hermetic"] = h; spec.loader.exec_module(h); h.install()
+sys.path[:0] = [sys.argv[1], sys.argv[1] + "/mcp"]
+from loci import litellm_client as lc
+if sys.argv[2] != "library":
+    __import__(sys.argv[2])
+print(json.dumps(lc.routing_headers(), sort_keys=True))
+"""
+
+
+@pytest.mark.parametrize("imports, expected", [
+    ("llm_gateway", {"x-loci-client": "loci-mcp"}),      # Loci's own calls: its cwd is the deploy checkout
+    ("teacher", {"x-loci-client": "loci-mcp"}),
+    ("library", {"x-loci-client": "loci-mcp", "x-loci-session": "rjmendez/loci@feat/deploy"}),   # a CLI client
+])
+def test_loci_internal_callers_send_no_session_from_their_cwd(tmp_path, imports, expected):
+    repo = git_repo(tmp_path / "deploy", "https://github.com/rjmendez/loci.git", "feat/deploy")
+    root = str(Path(__file__).resolve().parents[2])
+    env = {k: v for k, v in os.environ.items() if k != "LOCI_TESTS_LIVE"}
+    proc = subprocess.run([sys.executable, "-c", _INTERNAL_PROBE, root, imports], capture_output=True, text=True,
+                          timeout=300, env=env, cwd=str(repo))
+    assert proc.returncode == 0, proc.stderr[-2000:]
+    assert json.loads(proc.stdout.strip().splitlines()[-1]) == expected
+
+
+@pytest.mark.parametrize("url, expected", [
+    ("ftp://github.com/rjmendez/loci.git", ""),
+    ("file://server/rjmendez/loci.git", ""),
+    ("rsync://github.com/rjmendez/loci.git", ""),
+    ("https://github.com/rjmendez/loci.git", "rjmendez/loci"),
+    ("http://git.local/rjmendez/loci.git", "rjmendez/loci"),
+    ("ssh://git@github.com/rjmendez/loci.git", "rjmendez/loci"),
+    ("git://github.com/rjmendez/loci.git", "rjmendez/loci"),
+])
+def test_only_hosted_git_schemes_name_a_repo(url, expected):
+    assert lc.remote_repo(url) == expected
+
+
+@pytest.mark.parametrize("url, expected", [
+    ("git@host:/abs/path.git", ""),                       # an absolute path on the host: not owner/repo
+    ("github-work:owner/repo.git", ""),                   # an ssh alias without user@: not recognised
+    ("git@github-work:Owner/Repo.git", "owner/repo"),     # the twin: user@alias:owner/repo
+])
+def test_scp_remotes_need_user_at_host_and_a_relative_path(url, expected):
+    assert lc.remote_repo(url) == expected
