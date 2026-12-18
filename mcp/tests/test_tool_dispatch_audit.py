@@ -752,3 +752,107 @@ def test_a_braced_odbc_value_is_redacted_whole(secret, expected):
 def test_an_unbraced_value_still_stops_at_the_semicolon():
     """Twin: without braces the value ends at ';' and the rest of the string stays."""
     assert tool_audit.scrub("Server=db;PWD=hun;ter2=x") == "Server=db;PWD=<redacted>;ter2=x"
+
+
+# ---- review of #576: linear PWD look-back, ODBC "}}" escape, closing JSON quote, OLDPWD key, "echo hi; PWD=" ------
+
+class _ReadCountingStr(str):
+    """A str that counts the characters handed out by indexing and slicing. re keeps the object it searched as
+    Match.string, so _is_shell_pwd reads through this counter."""
+    read = 0
+
+    def __getitem__(self, key):
+        out = str.__getitem__(self, key)
+        type(self).read += len(out)
+        return out
+
+
+def _shell_pwd_verdicts_and_reads(text: str) -> tuple[list[bool], int]:
+    class _Counted(_ReadCountingStr):
+        read = 0
+    s = _Counted(text)
+    verdicts = [tool_audit._is_shell_pwd(m) for m in tool_audit._SECRET_PAIR_RE.finditer(s)]
+    return verdicts, _Counted.read
+
+
+def test_the_pwd_look_back_reads_a_constant_number_of_characters_per_match():
+    """The look-back from PWD to the previous non-space character must not copy the whole prefix per match: that is
+    quadratic ("x; PWD=/a " * 100_000 took 14 s). Counting characters read is deterministic on any CI machine;
+    copying the prefix reads ~10 * n * n / 2 characters here. Doubling n must exactly double the characters read,
+    and each match reads a handful, not a prefix."""
+    n = 1_000
+    verdicts, read = _shell_pwd_verdicts_and_reads("x; PWD=/a " * n)
+    verdicts2, read2 = _shell_pwd_verdicts_and_reads("x; PWD=/a " * (2 * n))
+    assert verdicts == [False] * n            # "; PWD=/a" is an ODBC password, not the working directory
+    assert verdicts2 == [False] * (2 * n)
+    assert read2 == 2 * read
+    assert read <= 8 * n
+
+
+def test_the_pwd_look_back_still_reads_past_whitespace_to_plain_text():
+    """Twin: whitespace before PWD that follows ordinary text is walked over and the pair is the working directory;
+    the read count is still bounded by the whitespace walked, not by the prefix."""
+    n = 1_000
+    verdicts, read = _shell_pwd_verdicts_and_reads("x   PWD=/a " * n)
+    verdicts2, read2 = _shell_pwd_verdicts_and_reads("x   PWD=/a " * (2 * n))
+    assert verdicts == [True] * n
+    assert verdicts2 == [True] * (2 * n)
+    assert read2 == 2 * read
+    assert read <= 12 * n
+
+
+def test_a_long_connection_string_list_is_scrubbed_exactly():
+    n = 2_000
+    assert tool_audit.scrub("x; PWD=/a " * n) == "x; PWD=<redacted> " * n
+    assert tool_audit.scrub("x  PWD=/a " * n) == "x  PWD=/a " * n
+
+
+@pytest.mark.parametrize("secret,expected", [
+    ("Pwd={a}}b};Uid=x", "Pwd=<redacted>;Uid=x"),
+    ("Server=db;PWD={}}};Uid=sa", "Server=db;PWD=<redacted>;Uid=sa"),
+])
+def test_an_odbc_braced_value_with_an_escaped_closing_brace_is_redacted_whole(secret, expected):
+    """ODBC escapes '}' inside a braced value as '}}'; the value ends at the first single '}'."""
+    assert tool_audit.scrub(secret) == expected
+
+
+def test_a_braced_value_ends_at_the_first_single_closing_brace():
+    """Twin: '}' followed by ';' closes the value, and the rest of the string is kept."""
+    assert tool_audit.scrub("Pwd={a};b}}=1") == "Pwd=<redacted>;b}}=1"
+
+
+def test_an_unquoted_value_stops_before_a_closing_json_quote():
+    """The unquoted value must not swallow the '"' that closes the JSON string it sits in."""
+    assert tool_audit.scrub('{"cfg": "Server=a; Pwd=/x"}') == '{"cfg": "Server=a; Pwd=<redacted>"}'
+    assert tool_audit.scrub('{"cfg": "Server=a;Pwd=hunter2"}') == '{"cfg": "Server=a;Pwd=<redacted>"}'
+
+
+def test_a_shell_pwd_inside_a_json_string_keeps_its_closing_quote():
+    """Twin: the same JSON shape with a shell PWD is kept byte for byte."""
+    assert tool_audit.scrub('{"cfg": "cd x PWD=/x"}') == '{"cfg": "cd x PWD=/x"}'
+
+
+def test_an_oldpwd_dict_key_is_not_a_password():
+    """pwd as a key counts only as the exact name or after a _ / - segment, as in text: OLDPWD is the shell's."""
+    assert json.loads(tool_audit.summarize_args({"OLDPWD": "/home/u"})) == {"OLDPWD": "/home/u"}
+    assert tool_audit.scrub("OLDPWD=/home/u") == "OLDPWD=/home/u"
+
+
+@pytest.mark.parametrize("args,expected", [
+    ({"db_pwd": "/home/u"}, {"db_pwd": "<redacted>"}),
+    ({"db-pwd": "hunter2", "OLDPWD": "/x"}, {"db-pwd": "<redacted>", "OLDPWD": "/x"}),
+    ({"MYSQL_PWD": "hunter2"}, {"MYSQL_PWD": "<redacted>"}),
+])
+def test_a_prefixed_pwd_dict_key_is_still_a_password(args, expected):
+    """Twin: db_pwd / db-pwd / MYSQL_PWD stay redacted next to a kept OLDPWD."""
+    assert json.loads(tool_audit.summarize_args(args)) == expected
+
+
+def test_a_pwd_after_a_shell_semicolon_errs_toward_hiding():
+    """Documented over-redaction: "echo hi; PWD=/x" looks like an ODBC "; Pwd=" pair, so the path is hidden."""
+    assert tool_audit.scrub("echo hi; PWD=/x") == "echo hi; PWD=<redacted>"
+
+
+def test_a_pwd_after_a_shell_newline_is_kept():
+    """Twin: the same command split by a newline instead of ';' keeps the working directory."""
+    assert tool_audit.scrub("echo hi\nPWD=/x") == "echo hi\nPWD=/x"
