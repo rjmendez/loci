@@ -199,3 +199,103 @@ def test_install_without_an_inherited_qdrant_does_not_block_that_port(tmp_path):
     got = _install_in_child(tmp_path, {})
     assert ["127.0.0.1", 45678] not in got["live"]
     assert got["prefix"] == "loci_tests_memory"
+
+
+# --- review of #569: address spellings, default ports, hostnames ---------------
+
+@pytest.mark.parametrize("url, expected", [
+    ("http://[0:0:0:0:0:0:0:1]:7000", {("::1", 7000)}),
+    ("http://127.1:7000", {("127.0.0.1", 7000)}),
+    ("http://[::ffff:127.0.0.1]:7000", {("127.0.0.1", 7000)}),
+    ("http://127.0.0.2:7000", {("127.0.0.2", 7000)}),   # twin: a different host stays distinct
+])
+def test_endpoint_addresses_are_normalised(url, expected):
+    assert loci_hermetic._endpoint_addrs(url) == expected
+
+
+def test_an_https_url_without_a_port_blocks_443_and_both_qdrant_ports():
+    assert loci_hermetic._endpoint_addrs("https://q.example") == {
+        ("q.example", 443), ("q.example", 6333), ("q.example", 6334)}
+
+
+def test_an_explicit_port_blocks_only_that_port():
+    """Twin: with a port in the URL nothing is guessed."""
+    assert loci_hermetic._endpoint_addrs("https://q.example:8443") == {("q.example", 8443)}
+
+
+def test_a_connect_spelled_differently_is_still_refused(monkeypatch):
+    monkeypatch.setattr(loci_hermetic, "_live_endpoints", {("127.0.0.1", 45679)})
+    start = loci_hermetic.violation_count()
+    try:
+        with pytest.raises(loci_hermetic.LiveStoreAccessError, match="reaches the live Qdrant"):
+            loci_hermetic._audit("socket.connect", (None, ("::ffff:127.0.0.1", 45679, 0, 0)))
+        # Twin: same spelling, another port, goes through.
+        assert loci_hermetic._audit("socket.connect", (None, ("::ffff:127.0.0.1", 45680, 0, 0))) is None
+    finally:
+        violations = loci_hermetic.take_violations(start)
+    assert violations == ["socket.connect(('::ffff:127.0.0.1', 45679)) reaches the live Qdrant endpoint"]
+
+
+def test_a_connect_by_hostname_is_refused_before_resolution(monkeypatch):
+    """The connect audit only sees the resolved IP; the name is caught at getaddrinfo."""
+    monkeypatch.setattr(loci_hermetic, "_live_endpoints", {("qdrant-box", 45681)})
+    start = loci_hermetic.violation_count()
+    try:
+        with pytest.raises(loci_hermetic.LiveStoreAccessError,
+                           match=r"socket\.getaddrinfo\('qdrant-box', 45681\) reaches the live Qdrant"):
+            socket.create_connection(("Qdrant-Box", 45681), timeout=1)
+    finally:
+        violations = loci_hermetic.take_violations(start)
+    assert violations == ["socket.getaddrinfo('qdrant-box', 45681) reaches the live Qdrant endpoint"]
+
+
+def test_a_connect_by_another_hostname_goes_through(listener, monkeypatch):
+    """Twin: a name that is not live resolves and connects."""
+    port = listener()
+    monkeypatch.setattr(loci_hermetic, "_live_endpoints", {("qdrant-box", port)})
+    start = loci_hermetic.violation_count()
+    with socket.create_connection(("127.0.0.1", port), timeout=2) as c:
+        assert c.getpeername() == ("127.0.0.1", port)
+    assert loci_hermetic.take_violations(start) == []
+
+
+def test_install_time_resolution_adds_the_hosts_addresses():
+    got = loci_hermetic.live_qdrant_endpoints(
+        environ={"QDRANT_URL": "http://qdrant-box:7001"}, config_paths=[], env_files=[],
+        resolve=lambda host: ["10.1.2.3", "::FFFF:10.1.2.4"] if host == "qdrant-box" else [],
+    )
+    assert got == {("qdrant-box", 7001), ("10.1.2.3", 7001), ("10.1.2.4", 7001)}
+
+
+def test_install_time_resolution_failure_keeps_the_name():
+    """Twin: an unresolvable name is still blocked by name."""
+    got = loci_hermetic.live_qdrant_endpoints(
+        environ={"QDRANT_URL": "http://qdrant-box:7001"}, config_paths=[], env_files=[],
+        resolve=lambda host: [],
+    )
+    assert got == {("qdrant-box", 7001)}
+
+
+def test_the_default_resolver_resolves_localhost():
+    assert "127.0.0.1" in loci_hermetic._resolve_host("localhost")
+
+
+def test_a_portless_lookup_of_a_live_host_is_not_refused(monkeypatch):
+    """Twin of the hostname refusal: resolving the name without a port is not a
+    connect (the connect audit still sees the IP), so it is left alone."""
+    monkeypatch.setattr(loci_hermetic, "_live_endpoints", {("localhost", 45682)})
+    start = loci_hermetic.violation_count()
+    assert "127.0.0.1" in loci_hermetic._resolve_host("localhost")
+    assert loci_hermetic.take_violations(start) == []
+
+
+def test_install_resolves_a_named_live_qdrant(tmp_path):
+    """install() itself resolves names (before HOME/env are rewritten); the
+    machine's own hostname resolves without DNS."""
+    name = socket.gethostname().lower()
+    addrs = {loci_hermetic._norm_host(a) for a in loci_hermetic._resolve_host(name)}
+    assert addrs, f"{name} did not resolve"
+    got = _install_in_child(tmp_path, {"QDRANT_URL": f"http://{name}:45690"})
+    live = {tuple(e) for e in got["live"]}
+    assert (name, 45690) in live
+    assert {(a, 45690) for a in addrs} <= live

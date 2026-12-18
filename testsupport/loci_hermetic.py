@@ -205,25 +205,76 @@ def is_forbidden(path) -> bool:
     return absolute in _state["forbidden_files"]
 
 
+# Qdrant's REST and gRPC ports: a URL without a port may reach either.
+_QDRANT_DEFAULT_PORTS = (6333, 6334)
+
+
+def _norm_host(host) -> str:
+    """Canonical spelling: one form per IP ([0:..:1] -> ::1, 127.1 -> 127.0.0.1,
+    ::ffff:a.b.c.d -> a.b.c.d); names lowercased."""
+    import ipaddress
+    import socket
+
+    if isinstance(host, bytes):
+        host = host.decode("ascii", "replace")
+    text = str(host).strip().strip("[]").split("%", 1)[0].lower()
+    try:
+        ip = ipaddress.ip_address(text)
+    except ValueError:
+        try:  # legacy IPv4 spellings ipaddress rejects: 127.1, 0x7f.1
+            if not text or not text[0].isdigit():
+                raise OSError
+            ip = ipaddress.IPv4Address(socket.inet_aton(text))
+        except OSError:
+            return text
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+        ip = ip.ipv4_mapped
+    return ip.compressed
+
+
 def _endpoint_addrs(url: str) -> set:
     """(host, port) pairs a connect to ``url`` can use; IP literals and localhost only resolve."""
     from urllib.parse import urlparse
 
     try:
         parsed = urlparse(url.strip().strip("\"'"))
-        host = (parsed.hostname or "").lower()
-        port = parsed.port or (443 if parsed.scheme == "https" else 6333)
+        host = _norm_host(parsed.hostname or "")
+        if parsed.port:
+            ports = (parsed.port,)
+        else:
+            ports = (443 if parsed.scheme == "https" else 80,) + _QDRANT_DEFAULT_PORTS
     except ValueError:
         return set()
     if not host:
         return set()
-    return {(h, port) for h in _LOOPBACK_NAMES.get(host, (host,))}
+    return {(h, port) for h in _LOOPBACK_NAMES.get(host, (host,)) for port in ports}
 
 
-def live_qdrant_endpoints(environ=None, config_paths=None, env_files=None) -> set:
+def _resolve_host(host: str, timeout: float = 2.0) -> list:
+    """Addresses ``host`` resolves to now, bounded: a hung resolver gives []."""
+    import socket
+    import threading
+
+    found: list = []
+
+    def run():
+        try:
+            found.extend(info[4][0] for info in socket.getaddrinfo(host, None, type=socket.SOCK_STREAM))
+        except OSError:
+            pass
+
+    t = threading.Thread(target=run, daemon=True)
+    t.start()
+    t.join(timeout)
+    return list(found) if not t.is_alive() else []
+
+
+def live_qdrant_endpoints(environ=None, config_paths=None, env_files=None, resolve=None) -> set:
     """The live Qdrant endpoints named by the environment, backends.toml and .env files.
 
     Read before isolation replaces them; the test endpoint UNREACHABLE is never live.
+    ``resolve(host) -> [address]`` adds what a hostname resolves to (install()
+    passes _resolve_host); the name itself stays blocked at getaddrinfo.
     """
     import re
 
@@ -254,6 +305,10 @@ def live_qdrant_endpoints(environ=None, config_paths=None, env_files=None) -> se
     for url in urls:
         if url:
             out |= _endpoint_addrs(url) - unreachable
+    if resolve is not None:
+        for host, port in list(out):
+            if _norm_host(host) == host and not host[:1].isdigit() and ":" not in host:
+                out |= {(_norm_host(a), port) for a in resolve(host)}
     return out
 
 
@@ -268,14 +323,32 @@ def _shown(arg) -> str:
         return repr(arg)
 
 
+def _live_port(host, port) -> bool:
+    # No port (a bare name lookup) is not a connect; the connect audit still sees the IP.
+    try:
+        return (host, int(port)) in _live_endpoints
+    except (TypeError, ValueError):
+        return False
+
+
 def _audit(event: str, args: tuple) -> None:
+    if event == "socket.getaddrinfo":
+        # A connect by name: the connect audit only ever sees the resolved IP.
+        if not _state["installed"] or len(args) < 2 or not isinstance(args[0], (str, bytes)):
+            return
+        host = _norm_host(args[0])
+        if _live_port(host, args[1]):
+            port = args[1]
+            message = f"socket.getaddrinfo({host!r}, {port!r}) reaches the live Qdrant endpoint"
+            _state["violations"].append(message)
+            raise LiveStoreAccessError(message)
+        return
     if event == "socket.connect":
         if not _state["installed"] or len(args) < 2:
             return
         address = args[1]
         if isinstance(address, tuple) and len(address) >= 2 and isinstance(address[0], str):
-            key = (address[0].lower(), address[1])
-            if key in _live_endpoints:
+            if _live_port(_norm_host(address[0]), address[1]):
                 message = f"socket.connect({address[:2]!r}) reaches the live Qdrant endpoint"
                 _state["violations"].append(message)
                 raise LiveStoreAccessError(message)
@@ -334,7 +407,7 @@ def install() -> dict:
     forbidden = _forbidden_roots()
     forbidden_files = _forbidden_files()
     # Before anything below rewrites QDRANT_URL/HOME: what the live endpoint is.
-    _live_endpoints.update(live_qdrant_endpoints())
+    _live_endpoints.update(live_qdrant_endpoints(resolve=_resolve_host))
     root = Path(tempfile.mkdtemp(prefix="loci-tests-"))
     atexit.register(shutil.rmtree, root, ignore_errors=True)
 
