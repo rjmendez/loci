@@ -77,11 +77,12 @@ _SECRET_KEY_RE = re.compile(
 # separator follows at once, so max_tokens / token_count / secret_scan are not names. A *_key name counts only for
 # the credential kinds (api, access, secret, private, signing, ...): primary_key, sort_key, cache_key, public_key,
 # idempotency_key and monkey/hotkey are not secrets.
-# pwd needs a prefix segment (MYSQL_PWD, db-pwd), JSON quotes ("pwd") or a connection/query-string separator before it
-# (;Pwd= &pwd= ?pwd=). A pwd whose value is a path is the shell's working directory and is kept (_pair_repl).
+# pwd counts with a prefix segment (MYSQL_PWD, db-pwd), as a JSON-quoted key ("pwd"), after a connection/query-string
+# separator (;Pwd= &pwd= ?pwd=) or at the start of a line / after whitespace (PWD=). Only the shell forms -- the
+# exact name pwd, JSON-quoted or at the start of a line / after whitespace -- keep a path value (_pair_repl).
 _SECRET_NAME = (r"(?:[a-z0-9_-]*(?:token|secret|passw(?:or)?d|passphrase)"
                 r"|[a-z0-9_-]*(?:api|access|secret|private|signing|client|auth|encryption|master|session)[_-]?key"
-                r"|[a-z0-9_-]*[a-z0-9][_-]pwd|(?<=[\"';&?])pwd)")
+                r"|[a-z0-9_-]*[a-z0-9][_-]pwd|(?<=[\"';&?])pwd|(?<![^\s])pwd)")
 _SECRET_PAIR_RE = re.compile(
     r"(?i)(?P<q>[\"']?)\b(?P<name>" + _SECRET_NAME + r")(?P=q)(?P<sep>\s*[=:]\s*)"
     r"(?P<value>\"(?:[^\"\\]|\\.)*\"|'[^']*'|[^\s,;}]+)")
@@ -114,12 +115,23 @@ def enabled() -> bool:
     return os.environ.get("LOCI_TOOL_AUDIT", "1").strip().lower() not in ("0", "false", "no", "off")
 
 
-_PATH_VALUE_RE = re.compile(r"""^["']?(?:/|~|[A-Za-z]:[\\/])""")
+_PATH_VALUE_RE = re.compile(r"""^["']?(?:/|~[A-Za-z0-9._-]*/|[A-Za-z]:[\\/])""")   # /x, ~/x, ~bob/x, C:\x
+
+
+def _is_shell_pwd(m: "re.Match") -> bool:
+    """The shell's working directory: the exact name pwd with a path value, written as a JSON key or as a plain
+    PWD= at the start of a line or after whitespace. MYSQL_PWD=/x, ;Pwd=/x and ?pwd=/x are passwords."""
+    if m.group("name").lower() != "pwd" or not _PATH_VALUE_RE.match(m.group("value")):
+        return False
+    if m.group("q"):
+        return True
+    start = m.start("name")
+    return start == 0 or m.string[start - 1].isspace()
 
 
 def _pair_repl(m: "re.Match") -> str:
     """A quoted key keeps its quoting (JSON stays JSON); a bare key is written NAME=<redacted>."""
-    if m.group("name").lower().endswith("pwd") and _PATH_VALUE_RE.match(m.group("value")):
+    if _is_shell_pwd(m):
         return m.group(0)      # PWD=/home/u, "PWD": "C:\\x": a working directory, not a password
     q = m.group("q")
     if not q:

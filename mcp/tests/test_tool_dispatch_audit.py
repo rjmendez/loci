@@ -653,13 +653,14 @@ def test_bare_pwd_after_a_separator_is_scrubbed(secret, expected):
 
 @pytest.mark.parametrize("text", [
     "PWD=/home/u",
+    "cd x\nPWD=/srv/app make",
     '{"PWD": "/home/u"}',
     '{"pwd": "~/src"}',
-    "Server=db;Pwd=C:\\\\data",
-    "a;PWD=/srv/app",
+    '{"pwd": "~bob/src"}',
 ])
 def test_path_valued_pwd_is_the_working_directory_not_a_password(text):
-    """Twins of the separator cases: a pwd whose value is a path is the shell's working directory."""
+    """Twins of the separator cases: a plain PWD= at the start of a line or after whitespace, or a JSON "pwd" key,
+    whose value is a path is the shell's working directory."""
     assert tool_audit.scrub(text) == text
 
 
@@ -670,4 +671,24 @@ def test_path_valued_pwd_is_the_working_directory_not_a_password(text):
 ])
 def test_quoted_literal_strings_are_still_secrets(secret, expected):
     """Only a bare JSON literal is a flag; the string "true" is a value like any other."""
+    assert tool_audit.scrub(secret) == expected
+
+
+
+# ---- re-review 5 (#567): the path exemption is for the shell's PWD only ---------------------------------------
+
+@pytest.mark.parametrize("secret,expected", [
+    ("MYSQL_PWD=/hunter2", "MYSQL_PWD=<redacted>"),
+    ("export MYSQL_PWD='/x'", "export MYSQL_PWD=<redacted>"),
+    ("db-pwd=~x", "db-pwd=<redacted>"),
+    ('{"db_pwd": "/s3cret"}', '{"db_pwd": "<redacted>"}'),
+    ("Server=db;Pwd=/hunter2;", "Server=db;Pwd=<redacted>;"),
+    ("url?pwd=/x", "url?pwd=<redacted>"),
+    ("Server=db;Pwd=C:\\data", "Server=db;Pwd=<redacted>"),
+    ("a;PWD=/srv/app", "a;PWD=<redacted>"),
+    ("PWD=~hunter2", "PWD=<redacted>"),
+    ('{"pwd": "~hunter2"}', '{"pwd": "<redacted>"}'),
+    ("url?pwd=hunter2&x=1", "url?pwd=<redacted>"),
+])
+def test_path_shaped_values_are_redacted_outside_the_shell_pwd_forms(secret, expected):
     assert tool_audit.scrub(secret) == expected
