@@ -176,6 +176,17 @@ def test_gate_warnings_are_logged(tmp_path):
     assert _lines(tmp_path / "log.jsonl")[0]["warnings"] == ["default: bank DB not found: X"]
 
 
+def test_unwritable_gate_state_is_logged_as_a_warning(tmp_path):
+    """The gate reports state it could not write apart from banks it could not
+    read; the runner logs both, each with its own wording."""
+    _run(tmp_path, _cfg(), _at("2026-12-19"),
+         Gate({"grew": [], "blind": [("deep_think", "bank DB not found: Y")],
+               "unwritable": [("default", "S/default.count (PermissionError)")]}), Consolidate())
+    assert _lines(tmp_path / "log.jsonl")[0]["warnings"] == [
+        "deep_think: bank DB not found: Y",
+        "default: gate state could not be written: S/default.count (PermissionError)"]
+
+
 def test_overlapping_run_is_skipped_and_logged(tmp_path):
     cons = Consolidate()
     lock = tmp_path / "state.json.lock"

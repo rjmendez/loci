@@ -16,6 +16,7 @@ import math
 import os
 import sqlite3
 import sys
+import threading
 
 import pytest
 
@@ -750,3 +751,21 @@ def test_lock_timeout_from_env(raw, want):
 def test_bad_lock_timeout_env_is_rejected(raw):
     with pytest.raises(cc.CapConfigError, match="LOCI_CONSOLIDATE_LOCK_TIMEOUT_S"):
         cc.lock_timeout_s({cc.LOCK_TIMEOUT_ENV: raw})
+
+
+def test_lock_timeout_past_the_threading_maximum_is_rejected():
+    """Lock.acquire(timeout=) raises OverflowError past threading.TIMEOUT_MAX,
+    which would surface mid-run instead of as a config error up front."""
+    raw = repr(threading.TIMEOUT_MAX * 2)
+    with pytest.raises(cc.CapConfigError,
+                       match=r"LOCI_CONSOLIDATE_LOCK_TIMEOUT_S must be a number >= 0 and <= "):
+        cc.lock_timeout_s({cc.LOCK_TIMEOUT_ENV: raw})
+
+
+def test_lock_timeout_at_the_threading_maximum_is_accepted_and_usable():
+    """Twin: exactly TIMEOUT_MAX is returned and acquire accepts it."""
+    got = cc.lock_timeout_s({cc.LOCK_TIMEOUT_ENV: repr(threading.TIMEOUT_MAX)})
+    assert got == threading.TIMEOUT_MAX
+    with cc.run_lock(got):
+        held = cc._LOCK._is_owned()
+    assert held is True
