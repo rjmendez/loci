@@ -846,13 +846,19 @@ point back without that flag.
 
 `memory_demote` and `memory_retract` can land while `--apply` runs, after the pass
 took its snapshot. Each write therefore re-reads the finding's current state (last
-row for the id, plus the retraction log) under the investigation `.lock` first, and
+row for the id, plus the retraction log) under the investigation `.lock` first,
 skips it if it is now cold, retracted or gone (`skipped_now_cold`,
-`skipped_now_retracted`, `skipped_now_gone`). After the upsert it checks again under
-the same lock and deletes the point it just wrote if the state changed during the
-embedding (`rolled_back_now_*`). The embedding runs without the lock, because store
-calls give up on it after 1.5 s. A finding whose re-check failed is listed in
-`unverified` and counted as `failed`.
+`skipped_now_retracted`, `skipped_now_gone`), and upserts the row it just read.
+After a successful upsert it checks again under the same lock: a finding demoted
+during the embedding has the point just written deleted (`rolled_back_now_cold`,
+`rolled_back_now_gone`); one retracted meanwhile has it flagged `retracted` as
+`memory_retract` would (`flagged_now_retracted`). A failed upsert is counted as
+`failed` and not rolled back. The logs are parsed outside the lock and re-parsed
+only when their (inode, mtime_ns, size) changed, so a locked span is two `stat`
+calls; store calls give up on that lock after 1.5 s. A finding whose check failed
+(busy lock, unreadable log) is counted as `failed`; one whose re-check failed is
+also listed in `unverified`. An investigation whose `retractions.jsonl` cannot be
+read is listed in `retractions_unreadable`.
 
 Exit 3 means the pass refused or degraded; the reason is on stderr. See
 [Passive grooming tier](#passive-grooming-tier).
