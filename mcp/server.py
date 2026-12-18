@@ -1861,7 +1861,13 @@ def _audit_lane_state(
     }, scoped_entries, global_entries
 
 
-def _collect_recent_global_audit(limit: int = 200, days: int = 3) -> list[dict]:
+def _collect_recent_global_audit(limit: int = 200, days: int = 3,
+                                 predicate: Optional[Callable[[dict], bool]] = None) -> list[dict]:
+    """Newest global audit entries, newest first; ``predicate`` filters BEFORE ``limit``.
+
+    Every dispatched tool run now writes a receipt, so an unfiltered window of the
+    newest N entries is mostly other investigations' and other tools' receipts.
+    """
     audit_dir = MEMORY_DIR.parent / "audit"
     if not audit_dir.exists():
         return []
@@ -1869,6 +1875,8 @@ def _collect_recent_global_audit(limit: int = 200, days: int = 3) -> list[dict]:
     entries: list[dict] = []
     for path in files:
         for entry in reversed(_read_jsonl(path)):
+            if predicate is not None and not (isinstance(entry, dict) and predicate(entry)):
+                continue
             entries.append(entry)
             if len(entries) >= limit:
                 return entries
@@ -1883,7 +1891,9 @@ def build_validation_evidence(
     findings = inv_store._fold_provenance_overrides(
         _read_jsonl(_inv_dir(investigation_id) / "findings.jsonl"), investigation_id)
     scoped_audit = _read_jsonl(_inv_dir(investigation_id) / "audit.jsonl")
-    global_recent_audit = _collect_recent_global_audit(limit=150, days=2)
+    global_recent_audit = _collect_recent_global_audit(
+        limit=150, days=2,
+        predicate=lambda e: str(e.get("investigation_id") or "") == investigation_id)
     audit_lane, scoped_audit, global_recent_audit = _audit_lane_state(
         investigation_id, findings, scoped_audit, global_recent_audit
     )
@@ -2336,8 +2346,23 @@ mcp = FastMCP("loci")
 # backend call (Ollama, Qdrant) used to freeze /health and every client's
 # handshake. Must precede the first @mcp.tool() below.
 import tool_offload  # noqa: E402
+import tool_audit  # noqa: E402
 
-tool_offload.install(mcp)
+
+def _tool_audit_inv_path(investigation_id: str) -> Optional[Path]:
+    """The investigation's audit.jsonl when that investigation exists, else None."""
+    if not _load_manifest(investigation_id):
+        return None
+    return _inv_dir(investigation_id) / "audit.jsonl"
+
+
+# Every dispatched tool run writes an audit receipt (tool_audit): what audit_log
+# was meant to collect, without an agent having to remember to call it.
+tool_offload.install(mcp, post_call=tool_audit.hook(
+    audit_dir=lambda: MEMORY_DIR.parent / "audit",
+    investigation_audit_path=lambda iid: _tool_audit_inv_path(iid),
+    provenance_fields=lambda tool: audit_provenance_fields(tool),
+))
 
 
 @mcp.custom_route("/health", methods=["GET"], include_in_schema=False)
@@ -3879,8 +3904,9 @@ def _receipt_recorded(path, receipt_id: str) -> bool:
 def _receipt_known(investigation_id: str, receipt_id: str) -> bool:
     """True when audit_log wrote this receipt: the global daily log for the date in its id, or this
     investigation's own audit log. A receipt the model made up is in neither."""
-    m = re.match(r"^rcpt-(\d{8})-", receipt_id)
-    if m and _receipt_recorded(MEMORY_DIR.parent / "audit" / f"{m.group(1)}.jsonl", receipt_id):
+    # audit_log names the daily file YYYY-MM-DD.jsonl; the id carries YYYYMMDD.
+    m = re.match(r"^rcpt-(\d{4})(\d{2})(\d{2})-", receipt_id)
+    if m and _receipt_recorded(MEMORY_DIR.parent / "audit" / f"{'-'.join(m.groups())}.jsonl", receipt_id):
         return True
     return _receipt_recorded(_inv_dir(investigation_id) / "audit.jsonl", receipt_id)
 
@@ -12489,6 +12515,7 @@ def memory_route(
             metrics=metrics,
             excluded_retracted=len(_route_retracted),
             excluded_acl=_route_acl_excluded,
+            include_trace=include_trace,
         )
         try:
             route_signal = 0.0
@@ -12538,14 +12565,20 @@ def _route_trace_policy(agent_id, top_k, deduplicate, homeostasis: dict, slow_mo
 # call memory_route(include_trace=True) and audit_log by hand.
 #
 # LOCI_ROUTE_TRACE_AUDIT_RATE is the fraction of memory_route calls traced, 0..1.
-# Default 0 (off): the audit-lane readers take the newest global receipts, so
-# traces written at a high rate can push other receipts out of that window.
+# Default 1 (every call). It was 0 because the audit-lane readers took the newest
+# N global entries unfiltered, so traces could push other receipts out of that
+# window; the readers now filter before the window (_collect_recent_global_audit
+# predicate), so that reason is gone. A trace is ids, scores and overlap edges
+# (~1-2 KB). Live, the 5% sample produced 4 traces in 70 days (~80 calls), far
+# below the decisions policy-optimize needs; at 1.0 every call is replayable.
+# include_trace=True is always recorded, whatever the rate.
 #
-# A sampled trace holds ids, scores, tiers and counts only. The query is reduced
-# to its length; the candidate texts are replaced by their pairwise word-overlap
+# A sampled trace holds the query (bounded to tool_audit.MAX_QUERY_CHARS), ids,
+# scores, tiers and counts. The candidate texts are replaced by their pairwise word-overlap
 # at or above ROUTE_TRACE_OVERLAP_FLOOR, which is all dedup replay needs for any
 # threshold at or above that floor.
 ROUTE_TRACE_AUDIT_SOURCE = "route_trace_sampler"
+ROUTE_TRACE_AUDIT_RATE_DEFAULT = 1.0
 ROUTE_TRACE_VERSION = 2
 ROUTE_TRACE_OVERLAP_FLOOR = 0.5
 _route_trace_rng = random.Random()
@@ -12554,7 +12587,7 @@ _route_trace_rng = random.Random()
 def _route_trace_audit_rate() -> float:
     raw = os.environ.get("LOCI_ROUTE_TRACE_AUDIT_RATE", "")
     try:
-        rate = float(raw) if raw.strip() else 0.0
+        rate = float(raw) if raw.strip() else ROUTE_TRACE_AUDIT_RATE_DEFAULT
     except ValueError:
         return 0.0
     if not math.isfinite(rate):
@@ -12599,11 +12632,16 @@ def _audit_route_trace_sample(
     metrics: dict,
     excluded_retracted: int,
     excluded_acl: int,
+    include_trace: bool = False,
 ) -> bool:
-    """Write a sampled memory_route decision to the global audit log. Fail-open."""
+    """Write a memory_route decision to the global audit log. Fail-open.
+
+    Sampled at LOCI_ROUTE_TRACE_AUDIT_RATE; always written when the caller asked
+    for the trace (include_trace=True).
+    """
     try:
         rate = _route_trace_audit_rate()
-        if rate <= 0.0 or _route_trace_rng.random() >= rate:
+        if not include_trace and (rate <= 0.0 or _route_trace_rng.random() >= rate):
             return False
         routed_ids = [
             {
@@ -12615,9 +12653,10 @@ def _audit_route_trace_sample(
             for h in routed_hits
         ]
         output = {
-            # Never the query text. Replay derives the drives from policy.drive_state,
-            # which already includes the keyword-derived values.
-            "query": "",
+            # Replay derives the drives from policy.drive_state (which already includes
+            # the keyword-derived values); the query is kept so a replayed decision
+            # can be read and graded. Bounded like a dispatch receipt's query.
+            "query": tool_audit.query_text({"query": query}),
             "query_features": {"chars": len(query or ""), "tokens": len(str(query or "").split())},
             "routed": routed_ids,
             "count": len(routed_ids),
@@ -12635,6 +12674,7 @@ def _audit_route_trace_sample(
         }
         entry = {
             "ts": _now(),
+            "receipt_id": f"rcpt-{datetime.now(timezone.utc).strftime('%Y%m%d')}-{uuid.uuid4().hex[:12]}",
             "created_at_ts": int(datetime.now(timezone.utc).timestamp()),
             "tool": "memory_route",
             "source": ROUTE_TRACE_AUDIT_SOURCE,
@@ -12645,6 +12685,7 @@ def _audit_route_trace_sample(
                 "agent_id": agent_id,
                 "drive_state_given": bool(drive_state_given),
                 "sample_rate": rate,
+                "include_trace": bool(include_trace),
             }),
             "output": json.dumps(output),
             "evidence_provenance_tier": DETERMINISTIC_DERIVED,
@@ -12697,6 +12738,18 @@ def _route_trace_dedup_exact(decision: dict, overlap_fn, deduplicate: bool, dedu
         return True
     floor = _safe_float(decision.get("overlap_floor"), 0.0)
     return _safe_float(dedup_threshold, 0.80) >= floor
+
+
+def _is_route_replay_entry(entry: dict) -> bool:
+    """Audit entries the route replay/optimize tools read: route traces and consolidation outcomes.
+
+    A dispatch receipt for memory_route (source tool_dispatch) holds a truncated
+    output preview, not a trace, so it is not a replayable decision.
+    """
+    tool = entry.get("tool")
+    if tool == "memory_route":
+        return entry.get("source") != tool_audit.SOURCE
+    return tool == "memory_consolidate"
 
 
 def _route_counterfactual_decisions_from_audit(entries: list[dict], limit: int) -> tuple[list[dict], int]:
@@ -12769,7 +12822,8 @@ def memory_route_counterfactual_simulate(
             entries = list(reversed(_read_jsonl(_inv_dir(investigation_id) / "audit.jsonl")))
             source = f"investigation:{investigation_id}"
         else:
-            entries = _collect_recent_global_audit(limit=max(int(limit) * 10, 100), days=7)
+            entries = _collect_recent_global_audit(limit=max(int(limit) * 10, 100), days=7,
+                                                   predicate=_is_route_replay_entry)
             source = "global_recent_audit"
 
         decisions, skipped_missing_trace = _route_counterfactual_decisions_from_audit(entries, limit)
@@ -13206,7 +13260,8 @@ def memory_route_policy_optimize(
             entries = list(reversed(_read_jsonl(_inv_dir(investigation_id) / "audit.jsonl")))
             source = f"investigation:{investigation_id}"
         else:
-            entries = _collect_recent_global_audit(limit=max(int(limit) * 20, 200), days=max(1, int(days)))
+            entries = _collect_recent_global_audit(limit=max(int(limit) * 20, 200), days=max(1, int(days)),
+                                                   predicate=_is_route_replay_entry)
             source = f"global_recent_audit_{max(1, int(days))}d"
 
         decisions, skipped_missing_trace = _route_counterfactual_decisions_from_audit(entries, limit)

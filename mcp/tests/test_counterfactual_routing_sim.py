@@ -167,7 +167,7 @@ class TestCounterfactualRoutingSimulation(unittest.TestCase):
             }),
         }
 
-        server._collect_recent_global_audit = lambda limit=200, days=3: [audit_entry]  # noqa: ARG005
+        server._collect_recent_global_audit = lambda limit=200, days=3, predicate=None: [audit_entry]  # noqa: ARG005
         server._load_manifest = lambda _inv_id: {"title": "Sim Test"}
 
         payload = json.loads(server.memory_route_counterfactual_simulate(
@@ -212,7 +212,7 @@ class TestCounterfactualRoutingSimulation(unittest.TestCase):
                 },
             }),
         }
-        server._collect_recent_global_audit = lambda limit=200, days=3: [audit_entry]  # noqa: ARG005
+        server._collect_recent_global_audit = lambda limit=200, days=3, predicate=None: [audit_entry]  # noqa: ARG005
         server._load_manifest = lambda _inv_id: {"title": "Sim Test"}
         payload = json.loads(server.memory_route_counterfactual_simulate(
             limit=5, top_k=top_k, deduplicate=False, **kw))
@@ -271,7 +271,7 @@ class TestCounterfactualRoutingSimulation(unittest.TestCase):
             }),
         }
 
-        server._collect_recent_global_audit = lambda limit=200, days=3: [audit_entry]  # noqa: ARG005
+        server._collect_recent_global_audit = lambda limit=200, days=3, predicate=None: [audit_entry]  # noqa: ARG005
         server._load_manifest = lambda _inv_id: {"title": "Sim Test"}
 
         payload = json.loads(server.memory_route_counterfactual_simulate(
@@ -312,7 +312,7 @@ class TestCounterfactualRoutingSimulation(unittest.TestCase):
                 "count": 1,
             }),
         }
-        server._collect_recent_global_audit = lambda limit=200, days=3: [audit_entry]  # noqa: ARG005
+        server._collect_recent_global_audit = lambda limit=200, days=3, predicate=None: [audit_entry]  # noqa: ARG005
         payload = json.loads(server.memory_route_counterfactual_simulate(limit=5))
         self.assertEqual(payload["simulated"], 0)
         self.assertEqual(payload["skipped_missing_trace"], 1)

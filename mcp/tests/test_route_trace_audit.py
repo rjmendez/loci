@@ -3,7 +3,9 @@
 Before this, memory_route_counterfactual_simulate had nothing to replay: it
 only read traces that a caller produced with include_trace=True and then
 audited by hand, and the live audit log held none. A sampled trace keeps ids,
-scores and the candidates' pairwise word overlap, never the query or the text.
+scores, the query and the candidates' pairwise word overlap, never the candidate
+text or source. Sampling is on by default (rate 1.0); LOCI_ROUTE_TRACE_AUDIT_RATE=0
+turns it off.
 """
 import json
 from datetime import datetime, timezone
@@ -53,7 +55,14 @@ def _audit_entries(audit_dir):
     return [json.loads(line) for line in path.read_text().splitlines()]
 
 
-def test_off_by_default(routed):
+def test_on_by_default(routed):
+    out = _route()
+    assert [r["finding_id"] for r in out["routed"]] == ["f-1", "f-3"]
+    assert [json.loads(e["inputs"])["sample_rate"] for e in _audit_entries(routed)] == [1.0]
+
+
+def test_rate_zero_turns_sampling_off(routed, monkeypatch):
+    monkeypatch.setenv("LOCI_ROUTE_TRACE_AUDIT_RATE", "0")
     out = _route()
     assert [r["finding_id"] for r in out["routed"]] == ["f-1", "f-3"]
     assert not routed.exists()
@@ -62,6 +71,7 @@ def test_off_by_default(routed):
 def test_tool_output_is_the_same_with_sampling_on(routed, monkeypatch):
     # Freeze the slow modulation state, which legitimately drifts between calls.
     monkeypatch.setattr(server, "observe", lambda *a, **k: None)
+    monkeypatch.setenv("LOCI_ROUTE_TRACE_AUDIT_RATE", "0")
     off = _route()
     monkeypatch.setenv("LOCI_ROUTE_TRACE_AUDIT_RATE", "1")
     on = _route()
@@ -79,10 +89,10 @@ def test_sampled_trace_is_ids_scores_and_overlaps_only(routed, monkeypatch):
     assert entry["evidence_provenance_tier"] == "deterministic_derived"
     assert json.loads(entry["inputs"]) == {
         "top_k": 3, "deduplicate": True, "agent_id": None,
-        "drive_state_given": False, "sample_rate": 1.0,
+        "drive_state_given": False, "sample_rate": 1.0, "include_trace": False,
     }
     output = json.loads(entry["output"])
-    assert output["query"] == ""
+    assert output["query"] == QUERY
     assert output["query_features"] == {"chars": len(QUERY), "tokens": 6}
     assert output["routed"] == [
         {"finding_id": "f-1", "investigation_id": "inv-1", "score": 0.91, "tier": "finding"},
@@ -108,7 +118,7 @@ def test_sampled_trace_is_ids_scores_and_overlaps_only(routed, monkeypatch):
     assert trace["policy"]["top_k"] == 3 and trace["policy"]["dedup_threshold"] == 0.80
     assert [r["finding_id"] for r in out["routed"]] == ["f-1", "f-3"]
     raw = json.dumps(entry)
-    for forbidden in (QUERY, "cluster alpha", "billing export", "scan of host-a", "billing job"):
+    for forbidden in ("cluster alpha", "billing export", "scan of host-a", "billing job"):
         assert forbidden not in raw
 
 
@@ -149,13 +159,13 @@ def test_replay_uses_stored_overlaps_against_a_new_threshold(routed, monkeypatch
 
 
 def test_keyword_drives_survive_without_the_query(routed, monkeypatch):
-    # "urgent" sets the urgency drive from the query text. The trace drops the
-    # text, so the drive must be carried in policy.drive_state for replay.
+    # "urgent" sets the urgency drive from the query text. Replay does not re-derive
+    # drives from the query, so the drive must be carried in policy.drive_state.
     monkeypatch.setenv("LOCI_ROUTE_TRACE_AUDIT_RATE", "1")
     json.loads(server.memory_route(query="urgent auth failure", top_k=3, deduplicate=True))
     [entry] = _audit_entries(routed)
     output = json.loads(entry["output"])
-    assert output["query"] == ""
+    assert output["query"] == "urgent auth failure"
     assert output["routing_trace"]["policy"]["drive_state"] == {
         "hunger": 0.0, "fatigue": 0.0, "urgency": 0.45}
     [result] = _simulate()["results"]
@@ -243,7 +253,7 @@ def test_policy_optimize_evaluation_skips_decisions_below_the_floor(routed, monk
     assert mixed["metrics"]["baseline_ids"] == 2 and mixed["metrics"]["removed_ids"] == 0
 
 @pytest.mark.parametrize("raw,expected", [
-    (None, 0.0), ("", 0.0), ("abc", 0.0), ("nan", 0.0), ("inf", 0.0),
+    (None, 1.0), ("", 1.0), ("0", 0.0), ("abc", 0.0), ("nan", 0.0), ("inf", 0.0),
     ("-1", 0.0), ("2", 1.0), ("0.25", 0.25),
 ])
 def test_rate_parsing(monkeypatch, raw, expected):
