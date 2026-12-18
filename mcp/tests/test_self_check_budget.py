@@ -300,3 +300,60 @@ def test_bad_budget_value_is_rejected(monkeypatch, tmp_path):
     Rig(monkeypatch, tmp_path)
     out = json.loads(server.memory_self_check(record=False, budget_s=-5))
     assert out == {"error": "budget_s must be >= 0 (0 = no budget), got -5"}
+
+
+# --------------------------------------------------------------------------- #
+# judge failures: reported, and not retried on every run
+# --------------------------------------------------------------------------- #
+FLAKY = "inv-b gateway relay alpha was rebooted"
+
+
+def _flaky_judge(rig):
+    def judge(prompt, **kw):
+        rig.judge_prompts.append(prompt)
+        rig.now += STEP_S
+        return None if FLAKY in prompt else CONTRADICT  # every provider failed
+    return judge
+
+
+def test_judge_failures_are_reported_not_read_as_clean(monkeypatch, tmp_path):
+    rig = Rig(monkeypatch, tmp_path)
+    monkeypatch.setattr(mllm, "call_llm", _flaky_judge(rig))
+    out = rig.run(budget_s=0, record=False)
+    assert out["degraded"] is True
+    assert out["degraded_checks"] == ["inv-b:llm_verify: incomplete: judge failed on 2 of 3 pairs"]
+    assert out["llm_verify_applied"] is False
+    # inv-b keeps the one pair the judge answered.
+    by_inv = {e["investigation_id"]: e["counts"]["contradiction"] for e in out["investigations"]}
+    assert by_inv == {"inv-a": 3, "inv-b": 1, "inv-c": 3}
+
+
+def test_all_judged_is_not_degraded(monkeypatch, tmp_path):
+    """Twin of the above: same fixture, a judge that always answers."""
+    rig = Rig(monkeypatch, tmp_path)
+    out = rig.run(budget_s=0, record=False)
+    assert out["degraded"] is False
+    assert out["degraded_checks"] == []
+    assert out["llm_verify_applied"] is True
+
+
+def test_failed_pairs_not_retried_within_window(monkeypatch, tmp_path):
+    rig = Rig(monkeypatch, tmp_path)
+    monkeypatch.setattr(mllm, "call_llm", _flaky_judge(rig))
+    rig.run(budget_s=0, record=False)
+    rig.judge_prompts.clear()
+    out = rig.run(budget_s=0, record=False)
+    assert rig.judge_prompts == []
+    assert out["degraded_checks"] == ["inv-b:llm_verify: incomplete: judge failed on 2 of 3 pairs"]
+
+
+def test_failed_pairs_retried_when_window_is_zero(monkeypatch, tmp_path):
+    """Twin: LOCI_MEMCHECK_JUDGE_RETRY_S=0 retries the failed pairs on every run."""
+    rig = Rig(monkeypatch, tmp_path)
+    monkeypatch.setenv("LOCI_MEMCHECK_JUDGE_RETRY_S", "0")
+    monkeypatch.setattr(mllm, "call_llm", _flaky_judge(rig))
+    rig.run(budget_s=0, record=False)
+    rig.judge_prompts.clear()
+    rig.run(budget_s=0, record=False)
+    assert len(rig.judge_prompts) == 2
+    assert all(FLAKY in p for p in rig.judge_prompts)
