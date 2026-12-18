@@ -111,7 +111,9 @@ class TestAdherenceBridge:
         out = evolve_policy("pol-p", PolicyBackend(home / "policies"), TrajectoryStore(home / "trajectories"),
                             adherence_dir=home / "adherence")
         # refinement weights: 1.0 * r_cor + (-0.1) * |r_step| = 1.0 - 0.001
-        assert (out["action"], out["steps_analyzed"], out["already_active"]) == ("promote", 5, True)
+        # Test-weakened-because: an already-active policy whose score would promote is reported as keep (review
+        # fixes 5), so the nightly does not count it as promoted every night; the reason shows the promote decision.
+        assert (out["action"], out["steps_analyzed"], out["reason"]) == ("keep", 5, "already_active: the score would promote, but the policy is already active")
         assert out["score"] == pytest.approx(0.999, abs=1e-12)
         # Test-weakened-because: promote of an already-active policy no longer bumps the version (review fixes 4)
         assert PolicyBackend(home / "policies").load("pol-p").metadata.version == 1
@@ -128,7 +130,7 @@ class TestAdherenceBridge:
         _policy(home, "pol-p")
         _adh(home, "pol-p", 5, 1.0)
         out = evolve_policy("pol-p", PolicyBackend(home / "policies"), TrajectoryStore(home / "trajectories"))
-        assert (out["action"], out["steps_analyzed"]) == ("promote", 5)
+        assert (out["action"], out["steps_analyzed"], out["reason"]) == ("keep", 5, "already_active: the score would promote, but the policy is already active")
 
 
 # ---------------------------------------------------------------------------
@@ -257,9 +259,18 @@ def call(home, monkeypatch):
     return go
 
 
-def _records(home, pid):
+def _graded_records(home, pid):
+    """The rows in the graded file (a bound owner's calls that ran)."""
     path = home / "adherence" / f"{pid}.jsonl"
     return [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
+
+
+def _records(home, pid):
+    """Every governed row of *pid*, in call order: the graded file plus ``unowned/`` (refusals, non-owner calls)."""
+    side = home / "adherence" / "unowned" / f"{pid}.jsonl"
+    rows = _graded_records(home, pid)
+    rows += [json.loads(line) for line in side.read_text().splitlines()] if side.exists() else []
+    return sorted(rows, key=lambda r: r["timestamp"])
 
 
 class TestLitellmCallUnderPolicy:
@@ -363,9 +374,9 @@ class TestNightly:
         return code, summary
 
     def test_promotes_and_demotes_from_adherence(self, home):
-        _policy(home, "pol-good")
+        _policy(home, "pol-good", status="demoted")       # a promote that changes something: re-promotion
         _policy(home, "pol-bad")
-        _adh(home, "pol-good", 5, 1.0)
+        _adh(home, "pol-good", 5, 1.0, context=PROBATION)
         _adh(home, "pol-bad", 5, 0.0)
         code, summary = self._run(home)
         assert code == 0
@@ -382,8 +393,8 @@ class TestNightly:
 
     def test_an_error_exits_non_zero(self, home):
         _adh(home, "pol-orphan", 5, 1.0)                      # rows for a policy that is not stored
-        _policy(home, "pol-good")
-        _adh(home, "pol-good", 5, 1.0)
+        _policy(home, "pol-good", status="demoted")
+        _adh(home, "pol-good", 5, 1.0, context=PROBATION)
         code, summary = self._run(home)
         assert code == 1
         assert (summary["status"], summary["errors"], summary["promoted"], summary["exit"]) == ("error", 1, 1, 1)
@@ -576,7 +587,7 @@ class TestReturnFromDemotion:
         self._evolve(home)
         _adh(home, "pol-r", 5, 1.0, start=10, ts="2026-08-02T00:00:00+00:00")
         out = self._evolve(home, now=datetime(2026, 8, 3, tzinfo=timezone.utc))
-        assert (out["action"], out["steps_analyzed"]) == ("promote", 5)
+        assert (out["action"], out["steps_analyzed"], out["reason"]) == ("keep", 5, "already_active: the score would promote, but the policy is already active")
         assert PolicyBackend(home / "policies").load("pol-r").metadata.status_since == "2026-07-01T00:00:00+00:00"
 
     def test_demotion_stamps_status_since(self, home):
@@ -611,7 +622,7 @@ class TestDiscoveryPhase:
         _policy(home, "pol-disc", discovery=True)
         _adh(home, "pol-disc", 5, 1.0)
         out = self._evolve(home, "pol-disc")
-        assert out["action"] == "promote"
+        assert (out["action"], out["reason"]) == ("keep", "already_active: the score would promote, but the policy is already active")
         assert out["score"] == pytest.approx(0.999, abs=1e-12)
 
     def test_trajectory_rows_keep_their_phase_weights(self, home):
@@ -623,7 +634,7 @@ class TestDiscoveryPhase:
         assert (out["action"], out["score"]) == ("keep", 0.5)       # discovery r_cor weight 0.5
         _adh(home, "pol-disc", 2, 1.0)
         out = self._evolve(home, "pol-disc")                         # (2 * 0.5 + 2 * 0.999) / 4
-        assert out["action"] == "promote"
+        assert (out["action"], out["reason"]) == ("keep", "already_active: the score would promote, but the policy is already active")
         assert out["score"] == pytest.approx(0.7495, abs=1e-12)
 
 
@@ -836,8 +847,8 @@ class TestF7ReportExcludesLabels:
 class TestF3StrayFilesAreSkipped:
     def test_a_manual_only_file_for_an_unknown_policy_is_skipped(self, home):
         _adh(home, "pol-stray", 3, 1.0, context={})          # e.g. policy_adherence_record with a made-up id
-        _policy(home, "pol-good")
-        _adh(home, "pol-good", 5, 1.0)
+        _policy(home, "pol-good", status="demoted")
+        _adh(home, "pol-good", 5, 1.0, context=PROBATION)
         code, summary = TestNightly()._run(home)
         assert code == 0
         assert (summary["status"], summary["skipped"], summary["errors"], summary["promoted"]) == ("ok", 1, 0, 1)

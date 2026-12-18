@@ -97,9 +97,10 @@ def caller_id() -> str:
 
 def caller_binding() -> "tuple[str, bool]":
     """``(caller_id(), bound)``: *bound* is True only when the id came from :func:`bound_agent_id` (the transport
-    vouched for it).  The process / "unknown" fallback is self-asserted, so it is never bound."""
+    vouched for it, and it is not "unknown").  The process / "unknown" fallback is self-asserted, so it is never
+    bound."""
     bound_id = bound_agent_id()
-    if bound_id:
+    if bound_id and bound_id != "unknown":     # A2A binds "unknown" for a token it cannot name: not an identity
         return bound_id, True
     return process_agent_id() or "unknown", False
 

@@ -14,7 +14,8 @@ def _owners_for_store(requested: Optional[list[str]]) -> "tuple[Optional[list[st
     followed by *requested* (deduplicated).  Only a bound caller may name owners; an unbound caller (stdio, a shared
     token, loopback with no token: its id is self-asserted) gets no owners, so DRPG grades none of the policy's
     calls."""
-    bound = caller_identity.bound_agent_id()
+    caller, is_bound = caller_identity.caller_binding()    # bound as "unknown" (A2A) counts as unbound
+    bound = caller if is_bound else None
     if requested is not None and not isinstance(requested, list):
         return None, "owners must be a list of agent ids"
     if requested and not bound:

@@ -313,7 +313,7 @@ class TestEvolvePolicy:
         for _ in range(2):
             store.push(policy.policy_id, _step(r_ret=1.0, r_cor=0.5))
         result = evolve_policy(policy.policy_id, backend, store)
-        assert (result["action"], result["already_active"]) == ("promote", True)
+        assert (result["action"], result["already_active"], result["reason"]) == ("keep", True, "already_active: the score would promote, but the policy is already active")
         assert (tmp_path / "policies" / f"{policy.policy_id}.json").read_bytes() == before
         m = backend.load(policy.policy_id).metadata
         assert (m.version, m.source, m.status) == (1, None, "active")

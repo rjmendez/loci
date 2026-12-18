@@ -32,7 +32,8 @@ from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Union
 
 from loci.adherence import (
-    PRODUCTION_SOURCE, REFUSAL_OUTCOMES, UNGRADED_OUTCOMES, UNKNOWN_CALLER, _label_value, default_adherence_dir,
+    PRODUCTION_SOURCE, REFUSAL_OUTCOMES, UNGRADED_OUTCOMES, UNKNOWN_CALLER, UNOWNED_SUBDIR, _label_value,
+    default_adherence_dir,
     is_owner_row, read_labels, read_records,
 )
 from loci.degeneracy import DEGENERATE, HINGE_REWARD, MIN_ARM_N, Verdict
@@ -376,14 +377,18 @@ def scan_adherence(policy_id: str, adherence_dir: Optional[Path] = None, limit: 
     refused = ungraded = unowned = 0
     last_ts: Optional[str] = None
     last_val: Optional[float] = None
-    for rec in read_records(base, policy_id, limit):
+    # The graded file, then the unowned side file (refusals and non-owner calls, written apart so a flood of them
+    # cannot rotate owner rows out of this window): side-file rows are only counted.
+    rows = [(rec, True) for rec in read_records(base, policy_id, limit)]
+    rows += [(rec, False) for rec in read_records(base / UNOWNED_SUBDIR, policy_id, limit)]
+    for rec, gradable in rows:
         ctx = rec.context if isinstance(rec.context, dict) else {}
         if ctx.get("source") != PRODUCTION_SOURCE:
             continue
         ts = parse_ts(rec.timestamp)
         if cutoff is not None and (ts is None or ts <= cutoff):
             continue
-        if ts is not None and (last_val is None or ts > last_val):
+        if gradable and ts is not None and (last_val is None or ts > last_val):
             last_val, last_ts = ts, rec.timestamp
         if ctx.get("outcome") in REFUSAL_OUTCOMES:
             refused += 1
@@ -393,7 +398,7 @@ def scan_adherence(policy_id: str, adherence_dir: Optional[Path] = None, limit: 
             continue
         if ctx.get("policy_applied") is not True:
             continue
-        if not is_owner_row(rec, owner_set):
+        if not gradable or not is_owner_row(rec, owner_set):
             unowned += 1
             continue
         governed.append((rec, bool(ctx.get("probation")), ctx.get("caller")))
@@ -449,7 +454,8 @@ def evolve_policy(
          (Policy.get_reward_vector_weights: its tier and discovery/refinement phase)
       3. Decide promote/demote/keep via PolicyPromoter
       4. Persist: promote of a demoted policy bumps the version, sets source "drpg-evolved" and status "active"
-         (promote of an already-active policy writes nothing: ``already_active``);
+         (promote of an already-active policy writes nothing and is reported as "keep" with
+         ``already_active`` and reason "already_active: ...");
          demote (only with at least MIN_STEPS_TO_DEMOTE steps, else "keep" with a reason) bumps the version,
          sets source "drpg-demoted" and status "demoted" -- once: an already-demoted policy is not rewritten
       5. Return summary dict
@@ -530,7 +536,10 @@ def evolve_policy(
             policy.metadata.updated_at = datetime.utcnow().isoformat() + "Z"
             store_needed = True
         else:
-            extra["already_active"] = True     # nothing changes, so nothing is written and the version stays
+            # nothing changes, so nothing is written, the version stays, and it is not counted as promoted
+            action = "keep"
+            extra["already_active"] = True
+            extra["reason"] = "already_active: the score would promote, but the policy is already active"
     elif action == "demote":
         if demoted:
             extra["already_demoted"] = True

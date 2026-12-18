@@ -20,7 +20,7 @@ from loci.adherence import AdherenceStore, PolicyAdherenceRecord, read_labels, r
 from loci.drpg import TrajectoryStore, evolve_policy
 from loci.policy import PolicyBackend
 from tests.test_drpg_local_loop import (  # noqa: F401  (home and call are fixtures)
-    ON_PROBATION, OWNER, REPO, _Recorder, _policy, _records, call, home,
+    ON_PROBATION, OWNER, REPO, _graded_records, _Recorder, _policy, _records, call, home,
 )
 
 
@@ -240,7 +240,7 @@ def test_promoting_an_active_policy_keeps_its_version(home, call):
         call(model="medium-tier", policy_id="p9", bound_as=OWNER)
     for _ in range(3):                              # nightly, three nights in a row
         out = _evolve(home, "p9")
-        assert (out["action"], out["already_active"]) == ("promote", True)
+        assert (out["action"], out["already_active"]) == ("keep", True)
     assert (home / "policies" / "p9.json").read_bytes() == before
     assert _meta(home, "p9") == ("active", 1)
 
@@ -353,3 +353,157 @@ def test_policy_store_by_an_unbound_caller_stores_no_owner(home, store_tool, mon
 def test_policy_store_refuses_an_unusable_owner(home, store_tool, bad):
     assert store_tool(bound_as="tok-agent", owners=[bad]) == {"error": f"invalid owner {bad!r}; nothing was stored"}
     assert list((home / "policies").glob("*.json")) == []
+
+
+# ---------------------------------------------------------------------------
+# Review fixes 5
+# ---------------------------------------------------------------------------
+
+def _flood(home, call, pid, n, bound_as="stranger"):
+    """*n* refused calls (context over the standard limit): no model runs, a row is still written."""
+    for _ in range(n):
+        out, rec = call(model="medium-tier", policy_id=pid, content="x" * 9000, bound_as=bound_as)
+        assert rec.models == []
+
+
+def test_a_stranger_refusal_flood_does_not_evict_the_owners_rows(home, call, monkeypatch):
+    from loci import adherence as adh
+    monkeypatch.setattr(adh, "append_bounded",
+                        lambda path, line, max_rows=50, keep_rotated=5, _real=adh.append_bounded:
+                        _real(path, line, max_rows=50, keep_rotated=keep_rotated))
+    _policy(home, "pf")
+    for _ in range(5):
+        call(rec=_Recorder(content=""), model="medium-tier", policy_id="pf", bound_as=OWNER)
+    _flood(home, call, "pf", 120)
+    _flood(home, call, "pf", 5, bound_as=None)
+    assert [r["context"]["caller"] for r in _graded_records(home, "pf")] == [OWNER] * 5
+    assert list((home / "adherence").glob("pf.jsonl.*")) == []
+    assert len(list((home / "adherence" / "unowned").glob("pf.jsonl.*"))) == 2     # the flood rotated its own file
+    out = _evolve(home, "pf")
+    # 125 refusals, rotated at 50 rows: the live side file holds the last 25, and only those are counted
+    assert (out["action"], out["steps_analyzed"], out["refused_calls"]) == ("demote", 5, 25)
+
+
+def test_without_a_flood_the_owners_rows_demote(home, call):
+    _policy(home, "pf")
+    for _ in range(5):
+        call(rec=_Recorder(content=""), model="medium-tier", policy_id="pf", bound_as=OWNER)
+    out = _evolve(home, "pf")
+    assert (out["action"], out["steps_analyzed"], out["refused_calls"]) == ("demote", 5, 0)
+
+
+def test_stranger_and_refusal_rows_go_to_the_unowned_file(home, call):
+    _policy(home, "pf")
+    call(model="medium-tier", policy_id="pf", bound_as="stranger")              # ran, not an owner
+    call(model="medium-tier", policy_id="pf", bound_as=None)                    # ran, unbound
+    _flood(home, call, "pf", 1, bound_as=OWNER)                                  # the owner's refusal
+    call(model="medium-tier", policy_id="pf", bound_as=OWNER)                   # the owner's graded call
+    unowned = [json.loads(line) for line in (home / "adherence" / "unowned" / "pf.jsonl").read_text().splitlines()]
+    assert [(r["context"]["caller"], r["context"]["outcome"]) for r in unowned] == \
+        [("stranger", "ok"), ("agent-a", "ok"), (OWNER, "context_over_limit")]
+    assert [unowned[1]["context"]["caller_bound"]] == [False]
+    assert [(r["context"]["caller"], r["context"]["outcome"]) for r in _graded_records(home, "pf")] == [(OWNER, "ok")]
+    out = _evolve(home, "pf")
+    assert (out["steps_analyzed"], out["refused_calls"], out["unowned_caller_calls"]) == (1, 1, 2)
+    report = AdherenceStore(home / "adherence").compute_report("pf", min_records=1, owners=[OWNER])
+    assert (report["record_count"], report["refused_count"], report["unowned_caller_count"]) == (1, 1, 2)
+
+
+def test_owner_rows_alone_still_rotate(home, call, monkeypatch):
+    from loci import adherence as adh
+    monkeypatch.setattr(adh, "append_bounded",
+                        lambda path, line, max_rows=3, keep_rotated=5, _real=adh.append_bounded:
+                        _real(path, line, max_rows=3, keep_rotated=keep_rotated))
+    _policy(home, "pf")
+    for _ in range(4):
+        call(model="medium-tier", policy_id="pf", bound_as=OWNER)
+    assert sorted(p.name for p in (home / "adherence").glob("pf.jsonl*")) == ["pf.jsonl", "pf.jsonl.1"]
+    assert not (home / "adherence" / "unowned").exists()
+
+
+def test_a_stranger_label_for_its_unowned_call_is_refused_not_a_manual_row(home, call):
+    sys.path.insert(0, str(REPO / "mcp"))
+    import caller_identity
+    import server
+    _policy(home, "pf")
+    out, _ = call(model="medium-tier", policy_id="pf", bound_as="stranger")
+    cid = out["policy"]["call_id"]
+    with caller_identity.bound("stranger"):
+        res = json.loads(server.policy_adherence_record(
+            policy_id="pf", call_id=cid, tier_requested="standard", model_requested="m", model_used="m",
+            was_downgraded=False, r_cor=0.0))
+    assert (res["recorded"], res["status"]) == (False, "not_owner")
+    assert not (home / "adherence" / "manual").exists()
+    # twin: an owner's own call is labelled
+    out, _ = call(model="medium-tier", policy_id="pf", bound_as=OWNER, call_id="call-30")
+    with caller_identity.bound(OWNER):
+        res = json.loads(server.policy_adherence_record(
+            policy_id="pf", call_id="call-30", tier_requested="standard", model_requested="m", model_used="m",
+            was_downgraded=False, r_cor=0.0))
+    assert res == {"recorded": True, "policy_id": "pf", "call_id": "call-30", "label": True}
+
+
+def test_a_row_bound_as_unknown_is_never_an_owner_row():
+    from loci.adherence import is_owner_row
+
+    def rec(caller):
+        return PolicyAdherenceRecord(policy_id="p", call_id="c", tier_requested="s", model_requested="m",
+                                     model_used="m", was_downgraded=False, r_cor=1.0, r_step=-0.01,
+                                     context={"caller": caller, "caller_bound": True})
+    assert is_owner_row(rec("unknown"), {"unknown"}) is False
+    assert is_owner_row(rec("a2a-agent"), {"a2a-agent"}) is True       # twin
+
+
+def test_a_caller_bound_as_unknown_is_unbound(identity):
+    with identity.bound("unknown"):
+        assert identity.caller_binding() == ("unknown", False)
+    with identity.bound("a2a-agent"):                                    # twin
+        assert identity.caller_binding() == ("a2a-agent", True)
+
+
+def test_policy_store_by_a_caller_bound_as_unknown_stores_no_owner(home, store_tool):
+    out = store_tool(bound_as="unknown")
+    assert (out["status"], out["owners"]) == ("stored", [])
+    assert store_tool(bound_as="unknown", owners=["ops"])["error"].startswith(
+        "owners can only be set by a transport-bound caller")
+    out = store_tool(bound_as="a2a-agent")                               # twin
+    assert out["owners"] == ["a2a-agent"]
+
+
+def test_promoting_an_active_policy_is_reported_as_keep(home, call):
+    _policy(home, "pk")
+    for _ in range(5):
+        call(model="medium-tier", policy_id="pk", bound_as=OWNER)
+    out = _evolve(home, "pk")
+    assert (out["action"], out["reason"], out["already_active"]) == \
+        ("keep", "already_active: the score would promote, but the policy is already active", True)
+    assert _meta(home, "pk") == ("active", 1)
+
+
+def test_the_nightly_does_not_count_an_active_policy_as_promoted(home, call):
+    from tests.test_drpg_local_loop import _nightly
+    _policy(home, "pk")
+    _demoted_by_owner(home, call, "pd")
+    for _ in range(5):
+        call(model="medium-tier", policy_id="pk", bound_as=OWNER)
+        call(model="medium-tier", policy_id="pd", call_id=ON_PROBATION, bound_as=OWNER)
+    module = _nightly()
+    code = module.main(["--loci-home", str(home), "--log", str(home / "nightly.jsonl")])
+    summary = json.loads((home / "nightly.jsonl").read_text().splitlines()[-1])
+    assert (code, summary["promoted"], summary["kept"]) == (0, 1, 1)
+    assert sorted((r["policy_id"], r["action"]) for r in summary["results"]) == [("pd", "promote"), ("pk", "keep")]
+
+
+def test_rows_in_the_unowned_file_stay_ungraded_after_their_caller_becomes_an_owner(home, call):
+    # The side file is outside the graded window by construction: adding an owner later does not reach back into it.
+    _policy(home, "pu")
+    for _ in range(5):
+        call(rec=_Recorder(content=""), model="medium-tier", policy_id="pu", bound_as="stranger")
+    pol = PolicyBackend(home / "policies").load("pu")
+    pol.metadata.owners = [OWNER, "stranger"]
+    PolicyBackend(home / "policies").store(pol)
+    assert _decision(_evolve(home, "pu")) == ("keep", 0, 5)
+    # twin: the same caller's calls made while it is an owner are graded
+    for _ in range(5):
+        call(rec=_Recorder(content=""), model="medium-tier", policy_id="pu", bound_as="stranger")
+    assert _decision(_evolve(home, "pu")) == ("demote", 5, 5)

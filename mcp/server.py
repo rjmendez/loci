@@ -13516,9 +13516,10 @@ def policy_adherence_record(
         )
         store = AdherenceStore()
         try:
-            from adherence import is_governed, read_records, record_label, rotated_out_call
+            from adherence import UNOWNED_SUBDIR, is_governed, read_records, record_label, rotated_out_call
             names_a_call = any(is_governed(r) and r.call_id == call_id
-                               for r in read_records(store.adherence_dir, policy_id, 5000))
+                               for d in (store.adherence_dir, store.adherence_dir / UNOWNED_SUBDIR)
+                               for r in read_records(d, policy_id, 5000))
             rotated_out = not names_a_call and rotated_out_call(store.adherence_dir, policy_id, call_id)
         except ValueError:
             names_a_call = rotated_out = False  # not a safe policy id: record_manual below refuses it

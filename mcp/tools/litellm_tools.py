@@ -6,10 +6,12 @@ import uuid
 from typing import Any, Dict, List, Optional
 
 import caller_identity
-from loci.adherence import GRADED_MAX_TOKENS_FLOOR, PRODUCTION_SOURCE, AdherenceStore, PolicyAdherenceRecord
+from loci.adherence import (
+    GRADED_MAX_TOKENS_FLOOR, PRODUCTION_SOURCE, REFUSAL_OUTCOMES, AdherenceStore, PolicyAdherenceRecord, is_owner_row,
+)
 from loci.litellm_client import LLMHTTPError, call_litellm_proxy, check_proxy_health
 from loci.policy import (
-    PolicyBackend, PolicyTier, downgrade_model_to_tier, effective_constraints_for, probation_selected,
+    PolicyBackend, PolicyTier, downgrade_model_to_tier, effective_constraints_for, policy_owners, probation_selected,
     probation_share,
 )
 
@@ -87,23 +89,30 @@ def _failure_outcome(exc: BaseException) -> str:
 
 
 def _record(policy_id: str, call_id: str, tier: str, requested: str, used: str, downgraded: bool, applied: bool,
-            probation: bool, outcome: str) -> bool:
+            probation: bool, outcome: str, owners: frozenset = frozenset()) -> bool:
     """One adherence row for a governed call, with the caller and whether the transport bound it
     (``caller_identity.caller_binding``); evolution grades it only for a bound owner, who alone may label it.  r_cor is 1.0
     only for outcome "ok"; failures, truncation and unparseable JSON are 0.0.  Refusals (REFUSAL_OUTCOMES) and
     UNGRADED_OUTCOMES (proxy errors; context-window rejections; failures under a max_tokens below
-    GRADED_MAX_TOKENS_FLOOR) are recorded with 0.0 but never graded by evolution."""
+    GRADED_MAX_TOKENS_FLOOR) are recorded with 0.0 but never graded by evolution.
+
+    Only a bound owner's call that ran is written to the graded file; a refusal (no model ran, so it is free to
+    repeat) and any call by a caller that is not a bound owner of *owners* go to ``unowned/<policy_id>.jsonl``, so a
+    flood of them cannot rotate the owner's rows out of the window evolution reads."""
     try:
         store = AdherenceStore()
     except OSError:
         return False
     caller, caller_bound = caller_identity.caller_binding()
-    return store.record(PolicyAdherenceRecord(
+    rec = PolicyAdherenceRecord(
         policy_id=policy_id, call_id=call_id, tier_requested=tier, model_requested=requested,
         model_used=used, was_downgraded=downgraded, r_cor=1.0 if outcome == "ok" else 0.0, r_step=CALL_STEP_COST,
         context={"source": PRODUCTION_SOURCE, "policy_applied": applied, "probation": probation, "outcome": outcome,
                  "caller": caller, "caller_bound": caller_bound},
-    ))
+    )
+    if outcome in REFUSAL_OUTCOMES or not is_owner_row(rec, owners):
+        return store.record_unowned(rec)
+    return store.record(rec)
 
 
 def register(mcp_server):
@@ -135,6 +144,7 @@ def register(mcp_server):
         but never graded.
         """
         policy_info: Optional[Dict[str, Any]] = None
+        owners: frozenset = frozenset()
         limit: Optional[int] = None
         call_id = _new_call_id()
         if policy_id:
@@ -144,6 +154,7 @@ def register(mcp_server):
                 return json.dumps({"error": f"{exc}; the model was not called", "model": ""})
             if policy is None:
                 return json.dumps({"error": f"policy not found: {policy_id}; the model was not called", "model": ""})
+            owners = policy_owners(policy)
             constraints = effective_constraints_for(policy)
             probation = False
             if constraints is None and probation_selected(call_id, probation_share()):
@@ -165,7 +176,7 @@ def register(mcp_server):
             if policy_info is not None:
                 policy_info["adherence_recorded"] = _record(
                     policy_id, call_id, tier_enum.value, model, used, bool(was_rewritten), policy_info["applied"],
-                    policy_info["probation"], outcome)
+                    policy_info["probation"], outcome, owners)
                 result["policy"] = policy_info
             return json.dumps(result)
 

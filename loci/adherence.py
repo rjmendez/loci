@@ -51,6 +51,9 @@ UNKNOWN_CALLER = "unknown"
 #: bounds, so neither can rotate governed rows out of the read window.
 LABELS_SUBDIR = "labels"
 MANUAL_SUBDIR = "manual"
+#: Governed rows that are never graded, kept beside the graded file: refusals (no model ran) and calls by a caller
+#: that is not a bound owner.  Their own file and bounds: a flood of them cannot rotate the owners' rows out.
+UNOWNED_SUBDIR = "unowned"
 
 KEEP_ROTATED_DEFAULT = 5
 KEEP_ROTATED_ENV = "LOCI_ADHERENCE_KEEP_ROTATED"
@@ -282,6 +285,11 @@ class AdherenceStore:
         """
         return self._append(self.adherence_dir, rec)
 
+    def record_unowned(self, rec: PolicyAdherenceRecord) -> bool:
+        """Append a governed row that is never graded (a refusal, or a caller that is not a bound owner) to
+        ``unowned/<policy_id>.jsonl``: counted in reports and evolution, never a step, never in the graded window."""
+        return self._append(self.adherence_dir / UNOWNED_SUBDIR, rec)
+
     def record_manual(self, rec: PolicyAdherenceRecord) -> bool:
         """Append a manual (policy_adherence_record) row to ``manual/<policy_id>.jsonl``: reported, never a step."""
         return self._append(self.adherence_dir / MANUAL_SUBDIR, rec)
@@ -312,7 +320,7 @@ class AdherenceStore:
             "avg_r_step": float,
         }
         """
-        main = self.read(policy_id)
+        main = self.read(policy_id) + read_records(self.adherence_dir / UNOWNED_SUBDIR, policy_id)
         governed_ids = {r.call_id for r in main if is_governed(r)}
         refused = sum(1 for r in main if is_governed(r) and is_refusal(r))
         ungraded = sum(1 for r in main if is_governed(r) and is_ungraded(r))

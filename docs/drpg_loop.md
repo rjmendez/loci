@@ -96,7 +96,8 @@ default) records one adherence row per call in `~/.loci/adherence/{policy_id}.js
 | `context_over_limit` | (0.0, not graded) | refusal: context longer than the effective `max_context_chars`; not sent |
 | `tier_forbids_model` | (0.0, not graded) | refusal: the policy's tier allows no model; not sent |
 
-**Refusals are not graded.** The two refusal outcomes (`loci.adherence.REFUSAL_OUTCOMES`) are recorded, counted as
+**Refusals are not graded.** The two refusal outcomes (`loci.adherence.REFUSAL_OUTCOMES`) are recorded (in
+`adherence/unowned/`, see Owner-only grading), counted as
 `refused_calls` in the evolve result and `refused_count` in the adherence report, and never become steps: the model
 never ran, and a caller that keeps breaking a policy must not be able to demote it (and switch it off) for everyone.
 Likewise `error`, `context_window_exceeded` and `caller_max_tokens` (`UNGRADED_OUTCOMES`) are counted as
@@ -146,8 +147,20 @@ a token-bound caller (a new `policy_id`), or, as the operator, add `"owners": ["
 `~/.loci/policies/<policy_id>.json` (the agent id is the name its token maps to in `LOCI_MCP_AGENT_TOKENS`); there
 is no MCP tool that changes the owners of an existing policy.
 
-**Promote does not rewrite an active policy.** Promoting an already-active policy writes nothing and reports
-`already_active: true`; only re-promotion of a demoted policy bumps the version.
+**Only owner rows sit in the graded file.** `litellm_call` writes a bound owner's calls that ran to
+`adherence/{policy_id}.jsonl`, the file evolution reads. Refusals (no model ran, so they cost nothing to repeat) and
+calls by any caller that is not a bound owner go to `adherence/unowned/{policy_id}.jsonl`, which has its own
+rotation. A flood of refused or stranger calls therefore cannot rotate the owner's rows out of the read window.
+Evolution and `policy_adherence_report` read both files: the side file is counted, never graded.
+
+A caller bound as `"unknown"` (A2A binds it for a session token it cannot name) is treated as unbound: it owns
+nothing, and `policy_store` from it stores no owners.
+
+**Promote does not rewrite an active policy.** When the score would promote a policy that is already active,
+evolution writes nothing and reports `action: "keep"`, `already_active: true`,
+`reason: "already_active: the score would promote, but the policy is already active"`. `policy_evolve_all` and the
+nightly summary therefore count only real re-promotions as promoted. Only re-promotion of a demoted policy bumps the
+version.
 
 **Outcome labels.** The result's `policy.call_id` names the row. `policy_adherence_record(policy_id, call_id=<that id>, r_cor=...)`
 from the **same caller**, when that caller is transport-bound and an owner of the policy, writes a label to `adherence/labels/{policy_id}.jsonl`: its r_cor (0..1; the latest wins)
