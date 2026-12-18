@@ -890,3 +890,37 @@ def test_a_terminated_brace_inside_a_json_string_is_redacted_whole():
     """Twin: a closed braced value inside a JSON string is taken whole and the string keeps its quotes."""
     assert (tool_audit.scrub('{"a": "pwd={x;y}", "b": "public"}')
             == '{"a": "pwd=<redacted>", "b": "public"}')
+
+
+# ---- round 3 of #576: a braced ODBC value holding '"' before a delimiter --------------------------------------------
+
+@pytest.mark.parametrize("secret", ['Pwd={a" b};Uid=x', 'Pwd={a",b};Uid=x', 'Pwd={a"};Uid=x', 'Pwd={"};Uid=x'])
+def test_a_braced_value_with_a_quote_before_a_delimiter_is_redacted_whole(secret):
+    """Inside braces a '"' followed by a space , or } is still part of the secret; only a JSON boundary ends it."""
+    assert tool_audit.scrub(secret) == "Pwd=<redacted>;Uid=x"
+
+
+@pytest.mark.parametrize("secret,expected", [
+    ('Pwd={a" b}', "Pwd=<redacted>"),                       # at the end of the text
+    ('Pwd={a" b};c}=1', "Pwd=<redacted>;c}=1"),             # the value ends at the first single '}'
+    ('{"a": "pwd={x", "b": "public"}', '{"a": "pwd=<redacted>", "b": "public"}'),
+    ('{"a":"pwd={x","b":"public"}', '{"a":"pwd=<redacted>","b":"public"}'),
+    ('{"a": "pwd={x", "b": "public", "c": "y}"}', '{"a": "pwd=<redacted>", "b": "public", "c": "y}"}'),
+])
+def test_a_braced_value_with_a_quote_stops_at_its_brace_or_at_a_json_boundary(secret, expected):
+    """Twins: the braced value with '"' still ends at its own '}', and never runs over a '", "' JSON boundary."""
+    assert tool_audit.scrub(secret) == expected
+
+
+def test_a_braced_value_up_to_the_cap_is_redacted_whole():
+    """The braced value is capped at _BRACED_MAX characters so that many unterminated '{' cost linear time
+    ("pwd={a " * 8000 took 70 s when each '{' scanned to the end of the text)."""
+    body = "a" * (tool_audit._BRACED_MAX - 2) + " b"
+    assert len(body) == tool_audit._BRACED_MAX
+    assert tool_audit.scrub("Pwd={" + body + "};Uid=x") == "Pwd=<redacted>;Uid=x"
+
+
+def test_a_braced_value_past_the_cap_falls_back_to_the_unquoted_value():
+    """Twin: one character past the cap the brace is not taken whole; the unquoted value redacts up to the '}'."""
+    body = "a" * (tool_audit._BRACED_MAX + 1)
+    assert tool_audit.scrub("Pwd={" + body + "};Uid=x") == "Pwd=<redacted>};Uid=x"
