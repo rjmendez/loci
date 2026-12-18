@@ -40,6 +40,7 @@ __all__ = [
     "llm_available",
     "embeddings_available",
     "call_llm",
+    "judge_chain",
     "embed_texts",
     "cosine",
 ]
@@ -172,7 +173,7 @@ def _openrouter_enabled() -> bool:
 
 
 def _call_openrouter(prompt: str, json_mode: bool, timeout: float,
-                     max_tokens: int) -> str | None:
+                     max_tokens: int, answered: dict | None = None) -> str | None:
     """Free/cheap ladder. Reuses mcp/openrouter.py so the ladder and its
     HTTP-200-with-error-envelope handling live in one place."""
     try:
@@ -186,6 +187,8 @@ def _call_openrouter(prompt: str, json_mode: bool, timeout: float,
     if not first.get("ok"):
         _log.warning("openrouter declined: %s", str(first.get("why") or "")[:160])
         return None
+    if answered is not None and first.get("model"):
+        answered["model"] = str(first["model"])
     return first.get("text") or None
 
 
@@ -202,6 +205,46 @@ def _provider_order() -> list:
         if p not in order:
             order.append(p)
     return order
+
+
+def _anthropic_model() -> str:
+    return os.environ.get("MEMCHECK_ANTHROPIC_MODEL", "claude-haiku-4-5")
+
+
+def _copilot_model() -> str:
+    return os.environ.get("MEMCHECK_COPILOT_MODEL", "claude-sonnet-4.6")
+
+
+def _openrouter_models() -> str:
+    try:
+        import openrouter
+        return ",".join(openrouter.DEFAULT_LADDER)
+    except Exception:
+        return "openrouter"
+
+
+def judge_chain() -> list:
+    """The (provider, model) pairs call_llm would try, in order, for a default call.
+
+    Anything that changes which provider or model can answer changes this list:
+    MEMCHECK_LLM_PROVIDER, the provider keys, LOCI_MEMCHECK_NO_REMOTE, and each
+    provider's model. A cache of judge replies keys on it, so a reply from one
+    configuration is never served under another.
+    """
+    chain = []
+    for provider in _provider_order():
+        if provider == "anthropic":
+            if _anthropic_key():
+                chain.append(("anthropic", _anthropic_model()))
+        elif provider == "copilot":
+            if _copilot_token():
+                chain.append(("copilot", _copilot_model()))
+        elif provider == "openrouter":
+            if _openrouter_enabled():
+                chain.append(("openrouter", _openrouter_models()))
+        else:  # call_llm sends any other name to the local tier
+            chain.append((provider, _llm_model()))
+    return chain
 
 
 def _post_json(url: str, payload: dict, headers: dict, timeout: float) -> dict | None:
@@ -225,8 +268,13 @@ def call_llm(
     timeout: float = 60.0,
     max_tokens: int = 1024,
     model: str | None = None,
+    report: dict | None = None,
 ) -> str | None:
     """Single-shot completion against the resolved provider. None on any failure.
+
+    ``report`` (optional) receives ``provider`` and ``model`` of the provider that
+    answered, so a caller that keeps the reply can say where it came from: the
+    first-choice provider or a fallback.
 
     json_mode hints the backend to emit JSON (Ollama ``format=json``; for cloud
     providers it is folded into the prompt by the caller). Fail-open: returns
@@ -251,19 +299,27 @@ def call_llm(
             continue
         if provider == "openrouter" and not _openrouter_enabled():
             continue
+        answered: dict = {}
         try:
             if provider == "anthropic":
                 out = _call_anthropic(prompt, timeout, max_tokens)
+                answered_model = _anthropic_model()
             elif provider == "copilot":
                 out = _call_copilot(prompt, timeout, max_tokens)
+                answered_model = _copilot_model()
             elif provider == "openrouter":
-                out = _call_openrouter(prompt, json_mode, timeout, max_tokens)
+                out = _call_openrouter(prompt, json_mode, timeout, max_tokens, answered=answered)
+                answered_model = answered.get("model") or _openrouter_models()
             else:
                 out = _call_ollama(prompt, json_mode, timeout, model=model)
+                answered_model = model or _llm_model()
         except Exception as exc:  # noqa: BLE001 — fail-open, but say which one
             _log.warning("call_llm provider=%s raised, trying next: %r", provider, exc)
             continue
         if out:
+            if report is not None:
+                report["provider"] = provider
+                report["model"] = answered_model
             return out
         _log.warning("call_llm provider=%s returned nothing, trying next", provider)
     _log.warning("call_llm: every provider failed (tried %s)", ", ".join(order))
@@ -330,7 +386,7 @@ def _warn_if_truncated(prompt: str, prompt_tokens: int, model: str) -> None:
 
 
 def _call_anthropic(prompt: str, timeout: float, max_tokens: int) -> str | None:
-    model = os.environ.get("MEMCHECK_ANTHROPIC_MODEL", "claude-haiku-4-5")
+    model = _anthropic_model()
     data = _post_json(
         "https://api.anthropic.com/v1/messages",
         {
@@ -353,7 +409,7 @@ def _call_anthropic(prompt: str, timeout: float, max_tokens: int) -> str | None:
 
 
 def _call_copilot(prompt: str, timeout: float, max_tokens: int) -> str | None:
-    model = os.environ.get("MEMCHECK_COPILOT_MODEL", "claude-sonnet-4.6")
+    model = _copilot_model()
     data = _post_json(
         "https://api.githubcopilot.com/chat/completions",
         {

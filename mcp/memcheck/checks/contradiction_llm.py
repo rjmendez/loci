@@ -75,16 +75,35 @@ Return ONLY valid JSON, no other text:
 {{"contradict": true or false, "claim": "<the specific fact in dispute, or empty>"}}"""
 
 
+class JudgeReply(str):
+    """A judge reply that carries ``answered_by``: the provider and model that wrote it."""
+
+    answered_by: Optional[dict] = None
+
+
+def _default_judge(prompt: str):
+    from .. import llm as _llm
+
+    report: dict = {}
+    # The judge prompt asks for a JSON object, so ask the server for JSON mode. Without it some local
+    # models (Gemma 4 on Ollama) do not stop and the call runs to its timeout: measured 41 s with no
+    # answer versus 4 s with JSON mode, which made every pair look like "the judge returned nothing".
+    out = _llm.call_llm(prompt, json_mode=True, report=report)
+    if not out:
+        return out
+    reply = JudgeReply(out)
+    if report.get("provider"):
+        reply.answered_by = {"provider": report["provider"], "model": report.get("model")}
+    return reply
+
+
 def _wire(embed_fn, llm_fn, cosine_fn):
     """Late-bind the default llm backend so the module imports without it."""
     if embed_fn is None or llm_fn is None or cosine_fn is None:
         from .. import llm as _llm
 
         embed_fn = embed_fn or _llm.embed_texts
-        # The judge prompt asks for a JSON object, so ask the server for JSON mode. Without it some local
-        # models (Gemma 4 on Ollama) do not stop and the call runs to its timeout: measured 41 s with no
-        # answer versus 4 s with JSON mode, which made every pair look like "the judge returned nothing".
-        llm_fn = llm_fn or (lambda prompt: _llm.call_llm(prompt, json_mode=True))
+        llm_fn = llm_fn or _default_judge
         cosine_fn = cosine_fn or _llm.cosine
     return embed_fn, llm_fn, cosine_fn
 
@@ -243,6 +262,9 @@ def _gate_and_judge(
                 if cache is not None:
                     cache.put_judge_failure(prompt)
                 continue
+            answered_by = getattr(reply, "answered_by", None)
+            if answered_by:
+                parsed = {**parsed, "answered_by": answered_by}
             if cache is not None:
                 cache.put_judgement(prompt, parsed)
         if not bool(parsed.get("contradict")):

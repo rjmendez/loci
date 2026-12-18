@@ -14,13 +14,17 @@ Fakes stand in for the dependencies only (embeddings, the LLM, Qdrant recording,
 the clock). The unit under test, memory_self_check, runs unmodified.
 """
 import json
+import sqlite3
 import threading
 import time
 
+import openrouter
 import pytest
-
 import server
 from memcheck import llm as mllm
+from memcheck.cache import MemcheckCache
+
+_REAL_CALL_LLM = mllm.call_llm
 
 CONTRADICT = json.dumps({"contradict": True, "claim": "state"})
 STEP_S = 30.0  # fake seconds each judge call takes
@@ -58,6 +62,12 @@ class Rig:
         monkeypatch.delenv("LOCI_MEMCHECK_CACHE", raising=False)
         monkeypatch.delenv("LOCI_SELF_CHECK_BUDGET_S", raising=False)
         monkeypatch.delenv("MEMCHECK_LLM_CONTRADICTION", raising=False)
+        # The judge chain is part of the cache key: pin it to local Ollama only.
+        for var in ("ANTHROPIC_API_KEY", "GITHUB_COPILOT_OAUTH_TOKEN", "GITHUB_TOKEN",
+                    "MEMCHECK_LLM_PROVIDER", "LOCI_MEMCHECK_NO_REMOTE",
+                    "MEMCHECK_ANTHROPIC_MODEL", "MEMCHECK_COPILOT_MODEL"):
+            monkeypatch.delenv(var, raising=False)
+        monkeypatch.setattr(openrouter, "available", lambda: False)
         monkeypatch.setattr(server, "_self_check_clock", lambda: self.now)
         monkeypatch.setattr(mllm, "embed_texts", self.embed)
         monkeypatch.setattr(mllm, "call_llm", self.judge)
@@ -400,3 +410,323 @@ def test_failed_pairs_retried_when_window_is_zero(monkeypatch, tmp_path):
     rig.run(budget_s=0, record=False)
     assert len(rig.judge_prompts) == 2
     assert all(FLAKY in p for p in rig.judge_prompts)
+
+
+# --------------------------------------------------------------------------- #
+# review fixes (PR #572): judge-chain cache key, contradiction gate, corrupt rows
+# --------------------------------------------------------------------------- #
+def _use_anthropic(monkeypatch, model):
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "test-key")
+    monkeypatch.setenv("MEMCHECK_ANTHROPIC_MODEL", model)
+
+
+def test_call_llm_reports_the_fallback_provider_that_answered(monkeypatch, tmp_path):
+    Rig(monkeypatch, tmp_path)
+    _use_anthropic(monkeypatch, "claude-x")
+    ollama_calls = []
+    monkeypatch.setattr(mllm, "_call_ollama", lambda *a, **k: ollama_calls.append(a) or None)
+    monkeypatch.setattr(mllm, "_call_anthropic", lambda prompt, timeout, max_tokens: "from-anthropic")
+    report: dict = {}
+    assert _REAL_CALL_LLM("judge this", report=report) == "from-anthropic"
+    assert len(ollama_calls) == 1
+    assert report == {"provider": "anthropic", "model": "claude-x"}
+
+
+def test_call_llm_reports_ollama_when_it_answers(monkeypatch, tmp_path):
+    """Twin: same config, Ollama answers first."""
+    Rig(monkeypatch, tmp_path)
+    _use_anthropic(monkeypatch, "claude-x")
+    anthropic_calls = []
+    monkeypatch.setattr(mllm, "_call_ollama", lambda *a, **k: "from-ollama")
+    monkeypatch.setattr(mllm, "_call_anthropic",
+                        lambda *a: anthropic_calls.append(a) or "from-anthropic")
+    report: dict = {}
+    assert _REAL_CALL_LLM("judge this", report=report) == "from-ollama"
+    assert anthropic_calls == []
+    assert report == {"provider": "ollama", "model": "fake-judge"}
+
+
+def _judge_rows(rig):
+    db = sqlite3.connect(str(rig.root / "_memcheck_cache.sqlite"))
+    try:
+        return [json.loads(v) for (v,) in db.execute("SELECT v FROM judge")]
+    finally:
+        db.close()
+
+
+def test_fallback_verdict_is_stored_with_the_provider_that_answered(monkeypatch, tmp_path):
+    rig = Rig(monkeypatch, tmp_path)
+    _use_anthropic(monkeypatch, "claude-x")
+    monkeypatch.setattr(mllm, "call_llm", _REAL_CALL_LLM)
+    monkeypatch.setattr(mllm, "_call_ollama", lambda *a, **k: None)
+    monkeypatch.setattr(mllm, "_call_anthropic", lambda *a: CONTRADICT)
+    out = rig.run(budget_s=0, record=False)
+    assert out["counts"]["contradiction"] == 9
+    rows = _judge_rows(rig)
+    assert len(rows) == 9
+    assert [r["answered_by"] for r in rows] == [{"provider": "anthropic", "model": "claude-x"}] * 9
+
+
+def test_ollama_verdict_is_stored_with_ollama(monkeypatch, tmp_path):
+    """Twin: same fixture, Ollama answers; the rows name Ollama and its model."""
+    rig = Rig(monkeypatch, tmp_path)
+    _use_anthropic(monkeypatch, "claude-x")
+    monkeypatch.setattr(mllm, "call_llm", _REAL_CALL_LLM)
+    monkeypatch.setattr(mllm, "_call_ollama", lambda *a, **k: CONTRADICT)
+    monkeypatch.setattr(mllm, "_call_anthropic", lambda *a: None)
+    rig.run(budget_s=0, record=False)
+    rows = _judge_rows(rig)
+    assert [r["answered_by"] for r in rows] == [{"provider": "ollama", "model": "fake-judge"}] * 9
+
+
+def test_changing_a_fallback_model_is_a_cache_miss(monkeypatch, tmp_path):
+    rig = Rig(monkeypatch, tmp_path)
+    _use_anthropic(monkeypatch, "claude-x")
+    rig.run(budget_s=0, record=False)
+    rig.judge_prompts.clear()
+    monkeypatch.setenv("MEMCHECK_ANTHROPIC_MODEL", "claude-y")
+    rig.run(budget_s=0, record=False)
+    assert len(rig.judge_prompts) == 9
+
+
+def test_unchanged_judge_chain_is_a_cache_hit(monkeypatch, tmp_path):
+    """Twin: same chain on the second run, every judgement served from the cache."""
+    rig = Rig(monkeypatch, tmp_path)
+    _use_anthropic(monkeypatch, "claude-x")
+    rig.run(budget_s=0, record=False)
+    rig.judge_prompts.clear()
+    rig.run(budget_s=0, record=False)
+    assert rig.judge_prompts == []
+
+
+def test_no_remote_switch_is_a_cache_miss(monkeypatch, tmp_path):
+    rig = Rig(monkeypatch, tmp_path)
+    monkeypatch.setattr(openrouter, "available", lambda: True)
+    rig.run(budget_s=0, record=False)
+    rig.judge_prompts.clear()
+    monkeypatch.setenv("LOCI_MEMCHECK_NO_REMOTE", "1")
+    rig.run(budget_s=0, record=False)
+    assert len(rig.judge_prompts) == 9
+
+
+def test_judge_chain_lists_each_usable_provider_and_model(monkeypatch, tmp_path):
+    Rig(monkeypatch, tmp_path)
+    _use_anthropic(monkeypatch, "claude-x")
+    monkeypatch.setattr(openrouter, "available", lambda: True)
+    assert mllm.judge_chain() == [
+        ("ollama", "fake-judge"),
+        ("openrouter", ",".join(openrouter.DEFAULT_LADDER)),
+        ("anthropic", "claude-x"),
+    ]
+    monkeypatch.setenv("LOCI_MEMCHECK_NO_REMOTE", "1")
+    assert mllm.judge_chain() == [("ollama", "fake-judge"), ("anthropic", "claude-x")]
+
+
+# --- the contradiction gate: a budget-cut investigation keeps no lexical verdicts ---
+def _lexical_rig(monkeypatch, tmp_path):
+    rig = Rig(monkeypatch, tmp_path)
+    texts = _texts("inv-c")
+    texts[1] = "inv-c gateway relay alpha is not enabled on the north mast"
+    _write_inv(rig.root, "inv-c", texts)
+    return rig
+
+
+def test_lexical_check_fires_on_the_gate_fixture(monkeypatch, tmp_path):
+    """Precondition for the two gate tests: inv-c has lexical contradictions."""
+    rig = _lexical_rig(monkeypatch, tmp_path)
+    out = json.loads(server.memory_self_check(investigation_id="inv-c", record=False))
+    assert out["counts"]["contradiction"] == 2
+    assert rig.judge_prompts == []
+
+
+def test_budget_cut_investigation_records_no_contradiction_verdicts(monkeypatch, tmp_path):
+    rig = _lexical_rig(monkeypatch, tmp_path)
+    out = rig.run(budget_s=100)
+    assert _unchecked(out)[-1] == ("inv-c", "budget exhausted before the llm pass started")
+    inv_c = next(e for e in out["investigations"] if e["investigation_id"] == "inv-c")
+    assert inv_c["counts"]["contradiction"] == 0
+    assert [v["verdict_type"] for v in inv_c["verdicts"]] == [UNSUP] * 3
+    assert [r for r in _recorded(rig) if r[0] == "inv-c"] == [("inv-c", UNSUP)] * 3
+
+
+def test_checked_investigation_records_its_contradiction_verdicts(monkeypatch, tmp_path):
+    """Twin: same fixture, enough budget, inv-c's LLM-verified verdicts are recorded."""
+    rig = _lexical_rig(monkeypatch, tmp_path)
+    out = rig.run(budget_s=0)
+    assert out["unchecked_investigations"] == []
+    inv_c = next(e for e in out["investigations"] if e["investigation_id"] == "inv-c")
+    assert inv_c["counts"]["contradiction"] == 3
+    assert [r for r in _recorded(rig) if r[0] == "inv-c"] == sorted([("inv-c", CONTRA)] * 3 + [("inv-c", UNSUP)] * 3)
+
+
+# --- a corrupt cache row is a miss, and is deleted ---
+def _corrupt(rig, judge_value, emb_value):
+    db = sqlite3.connect(str(rig.root / "_memcheck_cache.sqlite"))
+    try:
+        db.execute("UPDATE judge SET v = ?", (judge_value,))
+        if emb_value is not None:
+            db.execute("UPDATE emb SET v = ?", (emb_value,))
+        db.commit()
+    finally:
+        db.close()
+
+
+def test_corrupt_cache_rows_are_misses_and_get_replaced(monkeypatch, tmp_path):
+    rig = Rig(monkeypatch, tmp_path)
+    rig.run(budget_s=0, record=False)
+    _corrupt(rig, "{not json", b"\x01\x02\x03")
+    rig.judge_prompts.clear()
+    rig.embed_batches.clear()
+
+    out = rig.run(budget_s=0, record=False)
+    assert out["degraded_checks"] == []
+    assert out["llm_verify_applied"] is True
+    assert out["counts"]["contradiction"] == 9
+    assert len(rig.judge_prompts) == 9
+    assert sum(len(b) for b in rig.embed_batches) == 9
+    # The bad rows were replaced with good ones: the third run is free.
+    rig.judge_prompts.clear()
+    rig.embed_batches.clear()
+    rig.run(budget_s=0, record=False)
+    assert rig.judge_prompts == []
+    assert rig.embed_batches == []
+
+
+def test_non_object_judge_row_is_a_miss(monkeypatch, tmp_path):
+    rig = Rig(monkeypatch, tmp_path)
+    rig.run(budget_s=0, record=False)
+    _corrupt(rig, "[1, 2]", None)
+    rig.judge_prompts.clear()
+    out = rig.run(budget_s=0, record=False)
+    assert out["degraded_checks"] == []
+    assert len(rig.judge_prompts) == 9
+
+
+def test_intact_cache_rows_are_hits(monkeypatch, tmp_path):
+    """Twin of the corrupt-row tests: rows rewritten with their own values stay hits."""
+    rig = Rig(monkeypatch, tmp_path)
+    rig.run(budget_s=0, record=False)
+    db = sqlite3.connect(str(rig.root / "_memcheck_cache.sqlite"))
+    try:
+        judge_vals = {v for (v,) in db.execute("SELECT v FROM judge")}
+        emb_vals = {bytes(v) for (v,) in db.execute("SELECT v FROM emb")}
+    finally:
+        db.close()
+    assert len(judge_vals) == 1 and len(emb_vals) == 1
+    _corrupt(rig, judge_vals.pop(), emb_vals.pop())
+    rig.judge_prompts.clear()
+    rig.embed_batches.clear()
+    rig.run(budget_s=0, record=False)
+    assert rig.judge_prompts == []
+    assert rig.embed_batches == []
+
+
+def test_cache_deletes_corrupt_rows(tmp_path):
+    cache = MemcheckCache(tmp_path / "c.sqlite", embed_model="e", judge_model="j")
+    cache.put_judgement("p", {"contradict": False})
+    cache.put_vectors(["t"], [[1.0, 2.0]])
+    assert cache.get_judgement("p") == {"contradict": False}
+    assert cache.get_vectors(["t"]) == [[1.0, 2.0]]
+    cache.close()
+    db = sqlite3.connect(str(tmp_path / "c.sqlite"))
+    db.execute("UPDATE judge SET v = '{'")
+    db.execute("UPDATE emb SET v = ?", (b"\x01",))
+    db.commit()
+    db.close()
+    assert cache.get_judgement("p") is None
+    assert cache.get_vectors(["t"]) == [None]
+    cache.close()
+    db = sqlite3.connect(str(tmp_path / "c.sqlite"))
+    try:
+        assert db.execute("SELECT COUNT(*) FROM judge").fetchone()[0] == 0
+        assert db.execute("SELECT COUNT(*) FROM emb").fetchone()[0] == 0
+    finally:
+        db.close()
+
+
+# --- nits: cache closed on error, bad budget env, investigation_id must be a dir ---
+class _RecordingCache:
+    def __init__(self, real):
+        self.real = real
+        self.closes = 0
+
+    def __getattr__(self, name):
+        return getattr(self.real, name)
+
+    def close(self):
+        self.closes += 1
+        self.real.close()
+
+
+def _recording_cache(monkeypatch, rig):
+    made = []
+    real_factory = server._memcheck_cache
+
+    def factory():
+        c = _RecordingCache(real_factory())
+        made.append(c)
+        return c
+    monkeypatch.setattr(server, "_memcheck_cache", factory)
+    return made
+
+
+def test_cache_closed_when_the_check_raises(monkeypatch, tmp_path):
+    rig = Rig(monkeypatch, tmp_path)
+    made = _recording_cache(monkeypatch, rig)
+
+    class StoreBroken(Exception):
+        pass
+
+    def broken(path):
+        raise StoreBroken("findings store unreadable")
+    monkeypatch.setattr(server, "_read_jsonl", broken)
+    with pytest.raises(StoreBroken, match="findings store unreadable"):
+        rig.run(investigation_id="inv-a", budget_s=0)
+    assert [c.closes for c in made] == [1]
+
+
+def test_cache_closed_once_on_success(monkeypatch, tmp_path):
+    """Twin: the same run without the failure closes the cache exactly once."""
+    rig = Rig(monkeypatch, tmp_path)
+    made = _recording_cache(monkeypatch, rig)
+    out = rig.run(investigation_id="inv-a", budget_s=0)
+    assert out["counts"]["contradiction"] == 3
+    assert [c.closes for c in made] == [1]
+
+
+def test_non_numeric_budget_env_falls_back_to_default(monkeypatch, tmp_path):
+    rig = Rig(monkeypatch, tmp_path)
+    monkeypatch.setenv("LOCI_SELF_CHECK_BUDGET_S", "fast")
+    out = rig.run()
+    assert "error" not in out
+    assert out["budget"]["budget_s"] == 150.0
+    assert out["degraded"] is True
+    assert out["degraded_checks"] == [
+        "budget: LOCI_SELF_CHECK_BUDGET_S='fast' is not a number; used the default 150 s"]
+
+
+def test_numeric_budget_env_is_not_degraded(monkeypatch, tmp_path):
+    """Twin: a numeric value is used and adds no degraded note."""
+    rig = Rig(monkeypatch, tmp_path)
+    monkeypatch.setenv("LOCI_SELF_CHECK_BUDGET_S", "1000")
+    out = rig.run()
+    assert out["budget"]["budget_s"] == 1000.0
+    assert out["degraded"] is False
+    assert out["degraded_checks"] == []
+
+
+def test_cache_file_is_not_an_investigation(monkeypatch, tmp_path):
+    rig = Rig(monkeypatch, tmp_path)
+    rig.run(budget_s=0, record=False)
+    assert (rig.root / "_memcheck_cache.sqlite").is_file()
+    out = json.loads(server.memory_self_check(investigation_id="_memcheck_cache.sqlite", record=False))
+    assert out == {"error": "Investigation '_memcheck_cache.sqlite' not found."}
+
+
+def test_investigation_directory_is_found(monkeypatch, tmp_path):
+    """Twin: a real investigation directory in the same root is checked."""
+    rig = Rig(monkeypatch, tmp_path)
+    rig.run(budget_s=0, record=False)
+    out = json.loads(server.memory_self_check(investigation_id="inv-a", record=False))
+    assert out["investigation_id"] == "inv-a"
+    assert out["counts"]["unsupported_observed"] == 3

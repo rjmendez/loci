@@ -4,9 +4,13 @@ Findings are append-only, so the same texts and the same pairs come back on ever
 memory_self_check run. Without a cache each run re-embedded every finding (~0.25 s a
 text on the live host) and re-judged every same-subject pair (5-31 s a call).
 
-Keys are sha256 over the model name and the exact input (the text, or the full judge
-prompt), so a changed finding, prompt or model is a miss. Stdlib sqlite3. Fail-open:
-any cache error reads as a miss and a failed write is dropped.
+Keys are sha256 over the model and the exact input (the text, or the full judge
+prompt), so a changed finding, prompt or model is a miss. The judge "model" is the
+whole provider chain call_llm would try (``memcheck.llm.judge_chain``), because the
+reply may come from any provider in it; each judge row also stores ``answered_by``,
+the provider and model that wrote it. Stdlib sqlite3. Fail-open: any cache error,
+or a row that does not decode, reads as a miss; a bad row is deleted and a failed
+write is dropped.
 """
 
 from __future__ import annotations
@@ -77,9 +81,18 @@ class MemcheckCache:
             _log.warning("memcheck cache read failed, treating as miss: %r", exc)
             return [None] * len(texts)
         out: list[Optional[list[float]]] = []
+        bad: list = []
         for k in keys:
             blob = found.get(k)
-            out.append(array("d", blob).tolist() if blob is not None else None)
+            vec = None
+            if blob is not None:
+                try:
+                    vec = array("d", blob).tolist()
+                except (TypeError, ValueError) as exc:
+                    _log.warning("memcheck cache: corrupt embedding row, treating as miss: %r", exc)
+                    bad.append((k,))
+            out.append(vec or None)
+        self._write("DELETE FROM emb WHERE k = ?", bad)
         return out
 
     def put_vectors(self, texts: list[str], vectors: list[list[float]]) -> None:
@@ -88,15 +101,24 @@ class MemcheckCache:
         self._write("INSERT OR REPLACE INTO emb (k, v) VALUES (?, ?)", rows)
 
     def get_judgement(self, prompt: str) -> Optional[dict]:
+        k = _key("judge", self.judge_model, prompt)
         try:
             with self._lock:
-                row = self._conn().execute(
-                    "SELECT v FROM judge WHERE k = ?", (_key("judge", self.judge_model, prompt),)
-                ).fetchone()
+                row = self._conn().execute("SELECT v FROM judge WHERE k = ?", (k,)).fetchone()
         except Exception as exc:  # noqa: BLE001
             _log.warning("memcheck cache read failed, treating as miss: %r", exc)
             return None
-        return json.loads(row[0]) if row else None
+        if not row:
+            return None
+        try:
+            value = json.loads(row[0])
+        except (TypeError, ValueError) as exc:
+            value = exc
+        if not isinstance(value, dict):
+            _log.warning("memcheck cache: corrupt judge row, treating as miss: %r", value)
+            self._write("DELETE FROM judge WHERE k = ?", [(k,)])
+            return None
+        return value
 
     def judge_failed_recently(self, entry: Optional[dict]) -> bool:
         """True if ``entry`` is a failure marker still inside the retry window."""
