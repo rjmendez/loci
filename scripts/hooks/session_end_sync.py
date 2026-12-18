@@ -12,7 +12,7 @@ via a lightweight mtime file), exit 0 immediately.
 
 Target latency budget: <500ms (Ollama ~70ms warm + Qdrant ~15ms + overhead).
 """
-import json, sys, os, sqlite3, hashlib, datetime, time
+import json, sys, os, math, re, sqlite3, hashlib, datetime, time
 import urllib.request, urllib.error
 
 # Accept the legacy HERMES_* spelling. Deployed copies sit in ~/.claude/hooks
@@ -23,6 +23,94 @@ try:
     _apply_legacy_env()
 except Exception:
     pass
+try:
+    from legacy_env import memory_dir as _legacy_memory_dir
+except Exception:
+    _legacy_memory_dir = None
+
+
+_SURROGATE = re.compile("[\ud800-\udfff]")
+_ESCAPED_SURROGATE = re.compile(r"\\u[dD][89a-fA-F]")
+# Every integer of up to 308 digits is below DBL_MAX (~1.8e308).
+_SAFE_INT_DIGITS = 308
+
+
+def _reject_constant(name):
+    raise ValueError(f"non-finite number {name}")
+
+
+def _finite_float(text):
+    value = float(text)
+    if math.isinf(value):
+        raise ValueError(f"non-finite number {text}")
+    return value
+
+
+def _finite_int(text):
+    value = int(text)
+    if len(text) > _SAFE_INT_DIGITS:
+        # orjson reads an integer past 64 bits as a double; past DBL_MAX it is inf.
+        try:
+            float(value)
+        except OverflowError:
+            raise ValueError(f"non-finite number {text[:20]}...") from None
+    return value
+
+
+def _may_hold_surrogate(text) -> bool:
+    """Cheap pre-screen for the tree walk: only text with an escaped surrogate,
+    or a raw one (never from findings.jsonl, which is decoded with
+    errors="replace"), can parse to a lone surrogate."""
+    if _ESCAPED_SURROGATE.search(text):
+        return True
+    if text.isascii():
+        return False
+    try:
+        text.encode("utf-8")
+    except UnicodeEncodeError:
+        return True
+    return False
+
+
+def _has_lone_surrogate(obj) -> bool:
+    stack = [obj]
+    while stack:
+        item = stack.pop()
+        if isinstance(item, str):
+            if _SURROGATE.search(item):
+                return True
+        elif isinstance(item, dict):
+            stack.extend(item.keys())
+            stack.extend(item.values())
+        elif isinstance(item, list):
+            stack.extend(item)
+    return False
+
+
+# One decoder, built once: json.loads(text, parse_...=) builds a new one per call.
+_STRICT_DECODER = json.JSONDecoder(parse_constant=_reject_constant, parse_float=_finite_float,
+                                   parse_int=_finite_int)
+
+
+def _strict_json_loads(text):
+    """json.loads that rejects what orjson rejects and stdlib accepts: NaN,
+    Infinity, -Infinity, floats or integer literals that overflow a double, and
+    lone surrogates (a valid escaped pair decodes to one character and is kept).
+    The surrogate walk runs only on a line whose text could hold one."""
+    obj = _STRICT_DECODER.decode(text)
+    if _may_hold_surrogate(text) and _has_lone_surrogate(obj):
+        raise ValueError("lone surrogate in string")
+    return obj
+
+
+# The server parses findings.jsonl with orjson (mcp/inv_store.py); use it here
+# too when importable, else the strict stdlib parser, so a row counts on both
+# sides or on neither.
+try:
+    import orjson as _orjson
+    _findings_loads = _orjson.loads
+except ImportError:
+    _findings_loads = _strict_json_loads
 
 # ── Config ─────────────────────────────────────────────────────────────────
 STATE_DB    = os.path.expanduser(os.environ.get("LOCI_STATE_DB", "~/.hermes/state.db"))
@@ -48,7 +136,7 @@ MAX_CHARS   = 4000   # chars of session content to embed
 CACHE_DIR   = os.path.expanduser(os.environ.get("LOCI_SYNC_CACHE", "~/.hermes/.session_sync_cache"))
 AGENT_ID    = os.environ.get("HERMES_AGENT_ID", "")
 PROFILE     = os.environ.get("HERMES_PROFILE", "")
-ACTIVE_INV  = os.environ.get("LOCI_ACTIVE_INVESTIGATION", "")
+ACTIVE_INV  = os.environ.get("LOCI_ACTIVE_INVESTIGATION", "").strip()
 # ───────────────────────────────────────────────────────────────────────────
 
 def ensure_collection():
@@ -359,31 +447,90 @@ def qdrant_upsert(point_id: int, vector: list, payload: dict):
         result = json.loads(resp.read())
     return result.get("status") == "ok"
 
+_INVALID_ID_SENTINELS = frozenset({"undefined", "null", "none"})
+
+
+def _valid_investigation_id(investigation_id) -> "str | None":
+    """The stripped id, or None if inv_store._validated_investigation_id would reject it."""
+    import re
+
+    if not isinstance(investigation_id, str):
+        return None
+    trimmed = investigation_id.strip()
+    if (not trimmed or trimmed.lower() in _INVALID_ID_SENTINELS
+            or not re.match(r"^[A-Za-z0-9_\-]+$", trimmed)
+            or len(os.fsencode(trimmed)) > 255):
+        return None
+    return trimmed
+
+
+def _investigations_dir() -> str:
+    """Where the Loci server keeps investigations, resolved per call.
+
+    The server stores them under its MEMORY_DIR: legacy_env.memory_dir(), i.e.
+    LOCI_MEMORY_DIR (or HERMES_MEMORY_DIR), else ~/.loci/memory-sessions if it
+    exists, else an existing ~/.hermes/memory-sessions, else the new path. No
+    hook-only variable: one would let the hook and the server read different
+    dirs. The server also loads the repo .env and mcp/.env (override) before
+    resolving; the deployed hook does not see those files, so a LOCI_MEMORY_DIR
+    set only there must also be in the hook's environment (run_hook.py).
+    On Windows, run_hook.py also remaps USERPROFILE to the WSL home, so "~"
+    here is not the server's home: there run_hook.py must set LOCI_MEMORY_DIR
+    to the Windows memory-sessions dir, or the hook reads the WSL one.
+    """
+    if _legacy_memory_dir is not None:
+        return str(_legacy_memory_dir())
+    explicit = os.environ.get("LOCI_MEMORY_DIR") or os.environ.get("HERMES_MEMORY_DIR")
+    if explicit:
+        return os.path.expanduser(explicit)
+    new = os.path.expanduser(os.path.join("~", ".loci", "memory-sessions"))
+    legacy = os.path.expanduser(os.path.join("~", ".hermes", "memory-sessions"))
+    if os.path.isdir(new) or not os.path.isdir(legacy):
+        return new
+    return legacy
+
+
 def _check_wiring_obligations(investigation_id: str, payload: dict) -> "str | None":
     """Query Loci for unresolved wiring obligations and append to upsert payload.
 
     Uses the MCP HTTP API if QDRANT-side Loci is available; otherwise reads
     the investigation findings.jsonl directly for the wiring_obligation tag.
-    Non-fatal. Returns "" when the check ran and found nothing outstanding, and
-    None when the check could not run — a health report whose failure mode is a
-    clean line is worse than no report.
+    Non-fatal. Returns "" when the check ran and found nothing outstanding
+    (including a started investigation with no findings yet), and None when the
+    check could not run (invalid id, no such investigation) — a
+    health report whose failure mode is a clean line is worse than no report.
     """
-    loci_dir = os.path.expanduser(
-        os.environ.get("LOCI_INVESTIGATIONS_DIR", "~/.loci/investigations")
-    )
-    findings_file = os.path.join(loci_dir, investigation_id, "findings.jsonl")
+    inv = _valid_investigation_id(investigation_id)
+    if inv is None:
+        print(f"[session_end_sync] wiring-obligation check: invalid investigation id "
+              f"{investigation_id!r}", file=sys.stderr)
+        return None
+    inv_dir = os.path.join(_investigations_dir(), inv)
+    findings_file = os.path.join(inv_dir, "findings.jsonl")
     if not os.path.exists(findings_file):
-        return ""
+        # investigation_start writes only manifest.json: started, nothing stored yet.
+        if os.path.isfile(os.path.join(inv_dir, "manifest.json")):
+            return ""
+        print(f"[session_end_sync] wiring-obligation check: no findings file at {findings_file}",
+              file=sys.stderr)
+        return None
 
     unresolved = []
     seen_ids: set = set()
     try:
-        with open(findings_file) as f:
-            lines = f.readlines()
-        for line in reversed(lines):
+        # Read exactly as the server's inv_store._read_jsonl does: bytes decoded
+        # as UTF-8 with replacement (never the locale code page), str.splitlines.
+        with open(findings_file, "rb") as f:
+            text = f.read().decode("utf-8", errors="replace")
+        for line in reversed(text.splitlines()):
+            line = line.strip()
+            if not line:
+                continue
             try:
-                rec = json.loads(line.strip())
+                rec = _findings_loads(line)
             except Exception:
+                continue
+            if not isinstance(rec, dict):
                 continue
             # A legacy access row reuses the finding's id; it must not shadow it.
             if (rec.get("record_type") or rec.get("type") or "") == "access":
@@ -394,8 +541,15 @@ def _check_wiring_obligations(investigation_id: str, payload: dict) -> "str | No
                 if fid in seen_ids:
                     continue
                 seen_ids.add(fid)
-            tags = rec.get("tags", [])
-            if "wiring_obligation" in tags and rec.get("record_type") == "gap":
+            # Same reading as the wiring_obligation_list tool (pinned by
+            # mcp/tests/test_wiring_obligation_parity.py): access rows and
+            # non-dict rows skipped, id-less records each counted, comma-string
+            # tags split into whole tags, record_type falling back to type.
+            tags = rec.get("tags") or []
+            if isinstance(tags, str):
+                tags = [t.strip() for t in tags.split(",")]
+            kind = rec.get("record_type", rec.get("type", ""))
+            if "wiring_obligation" in tags and kind == "gap":
                 unresolved.append(str(rec.get("text") or fid)[:120])
     except Exception as e:
         print(f"[session_end_sync] wiring-obligation check failed: {e}", file=sys.stderr)
@@ -484,6 +638,12 @@ def main():
         write_cache(session_id, sess["msg_count"])
         elapsed = time.monotonic() - t0
 
+        # Windows gives a piped stdout the locale code page (cp1252), which cannot
+        # encode the warning sign in the note; write UTF-8 rather than die here.
+        try:
+            sys.stdout.reconfigure(encoding="utf-8")
+        except (AttributeError, ValueError, OSError):
+            pass
         print(f"[session_end_sync] synced {session_id[:20]} ({sess['msg_count']} msgs) in {elapsed:.2f}s{unresolved_note}")
 
 if __name__ == "__main__":

@@ -8797,10 +8797,15 @@ def wiring_obligation_list(
     unresolved = 0
     seen_ids: set = set()
     for f in reversed(findings):
-        fid = f.get("id", "")
-        if fid in seen_ids:
+        # Same reading as hooks/session_end_sync (_read_jsonl already dropped
+        # access rows): a non-dict row is skipped, and only a real id dedups.
+        if not isinstance(f, dict):
             continue
-        seen_ids.add(fid)
+        fid = f.get("id", "")
+        if fid:
+            if fid in seen_ids:
+                continue
+            seen_ids.add(fid)
         tags = f.get("tags") or []
         if isinstance(tags, str):
             tags = [t.strip() for t in tags.split(",")]
