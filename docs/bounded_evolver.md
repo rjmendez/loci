@@ -16,7 +16,8 @@ At most 8 genes (5 today), each a scale in `[floor, 1.0]` on one tier limit, 1.0
 
 Tighten-only, at most 10% of the current value per gene per patch, at most 1 patch per cell (policy) per 24 h.
 The owner envelope's caps are not genes: `loci.policy.check_cap_change` raises `CapViolation` on any widening.
-Stored in `Policy.config["learned_genes"]`. They take effect only through `Policy.get_effective_constraints()`,
+Stored in `Policy.config["learned_genes"]`. They take effect only through `Policy.get_effective_constraints()`
+(read in production by `litellm_call(policy_id=...)` via `loci.policy.effective_constraints_for`),
 and only when **both** `LOCI_LEARNED_GENES=1` is set **and** `learned_genes` is not listed in
 `scripts/policy_flags.toml` (it is listed today, `review_by = 2026-11-17`; removing the entry is the owner's act).
 `Policy.get_constraints()` is unchanged.

@@ -285,12 +285,14 @@ def _command_lane_generate(policy: dict, prompt: str, fmt: Optional[str]) -> Opt
     lane = offload_lane.lane_for(session)
     if lane is None:
         return None
-    res = offload_lane.ask(lane, prompt)
+    res = offload_lane.ask(lane, prompt, name=session)
     if res["ok"] and fmt == "json":
-        try:
-            json.loads(res["text"])
-        except ValueError:
+        # The lane is a chat model with no JSON mode: it fences the object (```json ... ```). Unwrap it.
+        doc = offload_lane.json_reply(res["text"])
+        if doc is None:
             res = {"ok": False, "text": "", "why": "command lane reply was not valid JSON"}
+        else:
+            res = dict(res, text=doc)
     if not res["ok"]:
         _LOG.warning("llm_local.command_lane lane=%s fell back: %s", session, res["why"])
         return None
@@ -317,7 +319,8 @@ def _generate(prompt: str,
 
     Args:
         prompt: the prompt string.
-        model: Ollama model tag. Defaults to the verified-good qwen2.5:3b [substrate].
+        model: model tag. Defaults to backends.ollama_gen_model() (the resident proxy model, else the pool's
+             gen pick); backends.ONE_GPU_FALLBACK_MODEL only if backends cannot be imported.
         fmt: if 'json', request structured JSON output AND validate the body parses as
              JSON; a non-JSON body downgrades the result to ok=False.
         max_tokens: cap on the reply. NOTE for think=True callers:
@@ -375,7 +378,7 @@ def _generate(prompt: str,
             import backends
             model = backends.ollama_gen_model()
         except Exception:
-            model = "qwen2.5:3b"
+            model = "qwen2.5:3b"   # last resort: backends (and with it the pool) could not be imported
 
     def fail(why: str) -> dict:
         """Degraded, but never silent.

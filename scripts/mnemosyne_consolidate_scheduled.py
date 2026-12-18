@@ -249,6 +249,8 @@ def run(cfg: Mapping[str, Any], *, now: datetime, log_path: Path, state_path: Pa
 
         result = gate_eval(JOB)
         warnings = [f"{n}: {e}" for n, e in result.get("blind") or []]
+        warnings += [f"{n}: gate state could not be written: {e}"
+                     for n, e in result.get("unwritable") or []]
         fired = [(bank, {"eligible_from": before, "eligible_to": after})
                  for bank, before, after in result.get("grew") or []]
         fired += [(bank, {"pending_eligible": count,
