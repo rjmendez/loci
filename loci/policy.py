@@ -14,12 +14,16 @@ Provides:
 10. validate_policy(): constraint checking
 """
 
+import glob
+import hashlib
 import logging
 import math
 import os
 import random
 import re
 import uuid
+import time
+import tempfile
 from dataclasses import dataclass, asdict, field
 from datetime import datetime
 from enum import Enum
@@ -420,6 +424,11 @@ class PolicyMetadata:
     created_by: str = "loci-system"
     version: int = 1
     source: Optional[str] = None  # e.g., "REA_HERMES_ENHMENT", "DRPG-evolution"
+    status: str = "active"        # "active" | "demoted": DRPG demotion persists here (see effective_constraints_for)
+    status_since: Optional[str] = None  # UTC ISO time of the last status change; evolution scores rows since then
+    #: Transport-bound agent ids whose governed calls (and labels) DRPG evolution grades.  Set by policy_store from
+    #: the bound caller; empty (a policy stored before owners existed, or by an unbound caller) grades nothing.
+    owners: List[str] = field(default_factory=list)
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)
@@ -500,7 +509,8 @@ class Policy:
         The feature is OFF unless ``LOCI_LEARNED_GENES=1`` AND ``learned_genes`` is not registered default-off
         in ``scripts/policy_flags.toml`` (see ``learned_feature_on``).  Off, this returns exactly
         ``get_constraints()``.  On, a limit can only get tighter: never above the tier value, never below 1
-        for a limit the tier allows.  Nothing calls this yet.
+        for a limit the tier allows.  Read through ``effective_constraints_for`` (litellm_call's policy_id path),
+        which returns None for a demoted policy.
         """
         base = self.get_constraints()
         if not learned_feature_on(LEARNED_GENES_FLAG, environ=environ, registry_path=registry_path):
@@ -584,6 +594,51 @@ class Policy:
                 "r_step": -0.1,
                 "r_cor":  1.0,
             }
+
+
+POLICY_STATUS_ACTIVE = "active"
+POLICY_STATUS_DEMOTED = "demoted"
+
+
+#: Share of a demoted policy's governed calls that still run under it (probation), so evolution can see whether
+#: it has become good again.  $LOCI_POLICY_PROBATION_SHARE overrides; a value that is not a number in [0, 1] is ignored.
+PROBATION_SHARE_DEFAULT = 0.1
+PROBATION_SHARE_ENV = "LOCI_POLICY_PROBATION_SHARE"
+
+
+def probation_share(environ: Optional[Mapping[str, str]] = None) -> float:
+    """The probation share: $LOCI_POLICY_PROBATION_SHARE when it is a number in [0, 1], else 0.1."""
+    raw = (os.environ if environ is None else environ).get(PROBATION_SHARE_ENV)
+    try:
+        value = float(raw) if raw is not None else PROBATION_SHARE_DEFAULT
+    except ValueError:
+        return PROBATION_SHARE_DEFAULT
+    return value if math.isfinite(value) and 0.0 <= value <= 1.0 else PROBATION_SHARE_DEFAULT
+
+
+def probation_selected(call_id: str, share: float) -> bool:
+    """Is the call *call_id* on probation?  Deterministic: the first 32 bits of sha256(call_id), as a fraction of
+    2**32, below *share*.  Share 0 selects nothing, share 1 selects every call."""
+    fraction = int(hashlib.sha256(call_id.encode("utf-8")).hexdigest()[:8], 16) / 2 ** 32
+    return fraction < share
+
+
+def policy_owners(policy: Optional[Policy]) -> frozenset:
+    """The usable owner ids of *policy* (``metadata.owners``): non-empty strings other than "unknown"."""
+    if policy is None:
+        return frozenset()
+    raw = getattr(policy.metadata, "owners", None)
+    if not isinstance(raw, (list, tuple)):
+        return frozenset()
+    return frozenset(o.strip() for o in raw if isinstance(o, str) and o.strip() and o.strip() != "unknown")
+
+
+def effective_constraints_for(policy: Policy, **kwargs: Any) -> Optional[Dict[str, int]]:
+    """The constraints a caller must apply for *policy*: ``get_effective_constraints(**kwargs)``, or None when
+    DRPG evolution has demoted it (``metadata.status == "demoted"``) and it must not be applied."""
+    if policy.metadata.status == POLICY_STATUS_DEMOTED:
+        return None
+    return policy.get_effective_constraints(**kwargs)
 
 
 @dataclass
@@ -681,6 +736,61 @@ def validate_policy(policy_dict: Dict[str, Any]) -> List[Dict[str, str]]:
     return errors
 
 
+class PolicyConflictError(RuntimeError):
+    """PolicyBackend.store(expected_version=...) found the stored policy at another version (a concurrent write)."""
+
+
+_REPLACE = os.replace          # indirection so a test can observe the moment of the rename
+_OPEN = open                   # indirection so a test can make a read hit the rename window
+_STAT = os.stat
+_CHMOD = os.chmod
+_REPLACE_RETRIES = 20          # Windows: a reader holding the file open makes the rename fail with PermissionError,
+_RETRY_SLEEP_S = 0.01          # and a read during another process's rename fails the same way, for a moment
+
+
+def _read_json(path: Path) -> Any:
+    """``json.load`` of *path*, retrying a PermissionError (the rename window) up to _REPLACE_RETRIES times."""
+    for attempt in range(_REPLACE_RETRIES):
+        try:
+            with _OPEN(path, "r", encoding="utf-8") as f:
+                return json.load(f)
+        except PermissionError:
+            if attempt == _REPLACE_RETRIES - 1:
+                raise
+            time.sleep(_RETRY_SLEEP_S)
+
+
+def _write_atomic(path: Path, data: bytes) -> None:
+    """Write *data* to *path* through a temp file in the same directory, then rename over it.  A reader sees the
+    old file or the new one, never a truncated one.  On failure the temp file is removed and *path* is untouched."""
+    fd, tmp = tempfile.mkstemp(dir=str(path.parent), prefix=path.name + ".", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(data)
+            fh.flush()
+            os.fsync(fh.fileno())
+        _CHMOD(tmp, 0o644)       # mkstemp creates 0600; a policy file is as readable as a plain open('w') one
+        for attempt in range(_REPLACE_RETRIES):
+            try:
+                _REPLACE(tmp, path)
+                break
+            except PermissionError:
+                if attempt == _REPLACE_RETRIES - 1:
+                    raise
+                time.sleep(_RETRY_SLEEP_S)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def _store_in_flight(policy_file: Path) -> bool:
+    """Is a ``_write_atomic`` temp file (``<name>.json.<random>.tmp``) of this policy in its directory?"""
+    return any(policy_file.parent.glob(glob.escape(policy_file.name) + ".*.tmp"))
+
+
 class PolicyBackend:
     """Backend for storing and retrieving policies."""
     
@@ -701,15 +811,21 @@ class PolicyBackend:
             raise ValueError(f"invalid policy_id: {policy_id!r} (resolves outside the policy directory)")
         return path
     
-    def store(self, policy: Policy, *, writer: Optional[Callable[[Path, bytes], None]] = None) -> Dict[str, Any]:
+    def store(self, policy: Policy, *, writer: Optional[Callable[[Path, bytes], None]] = None,
+              expected_version: Optional[int] = None) -> Dict[str, Any]:
         """
         Store a policy document.
 
-        ``writer(path, data)`` replaces the plain file write when given (the bounded evolver passes its
-        sandboxed temp+rename writer); the validation, the path check and the cache invalidation are the same.
+        The default write is temp file + rename (``_write_atomic``), so a concurrent ``load`` never reads a
+        truncated file.  ``writer(path, data)`` replaces it when given (the bounded evolver passes its sandboxed
+        temp+rename writer); the validation, the path check and the cache invalidation are the same.
+
+        ``expected_version``: the version the caller loaded.  When the stored file is at another version (another
+        process wrote it since), or is gone, unparseable or has no readable version, PolicyConflictError is raised
+        and nothing is written.
 
         Returns: {"policy_id": "...", "status": "stored"}
-        Raises: ValueError if policy validation fails
+        Raises: ValueError if policy validation fails; PolicyConflictError on a version conflict
         """
         # Validate
         errors = validate_policy(policy.to_dict())
@@ -718,11 +834,16 @@ class PolicyBackend:
         
         # Save to file
         policy_file = self._policy_file(policy.policy_id)
+        if expected_version is not None:
+            current = self._stored_version(policy_file, policy.policy_id, expected_version)
+            if current != expected_version:
+                raise PolicyConflictError(
+                    f"{policy.policy_id} is at version {current}, expected {expected_version}")
+        data = json.dumps(policy.to_dict(), indent=2).encode("utf-8")
         if writer is not None:
-            writer(policy_file, json.dumps(policy.to_dict(), indent=2).encode("utf-8"))
+            writer(policy_file, data)
         else:
-            with open(policy_file, "w", encoding="utf-8") as f:
-                json.dump(policy.to_dict(), f, indent=2)
+            _write_atomic(policy_file, data)
         
         # Invalidate cache so next load picks up the freshly written file
         _POLICY_CACHE.invalidate(policy.policy_id)
@@ -732,6 +853,35 @@ class PolicyBackend:
             "status": "stored",
         }
     
+    @staticmethod
+    def _stored_version(policy_file: Path, policy_id: str, expected: int) -> int:
+        """The version in the file now (read fresh, not from the cache).  A file that is gone, unparseable, not a
+        policy object or without a readable integral version cannot be compared, so it is a PolicyConflictError too: the
+        caller's copy is not written over (or in place of) something it did not load."""
+        for attempt in range(_REPLACE_RETRIES):          # "missing" may be another process's rename window
+            try:
+                data = _read_json(policy_file)
+                break
+            except FileNotFoundError:
+                if attempt == _REPLACE_RETRIES - 1:
+                    raise PolicyConflictError(f"{policy_id} no longer exists, expected version {expected}")
+                time.sleep(_RETRY_SLEEP_S)
+            except json.JSONDecodeError as exc:
+                raise PolicyConflictError(f"{policy_id} is not readable JSON ({exc}), expected version {expected}")
+        meta = data.get("metadata", {}) if isinstance(data, dict) else None
+        if not isinstance(meta, dict):
+            raise PolicyConflictError(f"{policy_id} is not a policy object, expected version {expected}")
+        version = meta.get("version", 1)
+        try:
+            if isinstance(version, bool):
+                raise TypeError
+            if isinstance(version, float) and not version.is_integer():
+                raise ValueError        # int(2.7) == 2 would compare a version that is not stored
+            return int(version)
+        except (ValueError, TypeError):
+            raise PolicyConflictError(
+                f"{policy_id} has an unreadable version {version!r}, expected version {expected}") from None
+
     def load(self, policy_id: str) -> Optional[Policy]:
         """
         Load a policy by ID.
@@ -741,20 +891,35 @@ class PolicyBackend:
         Uses mtime-keyed cache to avoid redundant file reads.
         """
         policy_file = self._policy_file(policy_id)
-        if not policy_file.exists():
-            return None
-        try:
-            mtime = policy_file.stat().st_mtime
-        except OSError:
-            return None
-        cached = _POLICY_CACHE.get(policy_id, mtime)
-        if cached is not None:
-            return cached
-        with open(policy_file, "r", encoding="utf-8") as f:
-            data = json.load(f)
-        policy = Policy.from_dict(data)
-        _POLICY_CACHE.set(policy_id, policy, mtime)
-        return policy
+        # On Windows a read during another process's rename-over can see the file missing for a moment (observed:
+        # FileNotFoundError on ~1 in 9 reads during back-to-back stores), so "missing" is retried before it is
+        # believed -- with the full retry budget when the file was there at the first stat or a temp file of this
+        # policy is in the directory (a store in flight).  With neither, the file is stat'ed once more before None:
+        # the first stat can land inside a rename that completes before the temp-file glob runs, so the glob sees
+        # no temp file although the policy now exists.  A plain miss therefore costs two stats.
+        seen = False
+        rechecked = False
+        for attempt in range(_REPLACE_RETRIES):
+            try:
+                mtime = _STAT(policy_file).st_mtime
+                seen = True
+                cached = _POLICY_CACHE.get(policy_id, mtime)
+                if cached is not None:
+                    return cached
+                policy = Policy.from_dict(_read_json(policy_file))
+            except FileNotFoundError:
+                if attempt == _REPLACE_RETRIES - 1:
+                    return None
+                if not (seen or _store_in_flight(policy_file)):
+                    if rechecked:
+                        return None
+                    rechecked = True       # re-stat at once: a rename that just finished needs no sleep
+                    continue
+                time.sleep(_RETRY_SLEEP_S)
+                continue
+            _POLICY_CACHE.set(policy_id, policy, mtime)
+            return policy
+        return None
     
     def list_policies(self, labels: Optional[List[str]] = None, region: Optional[str] = None) -> List[Policy]:
         """
@@ -774,8 +939,7 @@ class PolicyBackend:
             if cached is not None:
                 policy = cached
             else:
-                with open(policy_file, "r", encoding="utf-8") as f:
-                    policy = Policy.from_dict(json.load(f))
+                policy = Policy.from_dict(_read_json(policy_file))
                 _POLICY_CACHE.set(policy_id, policy, mtime)
             
             # Apply filters
