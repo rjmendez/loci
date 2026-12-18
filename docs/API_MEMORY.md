@@ -293,9 +293,22 @@ substrate, not a content-audit tool.
 
 - `dry_run`: preview the consolidation without executing it.
 
+**Summary cap**
+
+One summary folds at most `LOCI_CONSOLIDATE_MAX_ITEMS_PER_SUMMARY` working-memory items
+(default 100). Mnemosyne groups a pass by session and source; on its own it would fold
+a whole single-source backlog into one summary. Real runs repeat the pass with
+`mnemosyne.core.beam.SLEEP_BATCH_SIZE` set to the cap, oldest rows first, up to
+`LOCI_CONSOLIDATE_MAX_PASSES` (default 50). Each summary keeps its own `summary_of`
+source ids. Dry runs list `planned_summaries` per session, with `item_count`, `source`
+and `ids`, and report the uncapped figure as `uncapped_summaries_created`.
+`result.summary_cap` says which of the two happened. If the installed Mnemosyne has no
+`SLEEP_BATCH_SIZE`, it reports `applied: false` with a reason. A bad cap value is an
+error and nothing runs. `bank_db` names the one Mnemosyne DB that the pass read.
+
 **Returns**
 
-On success: `{status:"ok", dry_run, result, causal_edges_inferred}` and, for real runs,
+On success: `{status:"ok", dry_run, result, causal_edges_inferred, bank_db}` and, for real runs,
 optionally `consolidation_quality_audit`. On internal failure: `{status:"error", error,
 type, causal_edges_inferred}`.
 
