@@ -8,9 +8,9 @@ Per-pass rules:
                (`pass`, `model`, `score`) and never into `findings.jsonl`; proposals
                must stay distinguishable from author-written fields
 
-`--apply` promotes only passes that declare `applyable` — today just `index`,
-whose write is a re-upsert of the record already on disk, so it can restore but
-cannot invent.
+`--apply` promotes only passes that declare `applyable`: `index`, whose write is
+a re-upsert of the record already on disk, so it can restore but cannot invent,
+and `audit_retention`, which drops expired, uncited audit rows.
 
 Usage:
     loci_groom.py index
@@ -1473,6 +1473,221 @@ def pass_summaries(limit: Optional[int] = None, memory_dir: Optional[Path] = Non
     return report
 
 
+# --- audit_retention ----------------------------------------------------------
+
+AUDIT_DISPATCH_RETENTION_DAYS = 14
+AUDIT_LONG_RETENTION_DAYS = 90
+
+
+def _audit_days(env: str, key: str, default: int) -> int:
+    raw = os.environ.get(env, "").strip()
+    if not raw:
+        try:
+            import backends
+            raw = str(backends._cfg("audit", key, "") or "").strip()
+        except Exception as exc:
+            logger.debug("audit_retention: [audit].%s unreadable: %r", key, exc)
+            raw = ""
+    try:
+        return max(1, int(raw)) if raw else default
+    except ValueError:
+        return default
+
+
+# How long the retention pass waits for a findings.jsonl held by an in-flight append before giving up on it.
+_AUDIT_FINDINGS_LOCK_TIMEOUT_S = 10.0
+
+
+def _receipt_ids_in(rec) -> set:
+    meta = rec.get("metadata") if isinstance(rec, dict) else None
+    if isinstance(meta, str):
+        try:
+            meta = json.loads(meta)
+        except ValueError:
+            meta = None
+    ids = meta.get("receipt_ids") if isinstance(meta, dict) else None
+    return {str(rid).strip() for rid in ([ids] if isinstance(ids, str) else ids if isinstance(ids, (list, tuple))
+                                         else []) if str(rid).strip()}
+
+
+class _Citations:
+    """Receipt ids cited by findings, re-read per findings.jsonl when that file changes.
+
+    Each file is read under the store's lock (shared on POSIX), waiting up to _AUDIT_FINDINGS_LOCK_TIMEOUT_S for an
+    in-flight append. A file that still cannot be read is listed in ``unreadable``: its citations are unknown, so
+    the caller must not drop anything on their account. The silent-skip reader this replaces let --apply delete a
+    cited receipt whenever findings.jsonl was locked (msvcrt locks are mandatory on Windows).
+    """
+
+    def __init__(self, root: Path):
+        self.root = root
+        self._by_file: dict = {}       # path -> (stamp, ids)
+        self.unreadable: list = []
+
+    def refresh(self) -> set:
+        import inv_store
+
+        unreadable = []
+        seen = set()
+        for path in sorted(self.root.glob("*/findings.jsonl")):
+            seen.add(path)
+            try:
+                st = path.stat()
+                stamp = (st.st_mtime_ns, st.st_size)
+                if self._by_file.get(path, (None,))[0] == stamp:
+                    continue
+                with inv_store._locked_file(path, "r", exclusive=False,
+                                            timeout_s=_AUDIT_FINDINGS_LOCK_TIMEOUT_S) as fh:
+                    lines = fh.read().splitlines()
+            except (OSError, inv_store.StoreBusyError) as exc:
+                logger.warning("audit_retention: findings unreadable, citations unknown: %s: %r", path, exc)
+                unreadable.append(str(path))
+                self._by_file.pop(path, None)
+                continue
+            ids: set = set()
+            for line in lines:
+                try:
+                    ids |= _receipt_ids_in(json.loads(line)) if line.strip() else set()
+                except ValueError:
+                    continue
+            self._by_file[path] = (stamp, ids)
+        for gone in set(self._by_file) - seen:
+            self._by_file.pop(gone, None)
+        self.unreadable = unreadable
+        return self.ids()
+
+    def ids(self) -> set:
+        out: set = set()
+        for _stamp, ids in self._by_file.values():
+            out |= ids
+        return out
+
+
+def _row_epoch(row: dict) -> Optional[float]:
+    ts = row.get("created_at_ts")
+    if isinstance(ts, (int, float)):
+        return float(ts)
+    raw = row.get("ts")
+    if isinstance(raw, str) and raw:
+        try:
+            from datetime import datetime, timezone
+            parsed = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+            if parsed.tzinfo is None:
+                parsed = parsed.replace(tzinfo=timezone.utc)
+            return parsed.timestamp()
+        except ValueError:
+            return None
+    return None
+
+
+def pass_audit_retention(apply: bool = False, memory_dir: Optional[Path] = None,
+                         now: Optional[float] = None, **_) -> dict:
+    """Drop expired audit rows from the global daily logs and each investigation's audit.jsonl.
+
+    Dispatch receipts (source "tool_dispatch", one per tool call) are kept
+    LOCI_AUDIT_RETENTION_DAYS / [audit].retention_days (default 14); every other
+    row -- hand-written audit_log receipts, route traces -- is kept
+    LOCI_AUDIT_LONG_RETENTION_DAYS / [audit].long_retention_days (default 90).
+    A row whose receipt_id any finding cites in metadata.receipt_ids is never
+    dropped, and a row without a readable timestamp is kept.
+
+    Dry run unless ``apply``: files are only read, and nothing connects to Qdrant.
+    With ``apply`` each file is re-read and rewritten in place under the same
+    exclusive lock the server's appends take, so a concurrent append is not lost,
+    and the citations are re-read under that lock just before the rewrite, so a
+    finding stored during the pass still protects the receipt it cites.
+
+    Findings are read under the store's lock. If any findings.jsonl stays
+    unreadable (an append holding it past _AUDIT_FINDINGS_LOCK_TIMEOUT_S), its
+    citations are unknown: --apply stops rewriting (status "aborted", the files are
+    in ``unreadable_findings``); a dry run reports "degraded".
+    """
+    root = Path(memory_dir or MEMORY_DIR)
+    clock = time.time() if now is None else float(now)
+    dispatch_days = _audit_days("LOCI_AUDIT_RETENTION_DAYS", "retention_days", AUDIT_DISPATCH_RETENTION_DAYS)
+    long_days = _audit_days("LOCI_AUDIT_LONG_RETENTION_DAYS", "long_retention_days", AUDIT_LONG_RETENTION_DAYS)
+    citations = _Citations(root)
+    cited = citations.refresh()
+    counts = {"dropped_dispatch": 0, "dropped_other": 0, "kept_cited": 0, "kept": 0}
+
+    def _keep(row) -> bool:
+        if not isinstance(row, dict):
+            counts["kept"] += 1
+            return True
+        if row.get("receipt_id") in cited:
+            counts["kept_cited"] += 1
+            return True
+        epoch = _row_epoch(row)
+        if epoch is not None:
+            dispatch = row.get("source") == "tool_dispatch"
+            limit = dispatch_days if dispatch else long_days
+            if clock - epoch > limit * 86400:
+                counts["dropped_dispatch" if dispatch else "dropped_other"] += 1
+                return False
+        counts["kept"] += 1
+        return True
+
+    def _filter(lines: list) -> list:
+        out = []
+        for line in lines:
+            if not line.strip():
+                continue
+            try:
+                row = json.loads(line)
+            except ValueError:
+                out.append(line)      # never drop what we cannot read
+                continue
+            if _keep(row):
+                out.append(line)
+        return out
+
+    files = sorted((root.parent / "audit").glob("*.jsonl")) + sorted(root.glob("*/audit.jsonl"))
+    errors = 0
+    rewritten = 0
+    aborted = bool(apply and citations.unreadable)
+    if aborted:
+        logger.warning("audit_retention: --apply aborted, findings unreadable: %s", citations.unreadable)
+    for path in files if not aborted else ():
+        try:
+            if not apply:
+                with open(path, encoding="utf-8", errors="replace") as fh:
+                    _filter(fh.read().splitlines(keepends=True))
+                continue
+            from inv_store import _jsonl_cache_invalidate, _locked_file
+            with _locked_file(path, "r+", exclusive=True) as fh:
+                # Re-read the citations now, under this file's lock: a finding stored since the pass started may
+                # cite a receipt in this file. Stop rewriting if a findings file has become unreadable.
+                cited = citations.refresh()
+                if citations.unreadable:
+                    aborted = True
+                    logger.warning("audit_retention: --apply aborted at %s, findings unreadable: %s",
+                                   path, citations.unreadable)
+                    break
+                lines = fh.read().splitlines(keepends=True)
+                kept = _filter(lines)
+                if len(kept) != len([ln for ln in lines if ln.strip()]):
+                    fh.seek(0)
+                    fh.write("".join(ln if ln.endswith("\n") else ln + "\n" for ln in kept))
+                    fh.truncate()
+                    rewritten += 1
+            _jsonl_cache_invalidate(str(path))
+        except Exception as exc:
+            errors += 1
+            logger.warning("audit_retention: %s: %r", path, exc)
+    report = {"pass": "audit_retention", "status": "ok", "applied": bool(apply) and not aborted,
+              "files": len(files), "files_rewritten": rewritten, "dispatch_days": dispatch_days, "long_days": long_days,
+              "cited_receipts": len(cited), "unreadable_findings": list(citations.unreadable),
+              "errors": errors, **counts}
+    if aborted:
+        report.update(status="aborted",
+                      detail=f"findings unreadable, citations unknown; nothing more rewritten: {citations.unreadable}")
+    elif citations.unreadable:
+        report.update(status="degraded", detail=f"findings unreadable, citations unknown: {citations.unreadable}")
+    elif errors and errors == len(files):
+        report.update(status="degraded", detail=f"every audit file failed ({errors})")
+    return report
+
+
 PASSES = {
     "index": {"fn": pass_index, "applyable": True},
     "tags": {"fn": pass_tags, "applyable": False},
@@ -1482,6 +1697,7 @@ PASSES = {
     "verify": {"fn": pass_verify, "applyable": False},
     "reflect": {"fn": pass_reflect, "applyable": False},
     "summaries": {"fn": pass_summaries, "applyable": False},
+    "audit_retention": {"fn": pass_audit_retention, "applyable": True},
 }
 
 
@@ -1501,7 +1717,7 @@ def main(argv: Optional[list] = None) -> int:
     ap.add_argument("passes", nargs="*", default=["all"],
                     help=f"one or more of: {', '.join(PASSES)}, all")
     ap.add_argument("--apply", action="store_true",
-                    help="promote results for passes that allow it (index only)")
+                    help="promote results for passes that allow it (index, audit_retention)")
     ap.add_argument("--limit", type=_positive_int, default=None)
     ap.add_argument("--json", action="store_true")
     ap.add_argument("--no-rerank", action="store_true",

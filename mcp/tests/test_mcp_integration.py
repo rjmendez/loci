@@ -3575,6 +3575,7 @@ class TestInvestigationPreAnswerCheck(unittest.TestCase):
         stale_audit = {
             "ts": "2026-06-20T02:31:23Z",
             "created_at_ts": 1750386683,
+            "receipt_id": "rcpt-20260620-aaaaaaaaaaaa",
             "tool": "Read",
             "investigation_id": inv_id,
             "inputs": '{"file_path":"evidence.txt"}',
