@@ -983,6 +983,7 @@ def _cpu_seconds_per_scrub(text: str, min_seconds: float = 0.05) -> float:
     'pwd={a"}, ',             # a '"}' boundary after each brace
     'pwd=a"b ',               # a mid-token quote in each unquoted value
     "x; PWD=/a ",             # the PWD look-back
+    'pwd=a"]]]]]]]] ',        # a run of brackets after a quote that ends the token
     '"pwd": "a", ',           # quoted JSON pairs
 ])
 def test_scrub_time_grows_linearly_with_the_input(unit):
@@ -1041,4 +1042,22 @@ def test_a_braced_value_closed_by_a_quote_brace_comma_reads_as_json():
 def test_a_semicolon_closed_brace_may_cross_json_strings_rather_than_leak(secret, expected):
     """Chosen trade-off: a brace closed by '};' is an ODBC value even across '", "', because excluding that
     boundary would leak the tail of Pwd={a", "b};Uid=x. Inside JSON this over-redacts (no secret shows)."""
+    assert tool_audit.scrub(secret) == expected
+
+
+@pytest.mark.parametrize("secret", ['pwd=ab"]}cd', 'pwd=ab"]]cd', 'pwd=ab"}}cd', 'pwd=ab"}]cd'])
+def test_a_quote_and_several_brackets_inside_a_token_are_part_of_the_secret(secret):
+    """A run of ] } after a '"' is still inside the secret when another token character follows it."""
+    assert tool_audit.scrub(secret) == "pwd=<redacted>"
+
+
+@pytest.mark.parametrize("secret,expected", [
+    ('[["pwd=ab"]]', '[["pwd=<redacted>"]]'),
+    ('{"a": "pwd=ab"}]', '{"a": "pwd=<redacted>"}]'),
+    ('{"a":{"b":"pwd=ab"}}', '{"a":{"b":"pwd=<redacted>"}}'),
+    ('{"a": ["pwd=ab"]}', '{"a": ["pwd=<redacted>"]}'),
+    ('pwd=a"]]', 'pwd=<redacted>"]]'),
+])
+def test_a_quote_and_several_brackets_that_end_the_token_close_the_json(secret, expected):
+    """Twin: a run of ] } after a '"' that ends the token closes nested JSON and is kept."""
     assert tool_audit.scrub(secret) == expected
