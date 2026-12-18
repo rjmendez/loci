@@ -81,10 +81,11 @@ class TestAdherenceBridge:
         # the manual MCP tool writes no context; a demoted policy's call is recorded with policy_applied False
         _adh(home, "pol-b", 2, 1.0, context={})
         _adh(home, "pol-b", 2, 1.0, context={"source": "litellm_call", "policy_applied": False}, start=2)
+        _adh(home, "pol-b", 1, 1.0, context={"source": "other-writer", "policy_applied": True}, start=4)
         assert adherence_steps("pol-b", home / "adherence") == []
         # twin: one production row on the same file is picked up, and only that one
-        _adh(home, "pol-b", 1, 1.0, start=4)
-        assert [s["call_id"] for s in adherence_steps("pol-b", home / "adherence")] == ["c4"]
+        _adh(home, "pol-b", 1, 1.0, start=5)
+        assert [s["call_id"] for s in adherence_steps("pol-b", home / "adherence")] == ["c5"]
 
     def test_out_of_range_rows_are_skipped(self, home):
         _adh(home, "pol-b", 1, 1.5)          # r_cor outside [-1, 1]: refused like a bad trajectory push
