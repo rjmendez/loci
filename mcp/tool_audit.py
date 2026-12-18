@@ -77,10 +77,11 @@ _SECRET_KEY_RE = re.compile(
 # separator follows at once, so max_tokens / token_count / secret_scan are not names. A *_key name counts only for
 # the credential kinds (api, access, secret, private, signing, ...): primary_key, sort_key, cache_key, public_key,
 # idempotency_key and monkey/hotkey are not secrets.
-# pwd needs a prefix segment (MYSQL_PWD, db-pwd) or JSON quotes ("pwd"): a bare PWD is the shell's working directory.
+# pwd needs a prefix segment (MYSQL_PWD, db-pwd), JSON quotes ("pwd") or a connection/query-string separator before it
+# (;Pwd= &pwd= ?pwd=). A pwd whose value is a path is the shell's working directory and is kept (_pair_repl).
 _SECRET_NAME = (r"(?:[a-z0-9_-]*(?:token|secret|passw(?:or)?d|passphrase)"
                 r"|[a-z0-9_-]*(?:api|access|secret|private|signing|client|auth|encryption|master|session)[_-]?key"
-                r"|[a-z0-9_-]*[a-z0-9][_-]pwd|(?<=[\"'])pwd)")
+                r"|[a-z0-9_-]*[a-z0-9][_-]pwd|(?<=[\"';&?])pwd)")
 _SECRET_PAIR_RE = re.compile(
     r"(?i)(?P<q>[\"']?)\b(?P<name>" + _SECRET_NAME + r")(?P=q)(?P<sep>\s*[=:]\s*)"
     r"(?P<value>\"(?:[^\"\\]|\\.)*\"|'[^']*'|[^\s,;}]+)")
@@ -113,8 +114,13 @@ def enabled() -> bool:
     return os.environ.get("LOCI_TOOL_AUDIT", "1").strip().lower() not in ("0", "false", "no", "off")
 
 
+_PATH_VALUE_RE = re.compile(r"""^["']?(?:/|~|[A-Za-z]:[\\/])""")
+
+
 def _pair_repl(m: "re.Match") -> str:
     """A quoted key keeps its quoting (JSON stays JSON); a bare key is written NAME=<redacted>."""
+    if m.group("name").lower().endswith("pwd") and _PATH_VALUE_RE.match(m.group("value")):
+        return m.group(0)      # PWD=/home/u, "PWD": "C:\\x": a working directory, not a password
     q = m.group("q")
     if not q:
         return f"{m.group('name')}={REDACTED}"

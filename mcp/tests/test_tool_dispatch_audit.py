@@ -636,3 +636,38 @@ def test_json_boolean_twin_with_a_string_value_is_scrubbed():
     """Same keys with string values are secrets and go."""
     assert tool_audit.scrub('{"is_secret": "s3cr3t", "has_token": "abc123"}') == \
         '{"is_secret": "<redacted>", "has_token": "<redacted>"}'
+
+
+# ---- re-review 4 (#567): bare Pwd in connection strings / query strings; path-valued PWD ------------------------
+
+@pytest.mark.parametrize("secret,expected", [
+    ("Server=db;Uid=sa;Pwd=hunter2;", "Server=db;Uid=sa;Pwd=<redacted>;"),
+    ("DRIVER={x};UID=sa;PWD=hunter2", "DRIVER={x};UID=sa;PWD=<redacted>"),
+    ("url?user=a&pwd=hunter2", "url?user=a&pwd=<redacted>"),
+    ("url?pwd=hunter2", "url?pwd=<redacted>"),
+    ("password=/starts-with-a-slash", "password=<redacted>"),   # the path exemption is for pwd only
+])
+def test_bare_pwd_after_a_separator_is_scrubbed(secret, expected):
+    assert tool_audit.scrub(f"see {secret} here") == f"see {expected} here"
+
+
+@pytest.mark.parametrize("text", [
+    "PWD=/home/u",
+    '{"PWD": "/home/u"}',
+    '{"pwd": "~/src"}',
+    "Server=db;Pwd=C:\\\\data",
+    "a;PWD=/srv/app",
+])
+def test_path_valued_pwd_is_the_working_directory_not_a_password(text):
+    """Twins of the separator cases: a pwd whose value is a path is the shell's working directory."""
+    assert tool_audit.scrub(text) == text
+
+
+@pytest.mark.parametrize("secret,expected", [
+    ('{"password": "true"}', '{"password": "<redacted>"}'),
+    ('{"password": "null"}', '{"password": "<redacted>"}'),
+    ('{"token": "false"}', '{"token": "<redacted>"}'),
+])
+def test_quoted_literal_strings_are_still_secrets(secret, expected):
+    """Only a bare JSON literal is a flag; the string "true" is a value like any other."""
+    assert tool_audit.scrub(secret) == expected
