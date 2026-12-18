@@ -6719,7 +6719,7 @@ def memory_self_check(
             return json.dumps({"error": f"Investigation '{investigation_id}' not found."})
         targets = [investigation_id]
     elif MEMORY_DIR.exists():
-        targets = [p.name for p in MEMORY_DIR.iterdir() if p.is_dir()]
+        targets = sorted(p.name for p in MEMORY_DIR.iterdir() if p.is_dir())
     else:
         targets = []
 

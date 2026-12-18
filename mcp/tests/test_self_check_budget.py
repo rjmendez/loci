@@ -14,6 +14,7 @@ Fakes stand in for the dependencies only (embeddings, the LLM, Qdrant recording,
 the clock). The unit under test, memory_self_check, runs unmodified.
 """
 import json
+import pathlib
 import sqlite3
 import threading
 import time
@@ -166,6 +167,22 @@ def test_budget_not_exhausted_checks_everything(monkeypatch, tmp_path):
     assert out["counts"] == {"unsupported_observed": 9, "contradiction": 9,
                              "hallucination_candidates": 9, "superseded": 0}
     assert _recorded(rig) == sorted([(i, t) for i in ("inv-a", "inv-b", "inv-c") for t in (CONTRA, UNSUP)] * 3)
+
+
+def test_investigations_are_checked_in_name_order_whatever_the_filesystem_lists(monkeypatch, tmp_path):
+    """ext4 lists a directory in hash order: the report must not depend on it."""
+    rig = Rig(monkeypatch, tmp_path)
+    real_iterdir = pathlib.Path.iterdir
+
+    def reversed_iterdir(self):
+        entries = list(real_iterdir(self))
+        return iter(sorted(entries, reverse=True)) if self == rig.root else iter(entries)
+
+    monkeypatch.setattr(pathlib.Path, "iterdir", reversed_iterdir)
+    out = rig.run(budget_s=1000)
+
+    assert [p.name for p in rig.root.iterdir() if p.is_dir()] == ["inv-c", "inv-b", "inv-a"]
+    assert out["investigation_ids"] == ["inv-a", "inv-b", "inv-c"]
 
 
 def test_zero_budget_means_unlimited(monkeypatch, tmp_path):
