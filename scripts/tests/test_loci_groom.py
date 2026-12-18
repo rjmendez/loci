@@ -99,6 +99,7 @@ class TestIndexPass(unittest.TestCase):
         # startup purge, which is the damage this pass exists to repair.
         fake_ops._retention_days.return_value = 0
         fake_ops._get_qdrant.return_value = (client, "loci_memory")
+        fake_ops._qdrant_client_readonly.return_value = fake_ops._get_qdrant.return_value
         fake_ops._qdrant_upsert.side_effect = lambda pid, text, payload: client.upserts.append(pid) or True
         with mock.patch.dict(sys.modules, {"qdrant_ops": fake_ops}), \
              mock.patch.object(groom, "MEMORY_DIR", tmp):
@@ -144,6 +145,7 @@ class TestIndexPass(unittest.TestCase):
             fake_ops = mock.Mock()
             fake_ops._retention_days.return_value = 0
             fake_ops._get_qdrant.return_value = (None, None)
+            fake_ops._qdrant_client_readonly.return_value = fake_ops._get_qdrant.return_value
             with mock.patch.dict(sys.modules, {"qdrant_ops": fake_ops}), \
                  mock.patch.object(groom, "MEMORY_DIR", tmp):
                 report = groom.pass_index()
@@ -173,6 +175,7 @@ def test_index_excludes_cold_and_counts_only_successful_writes(monkeypatch, tmp_
     fake_ops = mock.Mock()
     fake_ops._retention_days.return_value = 0
     fake_ops._get_qdrant.return_value = (client, "loci_memory")
+    fake_ops._qdrant_client_readonly.return_value = fake_ops._get_qdrant.return_value
     fake_ops._qdrant_upsert.side_effect = upsert
     monkeypatch.setitem(sys.modules, "qdrant_ops", fake_ops)
     monkeypatch.setattr(groom, "MEMORY_DIR", _corpus(tmp_path, {"inv": rows}))
@@ -182,6 +185,8 @@ def test_index_excludes_cold_and_counts_only_successful_writes(monkeypatch, tmp_
         "pass": "index", "on_disk": 7, "eligible": 5, "cold": 2, "retracted": 0,
         "indexed": 2, "missing": 4, "applied": 0, "failed": 0,
         "status": "ok", "coverage": 0.2,
+        "indexed_eligible": 1, "foreign_points": 0, "cap": 2000, "would_apply": 4,
+        "unindexable": 0, "unindexable_ids": [],
         "sample_missing": ["warm", "legacy", "hot", "empty"],
     }
     assert calls == []
@@ -193,6 +198,8 @@ def test_index_excludes_cold_and_counts_only_successful_writes(monkeypatch, tmp_
         "skipped_now_cold": 0, "skipped_now_retracted": 0, "skipped_now_gone": 0,
         "rolled_back_now_cold": 0, "flagged_now_retracted": 0, "rolled_back_now_gone": 0,
         "status": "degraded", "coverage": 0.2,
+        "indexed_eligible": 1, "foreign_points": 0, "cap": 2000, "backlog": 0,
+        "unindexable": 0, "unindexable_ids": [],
         "detail": "Some missing findings could not be indexed.",
     }
     assert calls == [("warm", "warm", "warm"), ("legacy", "legacy", "legacy"),
@@ -208,6 +215,7 @@ def test_index_all_cold_is_fully_covered_without_writes(monkeypatch, tmp_path):
     fake_ops = mock.Mock()
     fake_ops._retention_days.return_value = 0
     fake_ops._get_qdrant.return_value = (_Client([]), "loci_memory")
+    fake_ops._qdrant_client_readonly.return_value = fake_ops._get_qdrant.return_value
     calls = []
     fake_ops._qdrant_upsert.side_effect = lambda *args: calls.append(args) or True
     monkeypatch.setitem(sys.modules, "qdrant_ops", fake_ops)
@@ -220,6 +228,8 @@ def test_index_all_cold_is_fully_covered_without_writes(monkeypatch, tmp_path):
         "skipped_now_cold": 0, "skipped_now_retracted": 0, "skipped_now_gone": 0,
         "rolled_back_now_cold": 0, "flagged_now_retracted": 0, "rolled_back_now_gone": 0,
         "status": "ok", "coverage": 1.0,
+        "indexed_eligible": 0, "foreign_points": 0, "cap": 2000, "backlog": 0,
+        "unindexable": 0, "unindexable_ids": [],
     }
     assert calls == []
 
@@ -228,6 +238,7 @@ def test_index_cli_returns_degraded_for_false_upsert(monkeypatch, capsys, tmp_pa
     fake_ops = mock.Mock()
     fake_ops._retention_days.return_value = 0
     fake_ops._get_qdrant.return_value = (_Client([]), "loci_memory")
+    fake_ops._qdrant_client_readonly.return_value = fake_ops._get_qdrant.return_value
     calls = []
     outcome = [True]
 
@@ -432,6 +443,7 @@ class TestRecallPass(unittest.TestCase):
         fake_ops = mock.Mock()
         fake_ops._retention_days.return_value = 0  # connect() gate
         fake_ops._get_qdrant.return_value = (client, "loci_memory")
+        fake_ops._qdrant_client_readonly.return_value = fake_ops._get_qdrant.return_value
         with mock.patch.dict(sys.modules, {"qdrant_ops": fake_ops}):
             return groom.pass_recall(
                 sample=sample, k=k, paraphrase=paraphrase, gen_fn=gen,
@@ -489,6 +501,7 @@ class TestRecallPass(unittest.TestCase):
             fake_ops = mock.Mock()
             fake_ops._retention_days.return_value = 0  # connect() gate
             fake_ops._get_qdrant.return_value = (client, "loci_memory")
+            fake_ops._qdrant_client_readonly.return_value = fake_ops._get_qdrant.return_value
             seen = []
 
             def search(q):
@@ -510,6 +523,7 @@ class TestRecallPass(unittest.TestCase):
             fake_ops = mock.Mock()
             fake_ops._retention_days.return_value = 0  # connect() gate
             fake_ops._get_qdrant.return_value = (client, "loci_memory")
+            fake_ops._qdrant_client_readonly.return_value = fake_ops._get_qdrant.return_value
             gd = tmp / "_groom"
             with mock.patch.dict(sys.modules, {"qdrant_ops": fake_ops}):
                 for _ in range(2):
@@ -524,6 +538,7 @@ class TestRecallPass(unittest.TestCase):
         fake_ops = mock.Mock()
         fake_ops._retention_days.return_value = 0  # connect() gate
         fake_ops._get_qdrant.return_value = (None, None)
+        fake_ops._qdrant_client_readonly.return_value = fake_ops._get_qdrant.return_value
         with mock.patch.dict(sys.modules, {"qdrant_ops": fake_ops}):
             r = groom.pass_recall()
         self.assertEqual(r["status"], "degraded")
@@ -838,6 +853,7 @@ def _index_ops(monkeypatch, index, upsert):
     fake_ops = mock.Mock()
     fake_ops._retention_days.return_value = 0
     fake_ops._get_qdrant.return_value = (index, "loci_memory")
+    fake_ops._qdrant_client_readonly.return_value = fake_ops._get_qdrant.return_value
     fake_ops._qdrant_upsert.side_effect = upsert
     monkeypatch.setitem(sys.modules, "qdrant_ops", fake_ops)
     # CI's script-test job has no qdrant_client: the pass must not need it.
@@ -880,6 +896,8 @@ def test_index_skips_a_finding_demoted_after_the_snapshot(monkeypatch, tmp_path)
         "skipped_now_cold": 1, "skipped_now_retracted": 0, "skipped_now_gone": 0,
         "rolled_back_now_cold": 0, "flagged_now_retracted": 0, "rolled_back_now_gone": 0,
         "status": "ok", "coverage": 0.0,
+        "indexed_eligible": 0, "foreign_points": 0, "cap": 2000, "backlog": 0,
+        "unindexable": 0, "unindexable_ids": [],
     }
 
 
@@ -925,6 +943,8 @@ def test_index_removes_its_own_upsert_when_a_demotion_lands_during_it(monkeypatc
         "skipped_now_cold": 0, "skipped_now_retracted": 0, "skipped_now_gone": 0,
         "rolled_back_now_cold": 1, "flagged_now_retracted": 0, "rolled_back_now_gone": 0,
         "status": "ok", "coverage": 0.0,
+        "indexed_eligible": 0, "foreign_points": 0, "cap": 2000, "backlog": 0,
+        "unindexable": 0, "unindexable_ids": [],
     }
 
 
@@ -1228,7 +1248,11 @@ def test_index_failed_upsert_is_not_rolled_back(monkeypatch, tmp_path):
 def test_index_sees_a_same_size_rewrite_within_one_timestamp_tick(monkeypatch, tmp_path):
     # warm -> cold keeps the size; rewritten in place the inode stays, and on a
     # coarse clock the mtime can too. A log written moments before it was parsed
-    # is not trusted from the cache.
+    # is not trusted from the cache. The pass now waits such a log out of the racy
+    # window before its locked check, so the same-tick rewrite lands inside that
+    # wait (groom's clock is faked so the wait is deterministic and instant); a
+    # rewrite after the wait gets a later mtime, which changes the key.
+    import time as _time
     root = _corpus(tmp_path, {"inv": [
         {"id": "demoted", "text": "demoted in place", "tier": "warm"},
         {"id": "stays-warm", "text": "warm twin", "tier": "warm"},
@@ -1238,21 +1262,132 @@ def test_index_sees_a_same_size_rewrite_within_one_timestamp_tick(monkeypatch, t
     index = _Index([])
     keys = []
 
-    def upsert(pid, text, payload):
-        if pid == "demoted":
-            before = os.stat(path)
-            path.write_text(path.read_text().replace('"tier": "warm"}', '"tier": "cold"}', 1))
-            os.utime(path, ns=(before.st_atime_ns, before.st_mtime_ns))
-            after = os.stat(path)
-            keys.append(((before.st_ino, before.st_mtime_ns, before.st_size),
-                         (after.st_ino, after.st_mtime_ns, after.st_size)))
-        index.points.add(pid)
-        return True
+    class _Clock:
+        def __init__(self):
+            self.now = _time.time_ns()
 
-    _index_ops(monkeypatch, index, upsert)
+        def time_ns(self):
+            return self.now
+
+        def sleep(self, s):
+            if not keys:  # the rewrite, in the same timestamp tick as the parse
+                before = os.stat(path)
+                path.write_text(path.read_text().replace('"tier": "warm"}', '"tier": "cold"}', 1))
+                os.utime(path, ns=(before.st_atime_ns, before.st_mtime_ns))
+                after = os.stat(path)
+                keys.append(((before.st_ino, before.st_mtime_ns, before.st_size),
+                             (after.st_ino, after.st_mtime_ns, after.st_size)))
+            self.now += int(s * 1e9)
+
+    monkeypatch.setattr(groom, "time", _Clock())
+    upserts = []
+    _index_ops(monkeypatch, index, lambda pid, text, payload: upserts.append(pid)
+               or index.points.add(pid) or True)
     report = groom.pass_index(apply=True)
 
     assert len(keys) == 1 and keys[0][0] == keys[0][1]  # the file key did not change
-    assert index.deletes == [("loci_memory", ["demoted"])]
+    assert upserts == ["stays-warm"]
     assert index.points == {"stays-warm"}
-    assert (report["applied"], report["rolled_back_now_cold"], report["failed"]) == (1, 1, 0)
+    assert (report["applied"], report["skipped_now_cold"], report["failed"]) == (1, 1, 0)
+
+
+# --- delta review of #568: bounded settle waits ---------------------------------
+
+_TICK_NS = 100  # NTFS keeps mtimes in 100 ns ticks; the fake clock ticks the same way
+
+
+class _FakeClock:
+    """groom's `time`: sleep advances `now` (rounded up to a tick) and records the ns asked for.
+
+    `on_sleep(now)` runs after each advance, so a test can play a writer.
+    """
+
+    def __init__(self, start_ns, on_sleep=None):
+        self.now = start_ns
+        self.sleeps = []
+        self._on_sleep = on_sleep
+
+    def time_ns(self):
+        return self.now
+
+    def sleep(self, s):
+        ns = round(s * 1e9)
+        self.sleeps.append(ns)
+        self.now += -(-ns // _TICK_NS) * _TICK_NS
+        if self._on_sleep is not None:
+            self._on_sleep(self.now)
+
+
+def _clock_start():
+    import time as _time
+    return _time.time_ns() // 1_000_000_000 * 1_000_000_000
+
+
+def _set_mtime(path, ns):
+    os.utime(path, ns=(ns, ns))
+
+
+def _settle_fixture(monkeypatch, tmp_path, mtime_offset_ns):
+    root = _corpus(tmp_path, {"inv": [{"id": "w0", "text": "warm", "tier": "warm"}]})
+    monkeypatch.setattr(groom, "MEMORY_DIR", root)
+    clock = _FakeClock(_clock_start())
+    _set_mtime(root / "inv" / "findings.jsonl", clock.now + mtime_offset_ns)
+    monkeypatch.setattr(groom, "time", clock)
+    index = _Index([])
+    upserts = []
+    _index_ops(monkeypatch, index,
+               lambda pid, text, payload: upserts.append(pid) or index.points.add(pid) or True)
+    return clock, upserts
+
+
+def test_index_does_not_wait_on_a_log_whose_mtime_is_in_the_future(monkeypatch, tmp_path):
+    # Reproduced in review: an mtime 1 h ahead made the pass sleep 3602 s. Waiting
+    # cannot take such a log out of the racy window, so the pass does not wait.
+    clock, upserts = _settle_fixture(monkeypatch, tmp_path, 3600 * 1_000_000_000)
+    report = groom.pass_index(apply=True)
+    assert clock.sleeps == []
+    assert upserts == ["w0"]
+    assert (report["applied"], report["failed"], report["status"]) == (1, 0, "ok")
+
+
+def test_index_waits_a_recent_past_log_out_of_the_racy_window(monkeypatch, tmp_path):
+    # Twin of the future-mtime test: written 0.5 s before the clock, the log is
+    # waited out once, exactly to the end of the 2 s window (+1 ns, the boundary
+    # `_get` still counts as racy).
+    clock, upserts = _settle_fixture(monkeypatch, tmp_path, -500_000_000)
+    report = groom.pass_index(apply=True)
+    assert clock.sleeps == [1_500_000_001]
+    assert upserts == ["w0"]
+    assert (report["applied"], report["failed"], report["status"]) == (1, 0, "ok")
+
+
+def test_index_settles_a_constantly_written_investigation_once_per_pass(monkeypatch, tmp_path):
+    # Reproduced in review: 20 findings in one hot investigation slept 240 s
+    # (3 rounds x ~2 s, twice per finding). Each investigation gets one settle per
+    # pass; after that its racy re-parse is accepted under the lock. Two hot
+    # investigations pin "per investigation", not "per pass": 2 x 3 rounds.
+    # The total is exact, so an unbounded loop fails here instead of hanging.
+    root = _corpus(tmp_path, {
+        "hot-a": [{"id": f"a{i}", "text": f"a {i}", "tier": "warm"} for i in range(4)],
+        "hot-b": [{"id": f"b{i}", "text": f"b {i}", "tier": "warm"} for i in range(4)],
+    })
+    monkeypatch.setattr(groom, "MEMORY_DIR", root)
+    logs = [root / inv / "findings.jsonl" for inv in ("hot-a", "hot-b")]
+
+    def writer(now):  # both logs are written again at every moment the pass looks
+        for log in logs:
+            _set_mtime(log, now)
+
+    clock = _FakeClock(_clock_start(), on_sleep=writer)
+    writer(clock.now)
+    monkeypatch.setattr(groom, "time", clock)
+    index = _Index([])
+    upserts = []
+    _index_ops(monkeypatch, index,
+               lambda pid, text, payload: upserts.append(pid) or index.points.add(pid) or True)
+    report = groom.pass_index(apply=True)
+
+    assert clock.sleeps == [2_000_000_001] * 6
+    assert sum(clock.sleeps) == 12_000_000_006
+    assert sorted(upserts) == ["a0", "a1", "a2", "a3", "b0", "b1", "b2", "b3"]
+    assert (report["applied"], report["failed"], report["status"]) == (8, 0, "ok")
