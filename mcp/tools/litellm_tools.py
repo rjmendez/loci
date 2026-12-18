@@ -127,6 +127,9 @@ def register(mcp_server):
         temperature: float = 0.0,
         policy_id: str = "",
         response_format: Optional[Dict[str, Any]] = None,
+        task_class: str = "",
+        session: str = "",
+        client: str = "",
     ) -> str:
         """Make a governed LiteLLM proxy call with tier-based model routing.
 
@@ -142,6 +145,11 @@ def register(mcp_server):
         ``policy_adherence_record`` with that call_id relabels its r_cor. Evolution grades a row only when its
         caller was bound by the transport (a per-agent token) and owns the policy; other callers' rows are recorded
         but never graded.
+
+        task_class: the caller's role for the proxy's router (build, review, scan, chat) -> x-loci-task-class.
+        session: "<owner/repo>@<branch>" of the PR the work is for -> x-loci-session (merged PRs credit it).
+        client: a stable caller name -> x-loci-client. Empty: the server's LOCI_* env, its cwd's git session,
+        "loci-mcp".
         """
         policy_info: Optional[Dict[str, Any]] = None
         owners: frozenset = frozenset()
@@ -200,6 +208,9 @@ def register(mcp_server):
                 messages=messages,
                 max_tokens=max_tokens,
                 temperature=temperature,
+                task_class=task_class or None,
+                session=session or None,
+                client=client or None,
                 **kwargs,
             )
             result = response.to_dict()

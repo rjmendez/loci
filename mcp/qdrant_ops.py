@@ -13,6 +13,7 @@ from __future__ import annotations
 import collections
 import logging
 import os
+import re
 import socket
 import threading
 import time
@@ -674,6 +675,31 @@ def _embed_uncached(text: str) -> list[float] | None:
     return _embed(text, use_cache=False)
 
 
+# 32 hex digits, or 8-4-4-4-12 bare, braced or as a urn. `uuid.UUID` is looser: it
+# drops every hyphen (and "urn:"/"uuid:" anywhere) before parsing, so it takes
+# "12345678-1234-1234-1234-1234-56789abc", which Qdrant rejects.
+_UUID_HYPHENATED = r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}"
+_POINT_ID_UUID_RE = re.compile(
+    rf"[0-9a-fA-F]{{32}}|{_UUID_HYPHENATED}|\{{{_UUID_HYPHENATED}\}}|urn:uuid:{_UUID_HYPHENATED}")
+
+
+def _valid_point_id(point_id) -> bool:
+    """True if Qdrant takes ``point_id`` as a point id: an int in [0, 2**64) or a UUID.
+
+    A str must be a UUID in a form Qdrant parses (simple, hyphenated 8-4-4-4-12,
+    braced or urn): ``_qdrant_upsert`` sends str ids, and Qdrant rejects a digit
+    string such as "123" as a point id. Anything else is rejected on upsert, so a
+    finding carrying such an id can never be indexed under it.
+    """
+    if isinstance(point_id, bool):
+        return False
+    if isinstance(point_id, int):
+        return 0 <= point_id < 2**64
+    if not isinstance(point_id, str):
+        return False
+    return _POINT_ID_UUID_RE.fullmatch(point_id) is not None
+
+
 def _qdrant_upsert(point_id: str, text: str, payload: dict) -> bool:
     """Store a point with dense + sparse vectors. Fails silently.
 
@@ -800,8 +826,13 @@ def _qdrant_similarity_search(
     rerank: bool = True,
     min_confidence: Optional[str] = None,
     rerank_top_k: Optional[int] = None,
+    conn: Optional[tuple] = None,
 ) -> dict:
     """Hybrid dense + sparse retrieval with optional cross-encoder reranking.
+
+    ``conn`` is a ``(client, collection)`` pair to search through instead of
+    ``_get_qdrant()``; a read-only caller passes ``_qdrant_client_readonly()``
+    so searching never reconfigures the collection or runs the startup purge.
 
     Two-stage pipeline (per arXiv production recommendations):
     Stage 1 — bi-encoder: retrieve ``limit * 5`` candidates fast via RRF fusion.
@@ -813,7 +844,7 @@ def _qdrant_similarity_search(
     instead of as independent vectors. Falls back to bi-encoder scores if the
     cross-encoder is unavailable.
     """
-    client, col = _get_qdrant()
+    client, col = conn if conn is not None else _get_qdrant()
     if client is None:
         return {"ok": False, "reason": "qdrant_unavailable", "results": []}
     qdrant_url = os.environ.get("QDRANT_URL", "")
