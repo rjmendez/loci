@@ -31,12 +31,14 @@ def _governed_row(base):
     AdherenceStore(base).record(PolicyAdherenceRecord(
         policy_id="pol-ok", call_id="c1", tier_requested="light", model_requested="a", model_used="b",
         was_downgraded=False, r_cor=1.0, r_step=-0.01,
-        context={"source": "litellm_call", "policy_applied": True, "probation": False, "outcome": "ok"}))
+        context={"source": "litellm_call", "policy_applied": True, "probation": False, "outcome": "ok",
+                 "caller": "agent-a"}))
 
 
 def test_the_tool_labels_a_governed_call(tmp_path, monkeypatch):
     from loci.drpg import adherence_steps
     monkeypatch.setenv("LOCI_ADHERENCE_DIR", str(tmp_path / "adh"))
+    monkeypatch.setenv("HERMES_AGENT_ID", "agent-a")
     _governed_row(tmp_path / "adh")
     assert [s["reward"]["r_cor"] for s in adherence_steps("pol-ok", tmp_path / "adh")] == [1.0]
     assert _call("pol-ok")["recorded"] is True                # label: call c1, r_cor 0.9
@@ -48,3 +50,39 @@ def test_a_tool_row_alone_is_not_a_step(tmp_path, monkeypatch):
     monkeypatch.setenv("LOCI_ADHERENCE_DIR", str(tmp_path / "adh"))
     assert _call("pol-ok")["recorded"] is True
     assert adherence_steps("pol-ok", tmp_path / "adh") == []
+
+
+def _governed_by(base, caller):
+    from loci.adherence import AdherenceStore, PolicyAdherenceRecord
+    AdherenceStore(base).record(PolicyAdherenceRecord(
+        policy_id="pol-ok", call_id="c1", tier_requested="light", model_requested="a", model_used="b",
+        was_downgraded=False, r_cor=1.0, r_step=-0.01,
+        context={"source": "litellm_call", "policy_applied": True, "probation": False, "outcome": "ok",
+                 "caller": caller}))
+
+
+def test_the_tool_labels_only_the_callers_own_call(tmp_path, monkeypatch):
+    from loci.drpg import adherence_steps
+    monkeypatch.setenv("LOCI_ADHERENCE_DIR", str(tmp_path / "adh"))
+    monkeypatch.setenv("HERMES_AGENT_ID", "agent-b")
+    _governed_by(tmp_path / "adh", "agent-a")
+    assert _call("pol-ok") == {"recorded": False, "policy_id": "pol-ok", "call_id": "c1",
+                               "error": "caller mismatch: call c1 was made by agent-a"}
+    assert [s["reward"]["r_cor"] for s in adherence_steps("pol-ok", tmp_path / "adh")] == [1.0]
+    monkeypatch.setenv("HERMES_AGENT_ID", "agent-a")
+    assert _call("pol-ok") == {"recorded": True, "policy_id": "pol-ok", "call_id": "c1", "label": True}
+    assert [s["reward"]["r_cor"] for s in adherence_steps("pol-ok", tmp_path / "adh")] == [0.9]
+
+
+def test_manual_rows_never_touch_the_governed_file(tmp_path, monkeypatch):
+    monkeypatch.setenv("LOCI_ADHERENCE_DIR", str(tmp_path / "adh"))
+    monkeypatch.setenv("HERMES_AGENT_ID", "agent-a")
+    _governed_by(tmp_path / "adh", "agent-a")
+    governed = (tmp_path / "adh" / "pol-ok.jsonl").read_bytes()
+    for i in range(10):
+        out = json.loads(server.policy_adherence_record(
+            policy_id="pol-ok", call_id=f"m{i}", tier_requested="light", model_requested="a", model_used="b",
+            was_downgraded=True, r_cor=0.5))
+        assert out == {"recorded": True, "policy_id": "pol-ok", "call_id": f"m{i}"}
+    assert (tmp_path / "adh" / "pol-ok.jsonl").read_bytes() == governed
+    assert len((tmp_path / "adh" / "manual" / "pol-ok.jsonl").read_text().splitlines()) == 10

@@ -87,7 +87,7 @@ def test_wrapper_evolves_three_policies(home):
     _seed(home, {"pol-a": 2, "pol-b": 3, "pol-c": 4})
     out = json.loads(_register_tools()["policy_evolve_all"]())
     expected = [
-        {"policy_id": pid, "action": "keep", "score": 0.5, "suggestions": [], "steps_analyzed": n}
+        {"policy_id": pid, "action": "keep", "score": 0.5, "suggestions": [], "steps_analyzed": n, "refused_calls": 0}
         for pid, n in (("pol-a", 2), ("pol-b", 3), ("pol-c", 4))
     ]
     assert out == {

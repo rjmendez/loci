@@ -90,20 +90,31 @@ default) records one adherence row per call in `~/.loci/adherence/{policy_id}.js
 | `truncated` | 0.0 | `finish_reason == "length"` |
 | `invalid_json` | 0.0 | JSON requested, text does not parse |
 | `error` | 0.0 | the proxy call raised |
-| `context_over_limit` | 0.0 | policy constraint violated: context longer than the effective `max_context_chars`; not sent |
-| `tier_forbids_model` | 0.0 | the policy's tier allows no model; not sent |
+| `context_over_limit` | (0.0, not graded) | refusal: context longer than the effective `max_context_chars`; not sent |
+| `tier_forbids_model` | (0.0, not graded) | refusal: the policy's tier allows no model; not sent |
+
+**Refusals are not graded.** The two refusal outcomes (`loci.adherence.REFUSAL_OUTCOMES`) are recorded, counted as
+`refused_calls` in the evolve result and `refused_count` in the adherence report, and never become steps: the model
+never ran, and a caller that keeps breaking a policy must not be able to demote it (and switch it off) for everyone.
+
+Each governed row also records `context.caller`: the transport-bound agent id, else `HERMES_AGENT_ID`, else
+`"unknown"` (`caller_identity.caller_id`, the order the audit receipts use).
 
 **Outcome labels.** The result's `policy.call_id` names the row. `policy_adherence_record(policy_id, call_id=<that id>, r_cor=...)`
-writes a label: its r_cor (0..1; the latest label wins; out-of-range labels are ignored) replaces that governed
-row's r_cor in evolution, so a later judge or merge signal can correct the grade. A label for an unknown call_id adds nothing.
+from the **same caller** writes a label to `adherence/labels/{policy_id}.jsonl`: its r_cor (0..1; the latest wins)
+replaces that governed row's r_cor in evolution, so a later judge or merge signal can correct the grade. Another
+caller's label is refused (`caller mismatch`), and a label line whose caller is not the row's is ignored on read.
+Any other `policy_adherence_record` row goes to `adherence/manual/{policy_id}.jsonl`. Labels and manual rows have
+their own files and bounds, so they cannot rotate governed rows out of the read window.
 `evolve_policy` reads those rows as steps (`loci.drpg.adherence_steps`): reward `{r_cor, r_step}`, every other
 dimension 0.0, scored with fixed weights `r_cor` 1.0, `r_step` -0.1 (`ADHERENCE_WEIGHTS`) whatever the policy's
 phase; trajectory steps keep the policy's tier/phase weights and the score is the step-weighted mean of the two.
 The phase weights trade retrieval against refusal (`r_ret`, `r_ref`), which a call grade does not carry; with them
 a discovery-phase policy (`r_cor` weight 0.5) could never reach the 0.7 promote threshold and the loop could not
-learn for it. Only rows since the policy's last status change (`metadata.status_since`) count. Only rows with `source == "litellm_call"` and `policy_applied == true` count: the manual
-`policy_adherence_record` MCP tool cannot set a context, so (like the removed `policy_trajectory_push`) it
-cannot decide promotion. Rows recorded while a policy is demoted are not applied rows and do not count.
+learn for it. Only rows after the policy's last status change (`metadata.status_since`) count. Only rows with
+`source == "litellm_call"`, `policy_applied == true` and a non-refusal outcome count; manual rows never do (like
+the removed `policy_trajectory_push`, the tool has no say over promotion beyond labelling its own calls). Rows
+recorded while a policy is demoted and off probation are not applied rows and do not count.
 
 Evolution reads adherence instead of `AdherenceStore.record` also writing a trajectory row: one write per
 call (no second file to fall out of step), existing adherence history counts, and the recorder-only rule for
@@ -193,8 +204,15 @@ Promoted policies (score > 0.7) have their `metadata.source` set to `"drpg-evolv
 `"active"` and `metadata.version` incremented. Demoted policies (score < 0.2, with at least 5 steps; fewer are
 kept with `reason: "insufficient_data: ..."`) get `metadata.status = "demoted"`, `metadata.source = "drpg-demoted"`
 and a version bump, once: demoting an already-demoted policy writes nothing (`already_demoted: true`). Each status
-change stamps `metadata.status_since`; evolution then scores only adherence rows recorded since, so the rows that
-demoted a policy cannot keep it down, and after a re-promotion cannot demote it again.
+change stamps `metadata.status_since` with the read time: the timestamp of the newest governed row that decision
+read (the evolution time when it read none). Evolution then scores only rows recorded after it, so the rows that
+demoted a policy cannot keep it down, after a re-promotion cannot demote it again, and rows recorded while
+evolution ran are read next time.
+
+Policy files are written atomically (temp file + rename), so `litellm_call` never loads a half-written policy while
+the nightly stores one. Evolution stores with `expected_version` (the version it loaded): if another writer
+(e.g. `policy_store`) changed the policy meanwhile, nothing is written and the result is
+`keep` with `reason: "conflict: ..."`.
 
 **Probation (the way back).** A demoted policy is still applied to a share of its governed calls:
 `LOCI_POLICY_PROBATION_SHARE` (a number in [0, 1]; default 0.1), selected deterministically by
@@ -208,9 +226,14 @@ policy (`status` back to `active`); fewer are kept with `reason: "insufficient_d
 
 The GitHub workflow `policy-evolve.yml` was removed: it ran on a fresh runner against empty `/tmp` dirs and
 exited 0 on any import error. `scripts/policy_evolve_nightly.py` runs here, against `~/.loci` (or
-`--loci-home`), evolves every policy with trajectory or adherence rows, appends one JSON summary line to
-`~/.loci/logs/policy_evolve_nightly.jsonl` (`status` ok / no_data / error, counts, per-policy results) and
-exits 1 on any per-policy error or crash.
+`--loci-home`), evolves every stored policy and every policy with trajectory or governed adherence rows, appends
+one JSON summary line to `~/.loci/logs/policy_evolve_nightly.jsonl` (`status` ok / no_data / error, counts
+including `skipped`, per-policy results) and exits 1 on any per-policy error or crash. An id whose files hold no
+steps and that has no stored policy (a stray manual row) is `skipped`, not an error; steps for a policy that is
+not stored are an error.
+
+Adherence files rotate past 5000 rows or 1 MiB; only the newest `LOCI_ADHERENCE_KEEP_ROTATED` (default 5) rotated
+files per file are kept.
 
 Register it as a Windows scheduled task (owner's step; not registered by the code):
 

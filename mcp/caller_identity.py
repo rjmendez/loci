@@ -89,6 +89,12 @@ def process_agent_id() -> str:
     return os.environ.get("HERMES_AGENT_ID", "")
 
 
+def caller_id() -> str:
+    """Who is calling: the transport-bound agent id, else this process's ``HERMES_AGENT_ID``, else "unknown"
+    (the same order the audit receipts use)."""
+    return bound_agent_id() or process_agent_id() or "unknown"
+
+
 def load_agent_tokens(environ: Optional[dict] = None) -> dict[str, str]:
     """Return ``{token: agent_id}`` from ``LOCI_MCP_AGENT_TOKENS[_FILE]``.
 

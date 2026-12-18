@@ -30,11 +30,13 @@ from fractions import Fraction
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Union
 
-from loci.adherence import PRODUCTION_SOURCE, default_adherence_dir, read_records
+from loci.adherence import (
+    PRODUCTION_SOURCE, REFUSAL_OUTCOMES, _label_value, default_adherence_dir, read_labels, read_records,
+)
 from loci.degeneracy import DEGENERATE, HINGE_REWARD, MIN_ARM_N, Verdict
 from loci.jsonl_bounds import MAX_FILE_ROWS, append_bounded, tail_lines
 from loci.policy import (
-    GENE_STEP_MAX, GENES, LEARNED_GENES_FLAG, POLICY_STATUS_ACTIVE, POLICY_STATUS_DEMOTED, LEARNED_GENES_KEY, Policy, PolicyBackend, _q, apply_genes,
+    GENE_STEP_MAX, GENES, LEARNED_GENES_FLAG, POLICY_STATUS_ACTIVE, POLICY_STATUS_DEMOTED, PolicyConflictError, LEARNED_GENES_KEY, Policy, PolicyBackend, _q, apply_genes,
     check_genome_step, loci_home, validate_policy_id,
 )
 from loci.mtime_cache import MtimeCache
@@ -338,56 +340,77 @@ class DrpgSuggestionGenerator:
 ADHERENCE_WEIGHTS: Dict[str, float] = {"r_cor": 1.0, "r_step": -0.1}
 
 
-def _label_value(r_cor: Any) -> Optional[float]:
-    if isinstance(r_cor, bool) or not isinstance(r_cor, (int, float)) or not math.isfinite(r_cor):
-        return None
-    return float(r_cor) if 0.0 <= r_cor <= 1.0 else None
+@dataclass
+class AdherenceScan:
+    """What one read of a policy's adherence rows found: graded steps, refusals counted apart, and the newest
+    governed row's timestamp (the read time a status change is stamped with)."""
+    steps: List[Dict[str, Any]]
+    refused: int
+    last_ts: Optional[str]
 
 
-def adherence_steps(policy_id: str, adherence_dir: Optional[Path] = None,
-                    limit: int = MAX_FILE_ROWS, since: Optional[str] = None) -> List[Dict[str, Any]]:
-    """The production adherence rows of *policy_id* as reward steps, oldest first.
+def scan_adherence(policy_id: str, adherence_dir: Optional[Path] = None, limit: int = MAX_FILE_ROWS,
+                   since: Optional[str] = None) -> AdherenceScan:
+    """Read the governed rows of *policy_id* once; see ``adherence_steps`` for what becomes a step.
 
-    Only rows litellm_call wrote while the policy was applied (``context.source == "litellm_call"`` and
-    ``context.policy_applied`` true, probation rows included) count: the manual ``policy_adherence_record`` MCP
-    tool has no caller identity and cannot set a context, so its rows never become steps (the reason
-    policy_trajectory_push was removed).  A manual row whose ``call_id`` names a governed row is an outcome
-    LABEL: its r_cor (in [0, 1]; the latest one wins) replaces that row's r_cor.  A label for an unknown call_id
-    adds nothing.
-
-    *since* (ISO time, the policy's ``metadata.status_since``) drops governed rows recorded before it.  Each row
-    becomes ``{"action": "LLM_CALL", "probation": bool, "reward": {r_cor, r_step, the rest 0.0}}``; a row whose
-    reward is outside [-1, 1] is skipped, as TrajectoryStore.push would refuse it.
+    Rows at or before *since* (the policy's ``metadata.status_since``) are not read.  Refusals
+    (``loci.adherence.REFUSAL_OUTCOMES``: the policy refused the call, the model never ran) are counted in
+    ``refused`` and never graded.  Labels come from ``labels/<policy_id>.jsonl`` and apply only when their caller
+    is the caller recorded on the governed row.
     """
     base = Path(adherence_dir) if adherence_dir is not None else default_adherence_dir()
     cutoff = parse_ts(since) if since else None
     governed = []
-    labels: Dict[str, float] = {}
+    refused = 0
+    last_ts: Optional[str] = None
+    last_val: Optional[float] = None
     for rec in read_records(base, policy_id, limit):
         ctx = rec.context if isinstance(rec.context, dict) else {}
         if ctx.get("source") != PRODUCTION_SOURCE:
-            value = _label_value(rec.r_cor)
-            if value is not None:
-                labels[rec.call_id] = value
+            continue
+        ts = parse_ts(rec.timestamp)
+        if cutoff is not None and (ts is None or ts <= cutoff):
+            continue
+        if ts is not None and (last_val is None or ts > last_val):
+            last_val, last_ts = ts, rec.timestamp
+        if ctx.get("outcome") in REFUSAL_OUTCOMES:
+            refused += 1
             continue
         if ctx.get("policy_applied") is not True:
             continue
-        if cutoff is not None:
-            ts = parse_ts(rec.timestamp)
-            if ts is None or ts < cutoff:
-                continue
-        governed.append((rec, bool(ctx.get("probation"))))
+        governed.append((rec, bool(ctx.get("probation")), ctx.get("caller")))
+    labels: Dict[str, Dict[str, Any]] = {}
+    for entry in read_labels(base, policy_id):
+        labels[entry["call_id"]] = entry          # the latest label per call wins
     steps: List[Dict[str, Any]] = []
-    for rec, probation in governed:
+    for rec, probation, caller in governed:
         reward = {k: 0.0 for k in _REWARD_DIMS}
-        reward["r_cor"], reward["r_step"] = labels.get(rec.call_id, rec.r_cor), rec.r_step
+        label = labels.get(rec.call_id)
+        value = _label_value(label.get("r_cor")) if label and caller and label.get("caller") == caller else None
+        reward["r_cor"], reward["r_step"] = (rec.r_cor if value is None else value), rec.r_step
         try:
             _check_reward(reward, strict=True, present=True)
         except ValueError:
             continue
         steps.append({"step": len(steps), "action": "LLM_CALL", "policy_id": policy_id, "source": "adherence",
                       "call_id": rec.call_id, "probation": probation, "reward": reward})
-    return steps
+    return AdherenceScan(steps, refused, last_ts)
+
+
+def adherence_steps(policy_id: str, adherence_dir: Optional[Path] = None,
+                    limit: int = MAX_FILE_ROWS, since: Optional[str] = None) -> List[Dict[str, Any]]:
+    """The production adherence rows of *policy_id* as reward steps, oldest first.
+
+    Only rows litellm_call wrote while the policy was applied and the model ran (``source == "litellm_call"``,
+    ``policy_applied`` true, outcome not a refusal; probation rows included) count.  Manual
+    ``policy_adherence_record`` rows live in ``manual/`` and never become steps.  An outcome label
+    (``labels/<policy_id>.jsonl``, written by ``loci.adherence.record_label``) from the caller recorded on the row
+    replaces that row's r_cor (0..1; the latest wins).
+
+    Each row becomes ``{"action": "LLM_CALL", "probation": bool, "reward": {r_cor, r_step, the rest 0.0}}``; a row
+    whose reward is outside [-1, 1] is skipped, as TrajectoryStore.push would refuse it.
+    """
+    return scan_adherence(policy_id, adherence_dir, limit, since).steps
 
 
 def evolve_policy(
@@ -431,9 +454,13 @@ def evolve_policy(
             "error": "policy_not_found",
         }
 
+    # Work on a copy: the loaded object may be the shared cache entry, and a refused store must not leave it changed.
+    policy = Policy.from_dict(policy.to_dict())
+    loaded_version = policy.metadata.version
     # Adherence rows since the last status change only, so the rows that demoted a policy cannot keep it down
     # (or, once it is re-promoted, demote it again).
-    adherence = adherence_steps(policy_id, adherence_dir, since=policy.metadata.status_since)
+    scan = scan_adherence(policy_id, adherence_dir, since=policy.metadata.status_since)
+    adherence = scan.steps
     steps = trajectory + adherence
     # Trajectory steps: the policy's own tier/phase weights (Policy.get_reward_vector_weights).  Adherence steps:
     # ADHERENCE_WEIGHTS.  The score is the step-weighted mean of the two.
@@ -456,7 +483,10 @@ def evolve_policy(
         action = "keep"
         extra["reason"] = f"insufficient_data: {len(steps)} steps < {MIN_STEPS_TO_DEMOTE} needed to re-promote"
 
-    stamp = (now or datetime.now(timezone.utc)).isoformat()
+    # A status change is stamped with the read time (the newest governed row this decision read), so rows recorded
+    # while evolution ran are read next time; with no adherence row, the evolution time.
+    stamp = scan.last_ts or (now or datetime.now(timezone.utc)).isoformat()
+    store_needed = False
     if action == "promote":
         if demoted:
             policy.metadata.status_since = stamp
@@ -464,7 +494,7 @@ def evolve_policy(
         policy.metadata.status = POLICY_STATUS_ACTIVE
         policy.metadata.version += 1
         policy.metadata.updated_at = datetime.utcnow().isoformat() + "Z"
-        backend.store(policy)
+        store_needed = True
     elif action == "demote":
         if demoted:
             extra["already_demoted"] = True
@@ -474,7 +504,14 @@ def evolve_policy(
             policy.metadata.status_since = stamp
             policy.metadata.version += 1
             policy.metadata.updated_at = datetime.utcnow().isoformat() + "Z"
-            backend.store(policy)
+            store_needed = True
+    if store_needed:
+        try:
+            backend.store(policy, expected_version=loaded_version)
+        except PolicyConflictError as exc:
+            action = "keep"
+            extra.pop("already_demoted", None)
+            extra["reason"] = f"conflict: {exc}"
 
     suggester = DrpgSuggestionGenerator()
     suggestions = suggester.generate(steps, policy)
@@ -485,6 +522,7 @@ def evolve_policy(
         "score": score,
         "suggestions": suggestions,
         "steps_analyzed": len(steps),
+        "refused_calls": scan.refused,
         **extra,
     }
 

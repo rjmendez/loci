@@ -21,6 +21,8 @@ import os
 import random
 import re
 import uuid
+import time
+import tempfile
 from dataclasses import dataclass, asdict, field
 from datetime import datetime
 from enum import Enum
@@ -720,6 +722,39 @@ def validate_policy(policy_dict: Dict[str, Any]) -> List[Dict[str, str]]:
     return errors
 
 
+class PolicyConflictError(RuntimeError):
+    """PolicyBackend.store(expected_version=...) found the stored policy at another version (a concurrent write)."""
+
+
+_REPLACE = os.replace          # indirection so a test can observe the moment of the rename
+_REPLACE_RETRIES = 20          # Windows: a reader holding the file open makes the rename fail with PermissionError
+
+
+def _write_atomic(path: Path, data: bytes) -> None:
+    """Write *data* to *path* through a temp file in the same directory, then rename over it.  A reader sees the
+    old file or the new one, never a truncated one.  On failure the temp file is removed and *path* is untouched."""
+    fd, tmp = tempfile.mkstemp(dir=str(path.parent), prefix=path.name + ".", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(data)
+            fh.flush()
+            os.fsync(fh.fileno())
+        for attempt in range(_REPLACE_RETRIES):
+            try:
+                _REPLACE(tmp, path)
+                break
+            except PermissionError:
+                if attempt == _REPLACE_RETRIES - 1:
+                    raise
+                time.sleep(0.01)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
 class PolicyBackend:
     """Backend for storing and retrieving policies."""
     
@@ -740,15 +775,20 @@ class PolicyBackend:
             raise ValueError(f"invalid policy_id: {policy_id!r} (resolves outside the policy directory)")
         return path
     
-    def store(self, policy: Policy, *, writer: Optional[Callable[[Path, bytes], None]] = None) -> Dict[str, Any]:
+    def store(self, policy: Policy, *, writer: Optional[Callable[[Path, bytes], None]] = None,
+              expected_version: Optional[int] = None) -> Dict[str, Any]:
         """
         Store a policy document.
 
-        ``writer(path, data)`` replaces the plain file write when given (the bounded evolver passes its
-        sandboxed temp+rename writer); the validation, the path check and the cache invalidation are the same.
+        The default write is temp file + rename (``_write_atomic``), so a concurrent ``load`` never reads a
+        truncated file.  ``writer(path, data)`` replaces it when given (the bounded evolver passes its sandboxed
+        temp+rename writer); the validation, the path check and the cache invalidation are the same.
+
+        ``expected_version``: the version the caller loaded.  When the stored file is at another version (another
+        process wrote it since), PolicyConflictError is raised and nothing is written.
 
         Returns: {"policy_id": "...", "status": "stored"}
-        Raises: ValueError if policy validation fails
+        Raises: ValueError if policy validation fails; PolicyConflictError on a version conflict
         """
         # Validate
         errors = validate_policy(policy.to_dict())
@@ -757,11 +797,16 @@ class PolicyBackend:
         
         # Save to file
         policy_file = self._policy_file(policy.policy_id)
+        if expected_version is not None:
+            current = self._stored_version(policy_file)
+            if current is not None and current != expected_version:
+                raise PolicyConflictError(
+                    f"{policy.policy_id} is at version {current}, expected {expected_version}")
+        data = json.dumps(policy.to_dict(), indent=2).encode("utf-8")
         if writer is not None:
-            writer(policy_file, json.dumps(policy.to_dict(), indent=2).encode("utf-8"))
+            writer(policy_file, data)
         else:
-            with open(policy_file, "w", encoding="utf-8") as f:
-                json.dump(policy.to_dict(), f, indent=2)
+            _write_atomic(policy_file, data)
         
         # Invalidate cache so next load picks up the freshly written file
         _POLICY_CACHE.invalidate(policy.policy_id)
@@ -771,6 +816,15 @@ class PolicyBackend:
             "status": "stored",
         }
     
+    @staticmethod
+    def _stored_version(policy_file: Path) -> Optional[int]:
+        """The version in the file now (read fresh, not from the cache); None when there is no readable file."""
+        try:
+            with open(policy_file, "r", encoding="utf-8") as f:
+                return int(json.load(f).get("metadata", {}).get("version", 1))
+        except (OSError, ValueError, AttributeError, TypeError):
+            return None
+
     def load(self, policy_id: str) -> Optional[Policy]:
         """
         Load a policy by ID.

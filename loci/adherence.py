@@ -21,11 +21,35 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-from loci.jsonl_bounds import append_bounded, tail_lines
+import math
+
+from loci.jsonl_bounds import MAX_FILE_ROWS, append_bounded, tail_lines
 from loci.policy import loci_home, validate_policy_id
 
 #: ``context["source"]`` of the rows litellm_call writes: the only rows DRPG evolution reads.
 PRODUCTION_SOURCE = "litellm_call"
+
+#: Outcomes of a governed call the policy refused (the model never ran).  Recorded and counted apart, never graded:
+#: a caller that breaks a policy must not be able to demote it for everyone.
+REFUSAL_OUTCOMES = frozenset({"context_over_limit", "tier_forbids_model"})
+
+#: Files beside the governed rows: outcome labels and manual (policy_adherence_record) rows, each with its own
+#: bounds, so neither can rotate governed rows out of the read window.
+LABELS_SUBDIR = "labels"
+MANUAL_SUBDIR = "manual"
+
+KEEP_ROTATED_DEFAULT = 5
+KEEP_ROTATED_ENV = "LOCI_ADHERENCE_KEEP_ROTATED"
+
+
+def keep_rotated_default() -> int:
+    """How many rotated files to keep per adherence file: $LOCI_ADHERENCE_KEEP_ROTATED (a positive integer), else 5."""
+    raw = os.getenv(KEEP_ROTATED_ENV)
+    try:
+        value = int(raw) if raw is not None else KEEP_ROTATED_DEFAULT
+    except ValueError:
+        return KEEP_ROTATED_DEFAULT
+    return value if value > 0 else KEEP_ROTATED_DEFAULT
 
 
 def default_adherence_dir() -> Path:
@@ -51,6 +75,63 @@ def read_records(adherence_dir: Path, policy_id: str, limit: int = 100) -> List[
         except (json.JSONDecodeError, TypeError):
             continue
     return records
+
+
+def is_refusal(rec: "PolicyAdherenceRecord") -> bool:
+    ctx = rec.context if isinstance(rec.context, dict) else {}
+    return ctx.get("outcome") in REFUSAL_OUTCOMES
+
+
+def is_governed(rec: "PolicyAdherenceRecord") -> bool:
+    ctx = rec.context if isinstance(rec.context, dict) else {}
+    return ctx.get("source") == PRODUCTION_SOURCE
+
+
+def _label_value(r_cor: Any) -> Optional[float]:
+    if isinstance(r_cor, bool) or not isinstance(r_cor, (int, float)) or not math.isfinite(r_cor):
+        return None
+    return float(r_cor) if 0.0 <= r_cor <= 1.0 else None
+
+
+def read_labels(adherence_dir: Path, policy_id: str, limit: int = MAX_FILE_ROWS) -> List[Dict[str, Any]]:
+    """The label lines ``{"call_id", "r_cor", "caller", "timestamp"}`` of *policy_id*, oldest first; [] when none."""
+    path = Path(adherence_dir) / LABELS_SUBDIR / f"{validate_policy_id(policy_id)}.jsonl"
+    if not path.exists():
+        return []
+    out = []
+    for raw in tail_lines(path, limit):
+        try:
+            entry = json.loads(raw)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(entry, dict) and isinstance(entry.get("call_id"), str):
+            out.append(entry)
+    return out
+
+
+def record_label(adherence_dir: Path, policy_id: str, call_id: str, r_cor: Any, caller: str,
+                 *, keep_rotated: Optional[int] = None) -> "tuple[bool, str]":
+    """Label the governed call *call_id* of *policy_id* with *r_cor* (0..1).  Only the caller recorded on that
+    call's row may label it.  Returns ``(True, "labelled")`` or ``(False, reason)``; nothing is written on False."""
+    value = _label_value(r_cor)
+    if value is None:
+        return False, f"r_cor {r_cor!r} not in [0, 1]"
+    row = next((r for r in reversed(read_records(adherence_dir, policy_id, MAX_FILE_ROWS))
+                if is_governed(r) and r.call_id == call_id), None)
+    if row is None:
+        return False, f"unknown call_id {call_id}"
+    owner = row.context.get("caller")
+    if not owner or owner != caller:
+        return False, f"caller mismatch: call {call_id} was made by {owner or 'an unrecorded caller'}"
+    path = Path(adherence_dir) / LABELS_SUBDIR / f"{policy_id}.jsonl"
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        append_bounded(path, json.dumps({"call_id": call_id, "r_cor": value, "caller": caller,
+                                         "timestamp": datetime.now(timezone.utc).isoformat()}),
+                       keep_rotated=keep_rotated if keep_rotated is not None else keep_rotated_default())
+    except (OSError, ValueError) as exc:
+        return False, f"not written: {exc}"
+    return True, "labelled"
 
 
 def list_adherence_policies(adherence_dir: Path) -> List[str]:
@@ -92,22 +173,35 @@ class PolicyAdherenceRecord:
 class AdherenceStore:
     """Stores and queries policy adherence records."""
 
-    def __init__(self, adherence_dir: Optional[Path] = None):
+    def __init__(self, adherence_dir: Optional[Path] = None, *, max_rows: int = MAX_FILE_ROWS,
+                 keep_rotated: Optional[int] = None):
         self.adherence_dir = Path(adherence_dir or default_adherence_dir())
         self.adherence_dir.mkdir(parents=True, exist_ok=True)
+        self.max_rows = max_rows
+        self.keep_rotated = keep_rotated if keep_rotated is not None else keep_rotated_default()
 
-    def record(self, rec: PolicyAdherenceRecord) -> bool:
-        """Append one adherence record. Fail-open: returns False (and writes nothing) on an I/O error.
-
-        The per-policy file is bounded: past 5000 rows or 1 MiB it is rotated to
-        ``<policy_id>.jsonl.<k>`` (plain JSONL) and a fresh file is started.
-        """
+    def _append(self, directory: Path, rec: PolicyAdherenceRecord) -> bool:
         try:
-            path = self.adherence_dir / f"{validate_policy_id(rec.policy_id)}.jsonl"
-            append_bounded(path, json.dumps(rec.to_dict()))
+            path = directory / f"{validate_policy_id(rec.policy_id)}.jsonl"
+            directory.mkdir(parents=True, exist_ok=True)
+            append_bounded(path, json.dumps(rec.to_dict()), max_rows=self.max_rows, keep_rotated=self.keep_rotated)
         except (OSError, ValueError):
             return False
         return True
+
+    def record(self, rec: PolicyAdherenceRecord) -> bool:
+        """Append one adherence record to the governed file. Fail-open: returns False (and writes nothing) on an
+        I/O error or an unsafe policy id.
+
+        The per-policy file is bounded: past ``max_rows`` (5000) rows or 1 MiB it is rotated to
+        ``<policy_id>.jsonl.<k>`` (plain JSONL) and a fresh file is started; only the newest ``keep_rotated``
+        rotations ($LOCI_ADHERENCE_KEEP_ROTATED, default 5) are kept.
+        """
+        return self._append(self.adherence_dir, rec)
+
+    def record_manual(self, rec: PolicyAdherenceRecord) -> bool:
+        """Append a manual (policy_adherence_record) row to ``manual/<policy_id>.jsonl``: reported, never a step."""
+        return self._append(self.adherence_dir / MANUAL_SUBDIR, rec)
 
     def read(self, policy_id: str, limit: int = 100) -> List[PolicyAdherenceRecord]:
         """Read the most recent N adherence records for a policy.
@@ -134,11 +228,18 @@ class AdherenceStore:
             "avg_r_step": float,
         }
         """
-        records = self.read(policy_id)
+        main = self.read(policy_id)
+        governed_ids = {r.call_id for r in main if is_governed(r)}
+        refused = sum(1 for r in main if is_governed(r) and is_refusal(r))
+        # refusals never ran; a legacy label row (not governed, call_id of a governed row) is not a call
+        records = [r for r in main if (is_governed(r) and not is_refusal(r))
+                   or (not is_governed(r) and r.call_id not in governed_ids)]
+        records += read_records(self.adherence_dir / MANUAL_SUBDIR, policy_id)
         if len(records) < min_records:
             return {
                 "policy_id": policy_id,
                 "record_count": len(records),
+                "refused_count": refused,
                 "recommendation": "insufficient_data",
                 "confidence": 0.0,
             }
@@ -171,4 +272,5 @@ class AdherenceStore:
             "avg_r_cor_downgraded": round(avg_r_cor_down, 3),
             "avg_r_cor_baseline": round(avg_r_cor_base, 3),
             "avg_r_step": round(avg_r_step, 4),
+            "refused_count": refused,
         }

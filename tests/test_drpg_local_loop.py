@@ -29,7 +29,7 @@ PROXY_MAP = {
     "standard": ["medium-tier"], "medium": ["medium-tier"],
     "turbo": ["complex-tier"], "heavy": ["complex-tier"], "research": ["complex-tier"],
 }
-PROD = {"source": "litellm_call", "policy_applied": True, "probation": False, "outcome": "ok"}
+PROD = {"source": "litellm_call", "policy_applied": True, "probation": False, "outcome": "ok", "caller": "agent-a"}
 # sha256(call id)[:8] / 2**32: call-15 -> 0.0833 (on probation at the default share 0.1), call-27 -> 0.1135 (not)
 ON_PROBATION, NOT_ON_PROBATION = "call-15", "call-27"
 
@@ -42,6 +42,8 @@ def home(tmp_path, monkeypatch):
     monkeypatch.delenv("LOCI_TRAJECTORY_DIR", raising=False)
     monkeypatch.delenv("LOCI_LEARNED_GENES", raising=False)
     monkeypatch.setenv("LOCI_LITELLM_TIER_MAP", json.dumps(PROXY_MAP))
+    monkeypatch.setenv("HERMES_AGENT_ID", "agent-a")         # the caller litellm_call records on its rows
+    monkeypatch.delenv("LOCI_ADHERENCE_KEEP_ROTATED", raising=False)
     return root
 
 
@@ -260,7 +262,8 @@ class TestLitellmCallUnderPolicy:
         assert row == {
             "policy_id": "pol-l", "call_id": "call-27", "tier_requested": "light", "model_requested": "complex-tier",
             "model_used": "simple-tier", "was_downgraded": True, "r_cor": 1.0, "r_step": -0.01,
-            "context": {"source": "litellm_call", "policy_applied": True, "probation": False, "outcome": "ok"}}
+            "context": {"source": "litellm_call", "policy_applied": True, "probation": False, "outcome": "ok",
+                        "caller": "agent-a"}}
 
     def test_a_real_call_id_is_random_hex(self, home, call, monkeypatch):
         from tools import litellm_tools
@@ -280,7 +283,7 @@ class TestLitellmCallUnderPolicy:
                                  "probation": False, "adherence_recorded": True}
         [row] = _records(home, "pol-l")
         assert row["context"] == {"source": "litellm_call", "policy_applied": False, "probation": False,
-                                  "outcome": "ok"}
+                                  "outcome": "ok", "caller": "agent-a"}
         assert adherence_steps("pol-l", home / "adherence") == []
 
     def test_context_over_the_policy_limit_is_not_sent(self, home, call):
@@ -362,8 +365,8 @@ class TestNightly:
     def test_no_data_is_reported_not_silent(self, home):
         code, summary = self._run(home)
         assert code == 0
-        assert summary == {"status": "no_data", "total": 0, "promoted": 0, "demoted": 0, "kept": 0, "errors": 0,
-                           "rows_read": 0, "results": [], "exit": 0}
+        assert summary == {"status": "no_data", "total": 0, "promoted": 0, "demoted": 0, "kept": 0, "skipped": 0,
+                           "errors": 0, "rows_read": 0, "results": [], "exit": 0}
 
     def test_an_error_exits_non_zero(self, home):
         _adh(home, "pol-orphan", 5, 1.0)                      # rows for a policy that is not stored
@@ -428,7 +431,7 @@ class TestGrade:
         assert rec.extra == [None]
         assert self._one(home, "pol-j") == (1.0, "ok")
 
-    def test_constraint_violations_are_zero_rows_that_count(self, home, call):
+    def test_refusals_are_recorded_but_not_graded(self, home, call):
         _policy(home, "pol-n", tier=PolicyTier.NANO)
         _policy(home, "pol-z", tier=PolicyTier.ZERO)
         call(model="simple-tier", content="x" * 600, policy_id="pol-n")
@@ -436,8 +439,11 @@ class TestGrade:
         assert rec.models == []
         assert self._one(home, "pol-n") == (0.0, "context_over_limit")
         assert self._one(home, "pol-z") == (0.0, "tier_forbids_model")
-        assert [s["reward"]["r_cor"] for s in adherence_steps("pol-n", home / "adherence")] == [0.0]
-        assert [s["reward"]["r_cor"] for s in adherence_steps("pol-z", home / "adherence")] == [0.0]
+        assert adherence_steps("pol-n", home / "adherence") == []
+        assert adherence_steps("pol-z", home / "adherence") == []
+        # twin: a call that ran under the same policy is graded and counts
+        call(model="simple-tier", content="x" * 100, policy_id="pol-n")
+        assert [s["reward"]["r_cor"] for s in adherence_steps("pol-n", home / "adherence")] == [1.0]
 
 
 # ---------------------------------------------------------------------------
@@ -446,9 +452,8 @@ class TestGrade:
 
 class TestLabels:
     def _label(self, home, call_id, r_cor, pid="pol-b"):
-        AdherenceStore(home / "adherence").record(PolicyAdherenceRecord(
-            policy_id=pid, call_id=call_id, tier_requested="", model_requested="", model_used="",
-            was_downgraded=False, r_cor=r_cor, r_step=-0.01))
+        from loci.adherence import record_label
+        return record_label(home / "adherence", pid, call_id, r_cor, "agent-a")
 
     def _cors(self, home):
         return [(s["call_id"], s["reward"]["r_cor"]) for s in adherence_steps("pol-b", home / "adherence")]
@@ -505,7 +510,7 @@ class TestProbation:
                                  "probation": True, "adherence_recorded": True}
         [row] = _records(home, "pol-l")
         assert row["context"] == {"source": "litellm_call", "policy_applied": True, "probation": True,
-                                  "outcome": "ok"}
+                                  "outcome": "ok", "caller": "agent-a"}
         assert [(s["call_id"], s["probation"]) for s in adherence_steps("pol-l", home / "adherence")] == \
             [("call-15", True)]
 
@@ -543,7 +548,7 @@ class TestReturnFromDemotion:
         assert (out["action"], out["steps_analyzed"]) == ("promote", 5)
         assert out["score"] == pytest.approx(0.999, abs=1e-12)
         m = PolicyBackend(home / "policies").load("pol-r").metadata
-        assert (m.status, m.status_since, m.version) == ("active", "2026-08-01T00:00:00+00:00", 2)
+        assert (m.status, m.status_since, m.version) == ("active", "2026-07-01T00:00:00+00:00", 2)
 
     def test_too_few_probation_rows_do_not_re_promote(self, home):
         self._demoted(home)
@@ -559,14 +564,25 @@ class TestReturnFromDemotion:
         _adh(home, "pol-r", 5, 1.0, start=10, ts="2026-08-02T00:00:00+00:00")
         out = self._evolve(home, now=datetime(2026, 8, 3, tzinfo=timezone.utc))
         assert (out["action"], out["steps_analyzed"]) == ("promote", 5)
-        assert PolicyBackend(home / "policies").load("pol-r").metadata.status_since == "2026-08-01T00:00:00+00:00"
+        assert PolicyBackend(home / "policies").load("pol-r").metadata.status_since == "2026-07-01T00:00:00+00:00"
 
     def test_demotion_stamps_status_since(self, home):
         _policy(home, "pol-d")
         _adh(home, "pol-d", 5, 0.0, ts="2026-07-01T00:00:00+00:00")
         assert self._evolve(home, "pol-d")["action"] == "demote"
         m = PolicyBackend(home / "policies").load("pol-d").metadata
-        assert (m.status, m.status_since) == ("demoted", "2026-08-01T00:00:00+00:00")
+        # the read time: the newest row the decision read, not the evolution time (NOW)
+        assert (m.status, m.status_since) == ("demoted", "2026-07-01T00:00:00+00:00")
+        # the newest row itself is not read again by the next evolution
+        assert self._evolve(home, "pol-d")["steps_analyzed"] == 0
+
+    def test_a_trajectory_only_status_change_is_stamped_with_now(self, home):
+        _policy(home, "pol-d")
+        store = TrajectoryStore(home / "trajectories")
+        for i in range(5):
+            store.push("pol-d", {"step": i, "action": "SEARCH", "reward": _zero_reward(0.0, 0.0)})
+        assert self._evolve(home, "pol-d")["action"] == "demote"
+        assert PolicyBackend(home / "policies").load("pol-d").metadata.status_since == "2026-08-01T00:00:00+00:00"
 
 
 # ---------------------------------------------------------------------------
@@ -596,3 +612,228 @@ class TestDiscoveryPhase:
         out = self._evolve(home, "pol-disc")                         # (2 * 0.5 + 2 * 0.999) / 4
         assert out["action"] == "promote"
         assert out["score"] == pytest.approx(0.7495, abs=1e-12)
+
+
+# ---------------------------------------------------------------------------
+# Review fixes 2
+# ---------------------------------------------------------------------------
+
+from loci import jsonl_bounds  # noqa: E402
+from loci.adherence import REFUSAL_OUTCOMES, keep_rotated_default, read_labels, record_label  # noqa: E402
+from loci.policy import PolicyConflictError  # noqa: E402
+
+
+class TestF1RefusalsDoNotDecide:
+    def _evolve(self, home, pid):
+        return evolve_policy(pid, PolicyBackend(home / "policies"), TrajectoryStore(home / "trajectories"),
+                             adherence_dir=home / "adherence", now=NOW)
+
+    def test_refusal_outcomes(self):
+        assert REFUSAL_OUTCOMES == frozenset({"context_over_limit", "tier_forbids_model"})
+
+    def test_callers_breaking_a_policy_do_not_demote_it(self, home, call):
+        _policy(home, "pol-s")                                   # standard: max_context_chars 8192
+        for _ in range(5):
+            call(model="medium-tier", content="x" * 9000, policy_id="pol-s")
+        out = self._evolve(home, "pol-s")
+        assert (out["action"], out["steps_analyzed"], out["refused_calls"]) == ("keep", 0, 5)
+        pol = PolicyBackend(home / "policies").load("pol-s")
+        assert (pol.metadata.status, effective_constraints_for(pol)["max_context_chars"]) == ("active", 8192)
+
+    def test_calls_that_ran_badly_do_demote_it(self, home, call):
+        _policy(home, "pol-s")
+        for _ in range(5):
+            call(rec=_Recorder(content=""), model="medium-tier", content="x" * 100, policy_id="pol-s")
+        out = self._evolve(home, "pol-s")
+        assert (out["action"], out["steps_analyzed"], out["refused_calls"]) == ("demote", 5, 0)
+        assert effective_constraints_for(PolicyBackend(home / "policies").load("pol-s")) is None
+
+    def test_the_report_counts_refusals_apart(self, home, call):
+        _policy(home, "pol-s")
+        for _ in range(2):
+            call(model="medium-tier", content="x" * 9000, policy_id="pol-s")
+        call(model="medium-tier", content="x" * 10, policy_id="pol-s")
+        report = AdherenceStore(home / "adherence").compute_report("pol-s", min_records=1)
+        assert (report["record_count"], report["refused_count"]) == (1, 2)
+
+
+class TestF2LabelsAreOwnedAndSeparate:
+    def _governed(self, home, call, pid="pol-b"):
+        _policy(home, pid, tier=PolicyTier.LIGHT)
+        out, _ = call(model="simple-tier", policy_id=pid, call_id="call-27")
+        return out["policy"]["call_id"]
+
+    def test_the_caller_that_made_the_call_can_label_it(self, home, call):
+        cid = self._governed(home, call)
+        assert record_label(home / "adherence", "pol-b", cid, 0.0, "agent-a") == (True, "labelled")
+        assert [s["reward"]["r_cor"] for s in adherence_steps("pol-b", home / "adherence")] == [0.0]
+        assert len(_records(home, "pol-b")) == 1                 # the label is not in the governed file
+        assert [(lb["call_id"], lb["r_cor"], lb["caller"]) for lb in read_labels(home / "adherence", "pol-b")] == \
+            [("call-27", 0.0, "agent-a")]
+
+    def test_another_caller_cannot(self, home, call):
+        cid = self._governed(home, call)
+        assert record_label(home / "adherence", "pol-b", cid, 0.0, "agent-b") == \
+            (False, "caller mismatch: call call-27 was made by agent-a")
+        assert read_labels(home / "adherence", "pol-b") == []
+        assert [s["reward"]["r_cor"] for s in adherence_steps("pol-b", home / "adherence")] == [1.0]
+
+    def test_a_forged_label_line_from_another_caller_is_ignored_on_read(self, home, call):
+        cid = self._governed(home, call)
+        path = home / "adherence" / "labels" / "pol-b.jsonl"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps({"call_id": cid, "r_cor": 0.0, "caller": "agent-b"}) + "\n")
+        assert [s["reward"]["r_cor"] for s in adherence_steps("pol-b", home / "adherence")] == [1.0]
+        record_label(home / "adherence", "pol-b", cid, 0.25, "agent-a")   # twin: the owner's label applies
+        assert [s["reward"]["r_cor"] for s in adherence_steps("pol-b", home / "adherence")] == [0.25]
+
+    def test_an_unknown_call_id_is_not_a_label(self, home, call):
+        self._governed(home, call)
+        assert record_label(home / "adherence", "pol-b", "nope", 0.0, "agent-a") == (False, "unknown call_id nope")
+        assert read_labels(home / "adherence", "pol-b") == []
+
+    def test_an_out_of_range_label_is_refused(self, home, call):
+        cid = self._governed(home, call)
+        assert record_label(home / "adherence", "pol-b", cid, 1.5, "agent-a") == (False, "r_cor 1.5 not in [0, 1]")
+        assert record_label(home / "adherence", "pol-b", cid, 1.0, "agent-a") == (True, "labelled")
+
+
+class TestF4AtomicStoreAndConflicts:
+    def test_a_reader_sees_the_old_file_until_the_rename(self, home, monkeypatch):
+        backend = PolicyBackend(home / "policies")
+        pol = _policy(home, "pol-w")
+        seen = []
+        real = policy_mod._REPLACE
+
+        def replace(tmp, final):
+            seen.append(json.loads(Path(final).read_text(encoding="utf-8"))["metadata"]["version"])
+            real(tmp, final)
+        monkeypatch.setattr(policy_mod, "_REPLACE", replace)
+        pol.metadata.version = 2
+        backend.store(pol)
+        assert seen == [1]
+        assert json.loads((home / "policies" / "pol-w.json").read_text())["metadata"]["version"] == 2
+        assert sorted(p.name for p in (home / "policies").iterdir()) == ["pol-w.json"]
+
+    def test_a_stale_version_is_refused(self, home):
+        backend = PolicyBackend(home / "policies")
+        pol = _policy(home, "pol-w")
+        newer = Policy.from_dict(pol.to_dict())
+        newer.metadata.version = 2
+        backend.store(newer)
+        with pytest.raises(PolicyConflictError, match=r"pol-w is at version 2, expected 1"):
+            backend.store(pol, expected_version=1)
+        backend.store(newer, expected_version=2)                 # twin: the current version is accepted
+
+    def test_evolution_does_not_overwrite_a_concurrent_update(self, home):
+        _policy(home, "pol-w")
+        _adh(home, "pol-w", 5, 1.0)
+
+        class Racing(PolicyBackend):
+            raced = False
+
+            def load(self, policy_id):
+                pol = super().load(policy_id)
+                if not self.raced:
+                    self.raced = True
+                    other = Policy.from_dict(pol.to_dict())
+                    other.metadata.version, other.metadata.source = 7, "owner-edit"
+                    super().store(other)
+                return pol
+
+        out = evolve_policy("pol-w", Racing(home / "policies"), TrajectoryStore(home / "trajectories"),
+                            adherence_dir=home / "adherence", now=NOW)
+        assert (out["action"], out["reason"]) == ("keep", "conflict: pol-w is at version 7, expected 1")
+        m = PolicyBackend(home / "policies").load("pol-w").metadata
+        assert (m.version, m.source) == (7, "owner-edit")
+
+    def test_a_failed_store_leaves_the_cached_policy_unchanged(self, home):
+        _policy(home, "pol-w")
+        _adh(home, "pol-w", 5, 1.0)
+        backend = PolicyBackend(home / "policies")
+        cached = backend.load("pol-w")
+        newer = Policy.from_dict(cached.to_dict())
+        newer.metadata.version = 3
+        (home / "policies" / "pol-w.json").write_text(json.dumps(newer.to_dict()))
+        out = evolve_policy("pol-w", _StaleBackend(home / "policies", cached), TrajectoryStore(home / "trajectories"),
+                            adherence_dir=home / "adherence", now=NOW)
+        assert out["action"] == "keep"
+        assert (cached.metadata.version, cached.metadata.source) == (1, None)
+
+
+class _StaleBackend(PolicyBackend):
+    """Hands out a stale policy object, as a cache would after another process wrote the file."""
+
+    def __init__(self, path, stale):
+        super().__init__(path)
+        self._stale = stale
+
+    def load(self, policy_id):
+        return self._stale
+
+
+class TestF5RotatedFilesArePruned:
+    def test_only_the_newest_rotations_are_kept(self, home):
+        store = AdherenceStore(home / "adherence", max_rows=2, keep_rotated=2)
+        _adh_into(store, "pol-r", 10)
+        names = sorted(p.name for p in (home / "adherence").iterdir() if p.is_file())
+        assert names == ["pol-r.jsonl", "pol-r.jsonl.3", "pol-r.jsonl.4"]
+        assert [r.call_id for r in store.read("pol-r")] == ["c8", "c9"]
+
+    def test_without_a_limit_every_rotation_stays(self, home):
+        path = home / "plain.jsonl"
+        path.parent.mkdir(parents=True)
+        for i in range(10):
+            jsonl_bounds.append_bounded(path, json.dumps({"i": i}), max_rows=2)
+        assert sorted(p.name for p in home.iterdir()) == [
+            "plain.jsonl", "plain.jsonl.1", "plain.jsonl.2", "plain.jsonl.3", "plain.jsonl.4"]
+
+    @pytest.mark.parametrize("raw, k", [(None, 5), ("3", 3), ("0", 5), ("x", 5)])
+    def test_the_limit_comes_from_the_environment(self, monkeypatch, raw, k):
+        if raw is None:
+            monkeypatch.delenv("LOCI_ADHERENCE_KEEP_ROTATED", raising=False)
+        else:
+            monkeypatch.setenv("LOCI_ADHERENCE_KEEP_ROTATED", raw)
+        assert keep_rotated_default() == k
+
+
+def _adh_into(store, pid, n):
+    for i in range(n):
+        store.record(PolicyAdherenceRecord(
+            policy_id=pid, call_id=f"c{i}", tier_requested="standard", model_requested="m",
+            model_used="m", was_downgraded=False, r_cor=1.0, r_step=-0.01, context=dict(PROD)))
+
+
+class TestF7ReportExcludesLabels:
+    def test_a_legacy_label_row_is_not_a_record(self, home):
+        _adh(home, "pol-b", 5, 1.0)
+        store = AdherenceStore(home / "adherence")
+        store.record(PolicyAdherenceRecord(policy_id="pol-b", call_id="c0", tier_requested="", model_requested="",
+                                           model_used="", was_downgraded=False, r_cor=0.0, r_step=-0.01))
+        assert store.compute_report("pol-b")["record_count"] == 5
+
+    def test_a_manual_row_for_another_call_is_a_record(self, home):
+        _adh(home, "pol-b", 5, 1.0)
+        store = AdherenceStore(home / "adherence")
+        store.record(PolicyAdherenceRecord(policy_id="pol-b", call_id="m1", tier_requested="", model_requested="",
+                                           model_used="", was_downgraded=False, r_cor=0.0, r_step=-0.01))
+        assert store.compute_report("pol-b")["record_count"] == 6
+
+
+class TestF3StrayFilesAreSkipped:
+    def test_a_manual_only_file_for_an_unknown_policy_is_skipped(self, home):
+        _adh(home, "pol-stray", 3, 1.0, context={})          # e.g. policy_adherence_record with a made-up id
+        _policy(home, "pol-good")
+        _adh(home, "pol-good", 5, 1.0)
+        code, summary = TestNightly()._run(home)
+        assert code == 0
+        assert (summary["status"], summary["skipped"], summary["errors"], summary["promoted"]) == ("ok", 1, 0, 1)
+        assert [(r["policy_id"], r["action"]) for r in summary["results"]] == \
+            [("pol-good", "promote"), ("pol-stray", "skipped")]
+
+    def test_a_stored_policy_without_rows_is_listed(self, home):
+        _policy(home, "pol-quiet")
+        code, summary = TestNightly()._run(home)
+        assert (code, summary["status"]) == (0, "no_data")
+        assert [(r["policy_id"], r["action"], r["reason"]) for r in summary["results"]] == \
+            [("pol-quiet", "keep", "insufficient_data: 0 steps < 5 needed to demote")]

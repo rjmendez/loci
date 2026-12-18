@@ -41,14 +41,16 @@ Without this, policies are aspirational. With it, they are measurable.
 under the stored policy: an active policy sets the tier and refuses a context longer than its effective
 `max_context_chars`; a demoted one is applied only on probation (a hash-selected share of calls, default 0.1). One
 row is recorded per call with `context={"source": "litellm_call", "policy_applied": ..., "probation": ..., "outcome": ...}`,
-`r_cor` 1.0 only for complete text (valid JSON when requested) and 0.0 for empty, truncated, invalid JSON, error,
-or a refused (constraint-violating) call; `r_step` -0.01. An unknown policy_id is refused without a call
+`r_cor` 1.0 only for complete text (valid JSON when requested) and 0.0 for empty, truncated, invalid JSON or error;
+`r_step` -0.01; `context.caller` the caller. A call the policy refused (context over the limit, tier allows no model)
+is recorded but never graded; the report counts it as `refused_count`. An unknown policy_id is refused without a call
 and without a row. These rows feed DRPG evolution directly (see docs/drpg_loop.md, "Adherence rows are steps").
 
-**Manually, with `mcp__loci__policy_adherence_record`.** Such rows have no `source` and appear in the report
-below, but they never become evolution steps on their own (no caller identity, same reason
-`policy_trajectory_push` was removed). Given the `call_id` of a governed call (`policy.call_id` in the
-litellm_call result) the row is an outcome label: its r_cor replaces that call's grade in evolution.
+**Manually, with `mcp__loci__policy_adherence_record`.** Rows go to `manual/{policy_id}.jsonl`; they appear in
+the report below but never become evolution steps. Given the `call_id` of a governed call (`policy.call_id` in the
+litellm_call result) **made by the same caller**, it writes an outcome label instead (`labels/{policy_id}.jsonl`,
+result `{"recorded": true, "label": true}`): its r_cor replaces that call's grade in evolution. Another caller gets
+`{"recorded": false, "error": "caller mismatch: ..."}`. Labels are not records in the report.
 Policy ids must match `^[a-z0-9][a-z0-9_.-]{0,63}$`; any other id is not written.
 
 ```python
@@ -66,7 +68,9 @@ mcp__loci__policy_adherence_record(
 # Returns: {"recorded": true, "policy_id": "my-cost-policy", "call_id": "req-abc123"}
 ```
 
-Records are stored as JSONL at `$LOCI_ADHERENCE_DIR/{policy_id}.jsonl` (default: `~/.loci/adherence/`).
+Governed rows are stored as JSONL at `$LOCI_ADHERENCE_DIR/{policy_id}.jsonl` (default: `~/.loci/adherence/`),
+manual rows under `manual/`, labels under `labels/`. Each file rotates past 5000 rows or 1 MiB and keeps the newest
+`LOCI_ADHERENCE_KEEP_ROTATED` (default 5) rotations.
 
 ---
 

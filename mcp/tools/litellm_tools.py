@@ -5,6 +5,7 @@ import json
 import uuid
 from typing import Any, Dict, List, Optional
 
+import caller_identity
 from loci.adherence import PRODUCTION_SOURCE, AdherenceStore, PolicyAdherenceRecord
 from loci.litellm_client import call_litellm_proxy, check_proxy_health
 from loci.policy import (
@@ -55,8 +56,9 @@ def _grade(response: Any, content: Any, response_format: Optional[Dict[str, Any]
 
 def _record(policy_id: str, call_id: str, tier: str, requested: str, used: str, downgraded: bool, applied: bool,
             probation: bool, outcome: str) -> bool:
-    """One adherence row for a governed call.  r_cor is 1.0 only for outcome "ok"; every failure, truncation,
-    unparseable JSON and policy-constraint refusal is 0.0."""
+    """One adherence row for a governed call, with the caller (only it may label the call later).  r_cor is 1.0
+    only for outcome "ok"; failures, truncation and unparseable JSON are 0.0.  Refusals (REFUSAL_OUTCOMES) are
+    recorded with 0.0 but never graded by evolution."""
     try:
         store = AdherenceStore()
     except OSError:
@@ -64,7 +66,8 @@ def _record(policy_id: str, call_id: str, tier: str, requested: str, used: str, 
     return store.record(PolicyAdherenceRecord(
         policy_id=policy_id, call_id=call_id, tier_requested=tier, model_requested=requested,
         model_used=used, was_downgraded=downgraded, r_cor=1.0 if outcome == "ok" else 0.0, r_step=CALL_STEP_COST,
-        context={"source": PRODUCTION_SOURCE, "policy_applied": applied, "probation": probation, "outcome": outcome},
+        context={"source": PRODUCTION_SOURCE, "policy_applied": applied, "probation": probation, "outcome": outcome,
+                 "caller": caller_identity.caller_id()},
     ))
 
 

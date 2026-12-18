@@ -13494,9 +13494,10 @@ def policy_adherence_record(
 ) -> str:
     """Record one call's policy adherence data (tier routing + correctness signal).
 
-    These rows are reported but never become evolution steps on their own. With the ``call_id`` of a call that
-    litellm_call(policy_id=...) governed (its result's ``policy.call_id``), the row is an outcome label: its
-    r_cor (0..1, latest wins) replaces that call's graded r_cor in DRPG evolution."""
+    Rows go to ``manual/<policy_id>.jsonl``: reported, never evolution steps. With the ``call_id`` of a call that
+    litellm_call(policy_id=...) governed (its result's ``policy.call_id``) and made by the same caller, this is
+    an outcome label instead (``labels/<policy_id>.jsonl``): its r_cor (0..1, latest wins) replaces that call's
+    graded r_cor in DRPG evolution. Another caller's label is refused."""
     if not _ADHERENCE_AVAILABLE:
         return json.dumps({"error": "adherence module unavailable"})
     try:
@@ -13510,7 +13511,19 @@ def policy_adherence_record(
             r_cor=r_cor,
             r_step=r_step,
         )
-        recorded = AdherenceStore().record(rec)
+        store = AdherenceStore()
+        try:
+            from adherence import is_governed, read_records, record_label
+            names_a_call = any(is_governed(r) and r.call_id == call_id
+                               for r in read_records(store.adherence_dir, policy_id, 5000))
+        except ValueError:
+            names_a_call = False  # not a safe policy id: falls through to record_manual, which refuses it
+        if names_a_call:
+            ok, reason = record_label(store.adherence_dir, policy_id, call_id, r_cor, caller_identity.caller_id())
+            out = {"recorded": ok, "policy_id": policy_id, "call_id": call_id}
+            out.update({"label": True} if ok else {"error": reason})
+            return json.dumps(out)
+        recorded = store.record_manual(rec)
         return json.dumps({"recorded": recorded, "policy_id": policy_id, "call_id": call_id})
     except Exception as exc:
         return json.dumps({"error": str(exc)})
