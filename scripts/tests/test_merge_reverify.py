@@ -7,6 +7,7 @@ corpus and a recording fake of the `gh` CLI, and read the real manifest it wrote
 import importlib.util
 import json
 import pathlib
+from datetime import datetime, timezone
 
 import pytest
 
@@ -81,14 +82,19 @@ def _queue(root, inv):
     return (manifest.get("coordination") or {}).get("items") or []
 
 
-def _run(root, gh, dry_run=False, scopes=None, state=None):
+NOW = datetime(2026, 12, 13, 0, 0, 0, tzinfo=timezone.utc)
+
+
+def _run(root, gh, dry_run=False, scopes=None, state=None, initial_days=7, now=NOW, **kw):
     return mr.run(
         memory_dir=root,
         state_path=state or (root / "_reverify" / "state.json"),
         scopes=scopes or {REPO: ["loci-*"]},
         gh=gh,
         dry_run=dry_run,
-        initial=20,
+        initial_days=initial_days,
+        now=now,
+        **kw,
     )
 
 
@@ -124,20 +130,25 @@ def test_cited_changed_file_queues_one_reverify_item(base):
         "action": "re-verify this finding against the merged code; do not demote or retract on this item alone",
         "finding_id": "f-cited",
         "investigation_id": "loci-a",
-        "repo": REPO,
-        "pr": 7,
-        "pr_title": "fix server",
-        "merge_sha": SHA_7,
-        "merged_at": "2026-12-10T10:00:00Z",
-        "files": [{
-            "path": "mcp/server.py",
-            "previous_path": None,
-            "status": "modified",
-            "cited_as": "mcp/server.py",
-            "cited_lines": [12],
-            "cited_lines_in_changed_hunks": [12],
-            "changed_old_ranges": [[10, 14], [40, 40]],
-            "changed_new_ranges": [[10, 16], [42, 43]],
+        "priority": "normal",
+        "merges": [{
+            "repo": REPO,
+            "pr": 7,
+            "pr_title": "fix server",
+            "merge_sha": SHA_7,
+            "merged_at": "2026-12-10T10:00:00Z",
+            "low_priority": False,
+            "files": [{
+                "path": "mcp/server.py",
+                "previous_path": None,
+                "status": "modified",
+                "cited_as": "mcp/server.py",
+                "cited_lines": [12],
+                "cited_lines_in_changed_hunks": [12],
+                "changed_old_ranges": [[10, 14], [40, 40]],
+                "changed_new_ranges": [[10, 16], [42, 43]],
+                "recent_merges_touching": 1,
+            }],
         }],
     }
     assert report["repos"][REPO]["queued"] == 1
@@ -214,7 +225,7 @@ def test_renamed_file_matches_findings_citing_the_old_path(tmp_path):
     _run(root, gh)
     items = _queue(root, "loci-a")
     assert [i["scope_targets"][0] for i in items] == ["f-old"]
-    files = json.loads(items[0]["notes"])["files"]
+    files = json.loads(items[0]["notes"])["merges"][0]["files"]
     assert files == [{
         "path": "mcp/new_name.py",
         "previous_path": "mcp/old_name.py",
@@ -224,6 +235,7 @@ def test_renamed_file_matches_findings_citing_the_old_path(tmp_path):
         "cited_lines_in_changed_hunks": [],
         "changed_old_ranges": [],
         "changed_new_ranges": [],
+        "recent_merges_touching": 1,
     }]
 
 
@@ -278,7 +290,7 @@ def test_dry_run_writes_nothing_and_reports_what_it_would_queue(base):
     assert report["dry_run"] is True
     assert report["repos"][REPO]["would_queue"] == [{
         "investigation_id": "loci-a", "finding_id": "f-cited", "pr": 7,
-        "item_id": "reverify:f-cited:aaaaaaaaaaaa", "files": ["mcp/server.py"],
+        "action": "create", "low_priority": False, "files": ["mcp/server.py"],
     }]
     assert report["repos"][REPO]["queued"] == 0
 
@@ -328,6 +340,134 @@ def test_gh_failure_degrades_and_keeps_the_mark(base):
     assert report["repos"][REPO]["error"] == "gh: HTTP 502"
     assert not state.exists()
     assert _queue(root, "loci-a") == []
+
+
+def _set_state(root, inv, item_id, state):
+    path = root / inv / "manifest.json"
+    manifest = json.loads(path.read_text(encoding="utf-8"))
+    for item in manifest["coordination"]["items"]:
+        if item["id"] == item_id:
+            item["state"] = state
+    path.write_text(json.dumps(manifest), encoding="utf-8")
+
+
+def _two_merges():
+    return FakeGh([_pr(7, SHA_7, "2026-12-10T10:00:00Z"), _pr(8, SHA_8, "2026-12-11T10:00:00Z")],
+                  {7: [_file("mcp/server.py")], 8: [_file("mcp/server.py")]})
+
+
+def test_two_merges_on_a_cited_file_coalesce_into_one_open_item(base):
+    root, _ = base
+    report = _run(root, _two_merges())
+    items = _queue(root, "loci-a")
+    assert [i["id"] for i in items] == ["reverify:f-cited:aaaaaaaaaaaa"]
+    assert [(m["pr"], m["merge_sha"]) for m in json.loads(items[0]["notes"])["merges"]] == [
+        (7, SHA_7), (8, SHA_8)]
+    assert (report["repos"][REPO]["queued"], report["repos"][REPO]["appended"]) == (1, 1)
+
+
+def test_dry_run_plans_the_same_coalescing(base):
+    root, _ = base
+    report = _run(root, _two_merges(), dry_run=True)
+    assert [(w["pr"], w["action"]) for w in report["repos"][REPO]["would_queue"]] == [
+        (7, "create"), (8, "append")]
+
+
+@pytest.mark.parametrize("final_state", ["done", "cancelled", "blocked"])
+def test_a_completed_item_lets_the_next_merge_open_a_new_one(base, final_state):
+    root, _ = base
+    one = FakeGh([_pr(7, SHA_7, "2026-12-10T10:00:00Z")], {7: [_file("mcp/server.py")]})
+    _run(root, one)
+    _set_state(root, "loci-a", "reverify:f-cited:aaaaaaaaaaaa", final_state)
+    _run(root, _two_merges())
+    items = _queue(root, "loci-a")
+    assert [(i["id"], i["state"]) for i in items] == [
+        ("reverify:f-cited:aaaaaaaaaaaa", final_state), ("reverify:f-cited:bbbbbbbbbbbb", "queued")]
+    assert [m["pr"] for m in json.loads(items[0]["notes"])["merges"]] == [7]
+    assert [m["pr"] for m in json.loads(items[1]["notes"])["merges"]] == [8]
+
+
+def test_a_claimed_item_is_still_open_and_takes_the_next_merge(base):
+    # Twin of the completed case: claimed-but-not-complete is appended to.
+    root, _ = base
+    one = FakeGh([_pr(7, SHA_7, "2026-12-10T10:00:00Z")], {7: [_file("mcp/server.py")]})
+    _run(root, one)
+    _set_state(root, "loci-a", "reverify:f-cited:aaaaaaaaaaaa", "claimed")
+    _run(root, _two_merges())
+    items = _queue(root, "loci-a")
+    assert [(i["id"], i["state"]) for i in items] == [("reverify:f-cited:aaaaaaaaaaaa", "claimed")]
+    assert [m["pr"] for m in json.loads(items[0]["notes"])["merges"]] == [7, 8]
+
+
+def test_rerun_after_coalescing_changes_nothing(base, tmp_path):
+    root, _ = base
+    _run(root, _two_merges())
+    before = (root / "loci-a" / "manifest.json").read_bytes()
+    report = _run(root, _two_merges(), state=tmp_path / "fresh.json")
+    assert (root / "loci-a" / "manifest.json").read_bytes() == before
+    rep = report["repos"][REPO]
+    assert (rep["queued"], rep["appended"], rep["already_queued"]) == (0, 0, 2)
+
+
+def test_first_run_only_considers_merges_in_the_initial_window(base):
+    root, _ = base
+    gh = FakeGh([_pr(5, "c" * 40, "2026-12-03T10:00:00Z"), _pr(7, SHA_7, "2026-12-10T10:00:00Z")],
+                {5: [_file("mcp/server.py")], 7: [_file("mcp/server.py")]})
+    report = _run(root, gh, initial_days=7)
+    list_call = [c for c in gh.calls if c[:2] == ["pr", "list"]][0]
+    assert list_call[list_call.index("--search") + 1] == "merged:>=2026-12-06"
+    assert report["repos"][REPO]["prs_scanned"] == 1
+    items = _queue(root, "loci-a")
+    assert [m["pr"] for m in json.loads(items[0]["notes"])["merges"]] == [7]
+    saved = json.loads((root / "_reverify" / "state.json").read_text(encoding="utf-8"))
+    assert saved["repos"][REPO] == {"merged_at": "2026-12-10T10:00:00Z", "pr": 7, "merge_sha": SHA_7}
+
+
+def test_zero_initial_days_queues_nothing_and_starts_the_mark_now(base):
+    root, gh = base
+    report = _run(root, gh, initial_days=0)
+    assert _queue(root, "loci-a") == []
+    assert report["repos"][REPO]["prs_scanned"] == 0
+    saved = json.loads((root / "_reverify" / "state.json").read_text(encoding="utf-8"))
+    assert saved["repos"][REPO] == {"merged_at": "2026-12-13T00:00:00Z", "pr": 0, "merge_sha": ""}
+    # Positive twin: a merge after the mark is queued on the next run.
+    later = FakeGh([_pr(9, SHA_8, "2026-12-14T10:00:00Z")], {9: [_file("mcp/server.py")]})
+    _run(root, later, now=datetime(2026, 12, 15, tzinfo=timezone.utc))
+    assert [i["id"] for i in _queue(root, "loci-a")] == ["reverify:f-cited:bbbbbbbbbbbb"]
+
+
+def test_churned_files_mark_items_low_priority_but_still_queue(tmp_path):
+    root = _corpus(tmp_path / "mem", {"loci-a": [
+        {"id": "f-churn", "text": "see ci/manifest.toml", "tier": "warm"},
+        {"id": "f-normal", "text": "see mcp/server.py", "tier": "warm"},
+        {"id": "f-both", "text": "see ci/manifest.toml and mcp/server.py", "tier": "warm"},
+    ]})
+    shas = {n: str(n) * 40 for n in range(1, 6)}
+    prs = [_pr(n, shas[n], f"2026-12-{n + 5:02d}T10:00:00Z") for n in range(1, 6)]
+    files = {n: [_file("ci/manifest.toml")] for n in range(1, 5)}
+    files[5] = [_file("ci/manifest.toml"), _file("mcp/server.py")]
+    report = _run(root, FakeGh(prs, files), churn_window=20, churn_threshold=3)
+
+    notes = {i["scope_targets"][0]: json.loads(i["notes"]) for i in _queue(root, "loci-a")}
+    assert notes["f-churn"]["priority"] == "low"
+    assert [m["low_priority"] for m in notes["f-churn"]["merges"]] == [True] * 5
+    assert notes["f-churn"]["merges"][0]["files"][0]["recent_merges_touching"] == 5
+    assert notes["f-normal"]["priority"] == "normal"
+    assert [m["low_priority"] for m in notes["f-normal"]["merges"]] == [False]
+    # One non-churned cited file in the merge keeps it normal.
+    assert notes["f-both"]["priority"] == "normal"
+    assert [m["low_priority"] for m in notes["f-both"]["merges"]] == [True, True, True, True, False]
+    assert report["repos"][REPO]["low_priority"] == 9
+
+
+def test_churn_threshold_is_strictly_more_than(tmp_path):
+    root = _corpus(tmp_path / "mem", {"loci-a": [{"id": "f-churn", "text": "see ci/manifest.toml", "tier": "warm"}]})
+    prs = [_pr(n, str(n) * 40, f"2026-12-{n + 5:02d}T10:00:00Z") for n in range(1, 4)]
+    files = {n: [_file("ci/manifest.toml")] for n in range(1, 4)}
+    _run(root, FakeGh(prs, files), churn_window=20, churn_threshold=3)
+    notes = json.loads(_queue(root, "loci-a")[0]["notes"])
+    assert notes["priority"] == "normal"
+    assert notes["merges"][0]["files"][0]["recent_merges_touching"] == 3
 
 
 def test_parse_hunks_reads_old_and_new_ranges():

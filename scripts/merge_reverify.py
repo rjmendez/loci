@@ -4,9 +4,9 @@
 A merge can make a finding about the code wrong. This poller asks `gh` for the
 PRs merged since its per-repo high-water mark, reads each PR's changed files
 (with the previous path of a rename and the changed line ranges), and for every
-finding that cites one of those paths puts ONE item into the finding's own
-investigation coordination queue: re-verify finding F against merge M. It never
-demotes, retracts or edits a finding; a re-verifier works the queue.
+finding that cites one of those paths records the merge on ONE open re-verify
+item in the finding's own investigation coordination queue. It never demotes,
+retracts or edits a finding; a re-verifier works the queue.
 
 Matching is exact: a finding cites `mcp/server.py` when its text carries that
 path (parsed with the same grammar `investigation_store` stamps `code_refs` with,
@@ -22,27 +22,41 @@ folded last-entry-wins. The state is read again under the investigation `.lock`
 at enqueue time (the lock `memory_demote`/`memory_retract` write under), so a
 finding demoted after the scan is not queued.
 
-Idempotent: the item id is `reverify:<finding id>:<merge sha[:12]>`, and the
-queue refuses an existing id, so a rerun (or a reset mark) never duplicates.
+Coalescing: a finding has at most one OPEN (queued or claimed) re-verify item.
+A later merge citing it is appended to that item's `notes.merges`; once the item
+is completed (done/blocked/cancelled) the next merge opens a new one. The item id
+is `reverify:<finding id>:<sha[:12] of the merge that opened it>`. A merge SHA
+already recorded on any of the finding's items is never recorded again, so a
+rerun (or a reset mark) changes nothing.
+
+Churn: a file changed by more than `--churn-threshold` of the repo's last
+`--churn-window` merges (ci manifests, AGENTS.md) still queues, but a merge whose
+every cited file is churned is marked `low_priority` in the notes, and an item
+whose merges are all low priority carries `priority: low`.
+
+First run per repo: only PRs merged in the last `--initial-days` (7) are
+considered, and the mark is always set, to the newest merge seen or to the run
+time (so `--initial-days 0` queues nothing and starts from now).
 `--dry-run` prints what would be queued and writes nothing, not even the mark.
 
 No webhook: nothing on this host accepts inbound connections, so this polls.
 Scheduling: see docs/OPERATIONS.md "Merge re-verification poller".
 
 Usage:
-    merge_reverify.py --dry-run [--repo OWNER/NAME ...] [--initial 20] [--json]
+    merge_reverify.py --dry-run [--repo OWNER/NAME ...] [--initial-days 7] [--json]
     merge_reverify.py            # real run: enqueue + advance the marks
 """
 from __future__ import annotations
 
 import argparse
+import copy
 import fnmatch
 import json
 import os
 import re
 import subprocess
 import sys
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Callable, Optional
 
@@ -57,6 +71,9 @@ from code_ref_paths import FILE_REF_RE  # noqa: E402
 GH_TIMEOUT_S = 90
 SCOPE_KIND = "finding_reverify"
 ACTION = "re-verify this finding against the merged code; do not demote or retract on this item alone"
+OPEN_STATES = ("queued", "claimed")
+CHURN_WINDOW = 20
+CHURN_THRESHOLD = 3
 
 # Repo -> investigation-id globs whose findings are about that repo. Measured on
 # the live corpus 2026-12-17: investigations citing paths that exist only in that
@@ -169,22 +186,31 @@ def parse_hunks(patch: Optional[str]) -> tuple:
     return old, new
 
 
-def list_merged_prs(repo: str, mark: Optional[dict], gh: Callable, initial: int, limit: int) -> list:
-    """Merged PRs after `mark`, oldest first; the newest `initial` when there is no mark."""
-    args = ["pr", "list", "--repo", repo, "--state", "merged",
-            "--limit", str(limit if mark else initial),
-            "--json", "number,title,mergedAt,mergeCommit"]
-    if mark:
-        args += ["--search", f"merged:>={mark['merged_at'][:10]}"]
-    rows = json.loads(gh(args) or "[]")
-    prs = sorted(
+def _iso(dt: datetime) -> str:
+    return dt.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _pr_rows(rows) -> list:
+    return sorted(
         ({"number": int(r["number"]), "title": r.get("title") or "", "merged_at": r["mergedAt"],
           "merge_sha": (r.get("mergeCommit") or {}).get("oid") or ""} for r in rows if r.get("mergedAt")),
         key=lambda p: (p["merged_at"], p["number"]))
-    if mark:
-        key = (mark["merged_at"], int(mark["pr"]))
-        return [p for p in prs if (p["merged_at"], p["number"]) > key]
-    return prs[-initial:] if initial else []
+
+
+def list_merged_prs(repo: str, mark: dict, gh: Callable, limit: int) -> list:
+    """Merged PRs strictly after `mark` (`{merged_at, pr}`), oldest first."""
+    args = ["pr", "list", "--repo", repo, "--state", "merged", "--limit", str(limit),
+            "--json", "number,title,mergedAt,mergeCommit",
+            "--search", f"merged:>={mark['merged_at'][:10]}"]
+    key = (mark["merged_at"], int(mark["pr"]))
+    return [p for p in _pr_rows(json.loads(gh(args) or "[]")) if (p["merged_at"], p["number"]) > key]
+
+
+def recent_merged_prs(repo: str, gh: Callable, window: int) -> list:
+    """The repo's newest `window` merged PRs (the churn window), oldest first."""
+    args = ["pr", "list", "--repo", repo, "--state", "merged", "--limit", str(window),
+            "--json", "number,title,mergedAt,mergeCommit"]
+    return _pr_rows(json.loads(gh(args) or "[]"))[-window:] if window else []
 
 
 def pr_files(repo: str, number: int, gh: Callable) -> list:
@@ -200,8 +226,13 @@ def pr_files(repo: str, number: int, gh: Callable) -> list:
     return files
 
 
-def match_pr(files: list, index: dict, patterns) -> dict:
-    """`{(investigation, finding): [file notes]}` for in-scope findings citing a changed path."""
+def match_pr(files: list, index: dict, patterns, churn: Optional[dict] = None) -> dict:
+    """`{(investigation, finding): [file notes]}` for in-scope findings citing a changed path.
+
+    `churn` maps a path to how many recent merges changed it; each file note
+    carries that count as `recent_merges_touching`.
+    """
+    churn = churn or {}
     hits: dict = {}
     for f in files:
         for cited in [f["path"]] + ([f["previous_path"]] if f["previous_path"] else []):
@@ -214,8 +245,18 @@ def match_pr(files: list, index: dict, patterns) -> dict:
                     "cited_as": _norm(cited), "cited_lines": e["lines"],
                     "cited_lines_in_changed_hunks": in_hunks,
                     "changed_old_ranges": f["old"], "changed_new_ranges": f["new"],
+                    "recent_merges_touching": churn.get(f["path"], 0),
                 })
     return hits
+
+
+def churn_counts(file_lists) -> dict:
+    """`{path: number of merges that changed it}` over the given merges' file lists."""
+    counts: dict = {}
+    for paths in file_lists:
+        for path in set(paths):
+            counts[path] = counts.get(path, 0) + 1
+    return counts
 
 
 # --- queue --------------------------------------------------------------------
@@ -224,17 +265,46 @@ def item_id(finding_id: str, merge_sha: str) -> str:
     return f"reverify:{finding_id}:{merge_sha[:12]}"
 
 
-def _existing_item_ids(investigation_id: str) -> set:
-    """Read-only: the ids already in the investigation's queue (no lock, no mkdir)."""
-    import inv_store
-    manifest = inv_store._load_manifest_fresh(investigation_id) or {}
-    return {str(i.get("id")) for i in ((manifest.get("coordination") or {}).get("items") or [])
-            if isinstance(i, dict)}
+def _notes(item: dict) -> dict:
+    try:
+        notes = json.loads(item.get("notes") or "")
+    except ValueError:
+        return {}
+    return notes if isinstance(notes, dict) else {}
 
 
-def _enqueue(memory_dir: Path, inv: str, fid: str, iid: str, notes: str) -> str:
-    """One queue write under the investigation lock: `queued`, `already_queued`,
-    `now_<state>` when the finding turned cold/retracted/gone, `acl_denied`, or `failed:<why>`."""
+def _item_notes(inv: str, fid: str, merges: list) -> str:
+    return json.dumps({
+        "kind": "merge_reverify", "action": ACTION, "finding_id": fid, "investigation_id": inv,
+        "priority": "low" if all(m["low_priority"] for m in merges) else "normal",
+        "merges": merges,
+    }, sort_keys=True)
+
+
+def plan_merge(items: list, fid: str, merge_sha: str) -> tuple:
+    """Decide what one merge does to a finding's queue items.
+
+    `("already", item)` when an item already records this SHA; `("append", item)`
+    when the finding has an open item; else `("create", None)`.
+    """
+    mine = [i for i in items if isinstance(i, dict) and i.get("scope_kind") == SCOPE_KIND
+            and i.get("scope_targets") == [fid]]
+    for i in mine:
+        if merge_sha in [m.get("merge_sha") for m in _notes(i).get("merges") or []]:
+            return "already", i
+    open_items = [i for i in mine if i.get("state") in OPEN_STATES]
+    if open_items:
+        return "append", open_items[-1]
+    return "create", None
+
+
+def _append_merge(item: dict, inv: str, fid: str, merge: dict) -> None:
+    item["notes"] = _item_notes(inv, fid, (_notes(item).get("merges") or []) + [merge])
+
+
+def _apply_locked(memory_dir: Path, inv: str, fid: str, merge: dict) -> str:
+    """One queue write under the investigation lock: `queued`, `appended`,
+    `already_queued`, `now_<state>`, `acl_denied`, or `failed:<why>`."""
     import inv_store
     import investigation_tools as it
     if inv_store.acl_denied_json(inv, None):
@@ -245,18 +315,51 @@ def _enqueue(memory_dir: Path, inv: str, fid: str, iid: str, notes: str) -> str:
         state = loci_groom._current_state(findings, fid)
         if state != "indexable":
             return json.dumps({"skipped": state})
-        return it._queue_enqueue_locked(manifest, inv, item_id=iid, scope_kind=SCOPE_KIND,
-                                        scope_targets=[fid], notes=notes)
+        action, item = plan_merge(manifest["coordination"]["items"], fid, merge["merge_sha"])
+        if action == "already":
+            return json.dumps({"already": True})
+        if action == "append":
+            _append_merge(item, inv, fid, merge)
+            item["updated_at"] = inv_store._now()
+            inv_store._save_manifest(manifest)
+            return json.dumps({"appended": True})
+        return it._queue_enqueue_locked(manifest, inv, item_id=item_id(fid, merge["merge_sha"]),
+                                        scope_kind=SCOPE_KIND, scope_targets=[fid],
+                                        notes=_item_notes(inv, fid, [merge]))
 
     res = json.loads(it._queue_locked(inv, locked))
     if res.get("queued") is True:
         return "queued"
+    if res.get("appended") is True:
+        return "appended"
+    if res.get("already") is True:
+        return "already_queued"
     if res.get("skipped"):
         return f"now_{res['skipped']}"
-    err = str(res.get("error") or res)
-    if err == f"Queue item '{iid}' already exists.":
-        return "already_queued"
-    return f"failed:{err} {res.get('detail') or ''}".strip()
+    return f"failed:{res.get('error') or res} {res.get('detail') or ''}".strip()
+
+
+class _DryQueue:
+    """Read-only copy of each investigation's queue that a dry run plans against."""
+
+    def __init__(self):
+        self._items: dict = {}
+
+    def apply(self, inv: str, fid: str, merge: dict) -> str:
+        import inv_store
+        if inv not in self._items:
+            manifest = inv_store._load_manifest_fresh(inv) or {}
+            self._items[inv] = copy.deepcopy((manifest.get("coordination") or {}).get("items") or [])
+        items = self._items[inv]
+        action, item = plan_merge(items, fid, merge["merge_sha"])
+        if action == "already":
+            return "already_queued"
+        if action == "append":
+            _append_merge(item, inv, fid, merge)
+            return "appended"
+        items.append({"id": item_id(fid, merge["merge_sha"]), "scope_kind": SCOPE_KIND,
+                      "scope_targets": [fid], "state": "queued", "notes": _item_notes(inv, fid, [merge])})
+        return "queued"
 
 
 # --- state --------------------------------------------------------------------
@@ -265,94 +368,128 @@ def load_state(path: Path) -> dict:
     try:
         data = json.loads(Path(path).read_text(encoding="utf-8"))
     except FileNotFoundError:
-        return {"version": 1, "repos": {}}
+        return {"version": 1, "repos": {}, "churn_files": {}}
     data.setdefault("repos", {})
+    data.setdefault("churn_files", {})
     return data
 
 
-def save_state(path: Path, state: dict) -> None:
+def save_state(path: Path, state: dict, now: datetime) -> None:
     import inv_store
     Path(path).parent.mkdir(parents=True, exist_ok=True)
-    state["updated_at"] = datetime.now(timezone.utc).isoformat()
+    state["updated_at"] = _iso(now)
     inv_store._atomic_write_text(Path(path), json.dumps(state, indent=2, sort_keys=True))
 
 
 # --- run ----------------------------------------------------------------------
 
 def run(memory_dir: Path, state_path: Path, scopes: dict, gh: Callable = run_gh,
-        dry_run: bool = True, initial: int = 20, limit: int = 200) -> dict:
+        dry_run: bool = True, initial_days: float = 7, limit: int = 200,
+        churn_window: int = CHURN_WINDOW, churn_threshold: int = CHURN_THRESHOLD,
+        now: Optional[datetime] = None) -> dict:
     import inv_store
     memory_dir = Path(memory_dir)
     prev_root = inv_store._get_memory_dir
     inv_store.register(lambda: memory_dir)
     try:
-        return _run(memory_dir, Path(state_path), scopes, gh, dry_run, initial, limit)
+        return _run(memory_dir, Path(state_path), scopes, gh, dry_run, initial_days, limit,
+                    churn_window, churn_threshold, now or datetime.now(timezone.utc))
     finally:
         inv_store._get_memory_dir = prev_root
 
 
-def _run(memory_dir, state_path, scopes, gh, dry_run, initial, limit) -> dict:
+def _run(memory_dir, state_path, scopes, gh, dry_run, initial_days, limit,
+         churn_window, churn_threshold, now) -> dict:
     all_patterns = [p for pats in scopes.values() for p in pats]
     index, counts = build_citation_index(memory_dir, all_patterns)
     state = load_state(state_path)
     report = {"dry_run": dry_run, "status": "ok", **counts, "repos": {}}
+    dry = _DryQueue()
     changed = False
     for repo, patterns in scopes.items():
-        rep = {"prs_scanned": 0, "matched": 0, "queued": 0, "already_queued": 0,
-               "would_queue": [], "skipped_now_cold": 0, "skipped_now_retracted": 0,
-               "skipped_now_gone": 0, "acl_denied": 0, "failed": []}
+        rep = {"prs_scanned": 0, "matched": 0, "queued": 0, "appended": 0, "already_queued": 0,
+               "low_priority": 0, "would_queue": [], "skipped_now_cold": 0,
+               "skipped_now_retracted": 0, "skipped_now_gone": 0, "acl_denied": 0, "failed": []}
         report["repos"][repo] = rep
         mark = state["repos"].get(repo)
+        first_run = mark is None
+        if first_run:
+            mark = {"merged_at": _iso(now - timedelta(days=initial_days)), "pr": 0, "merge_sha": ""}
+        cache = {str(k): v for k, v in (state["churn_files"].get(repo) or {}).items()}
+
+        def files_of(number):
+            if str(number) not in fetched:
+                fetched[str(number)] = pr_files(repo, number, gh)
+            return fetched[str(number)]
+
+        fetched: dict = {}
         try:
-            prs = list_merged_prs(repo, mark, gh, initial, limit)
+            prs = list_merged_prs(repo, mark, gh, limit)
+            window = recent_merged_prs(repo, gh, churn_window)
+            window_files = []
+            for w in window:
+                if str(w["number"]) in cache:
+                    window_files.append(cache[str(w["number"])])
+                else:
+                    window_files.append([f["path"] for f in files_of(w["number"])])
         except (GhError, ValueError, KeyError) as exc:
             rep["error"] = str(exc)
             report["status"] = "degraded"
             continue
+        churn = churn_counts(window_files)
+        new_mark = None
         for pr in prs:
             try:
-                files = pr_files(repo, pr["number"], gh)
+                files = files_of(pr["number"])
             except (GhError, ValueError, KeyError) as exc:
                 rep["error"] = f"PR #{pr['number']}: {exc}"
                 break
             rep["prs_scanned"] += 1
-            hits = match_pr(files, index, patterns)
+            hits = match_pr(files, index, patterns, churn)
             pr_ok = True
             for (inv, fid), fnotes in sorted(hits.items()):
                 rep["matched"] += 1
-                iid = item_id(fid, pr["merge_sha"])
+                low = all(f["recent_merges_touching"] > churn_threshold for f in fnotes)
+                rep["low_priority"] += int(low)
+                merge = {"repo": repo, "pr": pr["number"], "pr_title": pr["title"],
+                         "merge_sha": pr["merge_sha"], "merged_at": pr["merged_at"],
+                         "low_priority": low, "files": fnotes}
                 if dry_run:
-                    if iid in _existing_item_ids(inv):
-                        rep["already_queued"] += 1
+                    outcome = dry.apply(inv, fid, merge)
+                    if outcome != "already_queued":
+                        rep["would_queue"].append({
+                            "investigation_id": inv, "finding_id": fid, "pr": pr["number"],
+                            "action": "append" if outcome == "appended" else "create",
+                            "low_priority": low, "files": [f["path"] for f in fnotes]})
                     else:
-                        rep["would_queue"].append({"investigation_id": inv, "finding_id": fid,
-                                                   "pr": pr["number"], "item_id": iid,
-                                                   "files": [f["path"] for f in fnotes]})
+                        rep["already_queued"] += 1
                     continue
-                notes = json.dumps({
-                    "kind": "merge_reverify", "action": ACTION, "finding_id": fid,
-                    "investigation_id": inv, "repo": repo, "pr": pr["number"],
-                    "pr_title": pr["title"], "merge_sha": pr["merge_sha"],
-                    "merged_at": pr["merged_at"], "files": fnotes,
-                }, sort_keys=True)
-                outcome = _enqueue(memory_dir, inv, fid, iid, notes)
-                if outcome in ("queued", "already_queued", "acl_denied"):
+                outcome = _apply_locked(memory_dir, inv, fid, merge)
+                if outcome in ("queued", "appended", "already_queued", "acl_denied"):
                     rep[outcome] += 1
                 elif outcome.startswith("now_"):
                     rep[f"skipped_{outcome}"] += 1
                 else:
-                    rep["failed"].append({"item_id": iid, "why": outcome})
+                    rep["failed"].append({"finding_id": fid, "pr": pr["number"], "why": outcome})
                     pr_ok = False
             if not pr_ok:
                 break  # keep the mark before this PR so the next run retries it
-            if not dry_run:
-                state["repos"][repo] = {"merged_at": pr["merged_at"], "pr": pr["number"],
-                                        "merge_sha": pr["merge_sha"]}
-                changed = True
+            new_mark = {"merged_at": pr["merged_at"], "pr": pr["number"], "merge_sha": pr["merge_sha"]}
         if rep.get("error") or rep["failed"]:
             report["status"] = "degraded"
+        if dry_run:
+            continue
+        if new_mark:
+            state["repos"][repo] = new_mark
+        elif first_run and not rep.get("error") and not rep["failed"]:
+            state["repos"][repo] = {"merged_at": _iso(now), "pr": 0, "merge_sha": ""}
+        changed = True
+        keep = {str(w["number"]) for w in window}
+        state["churn_files"][repo] = {
+            k: v for k, v in {**cache, **{n: [f["path"] for f in fs] for n, fs in fetched.items()}}.items()
+            if k in keep}
     if changed:
-        save_state(state_path, state)
+        save_state(state_path, state, now)
     return report
 
 
@@ -361,12 +498,17 @@ def _summary(report: dict) -> str:
              f"findings_citing={report['findings_citing']} skipped_cold={report['skipped_cold']} "
              f"skipped_retracted={report['skipped_retracted']}"]
     for repo, rep in report["repos"].items():
-        n = len(rep["would_queue"]) if report["dry_run"] else rep["queued"]
-        lines.append(f"  {repo}: prs={rep['prs_scanned']} matched={rep['matched']} "
-                     f"{'would_queue' if report['dry_run'] else 'queued'}={n} "
-                     f"already={rep['already_queued']}" + (f" ERROR={rep['error']}" if rep.get("error") else ""))
+        if report["dry_run"]:
+            created = sum(1 for w in rep["would_queue"] if w["action"] == "create")
+            appended = len(rep["would_queue"]) - created
+        else:
+            created, appended = rep["queued"], rep["appended"]
+        lines.append(f"  {repo}: prs={rep['prs_scanned']} matched={rep['matched']} new_items={created} "
+                     f"appended={appended} low_priority={rep['low_priority']} already={rep['already_queued']}"
+                     + (f" ERROR={rep['error']}" if rep.get("error") else ""))
         for w in rep["would_queue"]:
-            lines.append(f"    PR #{w['pr']} -> {w['investigation_id']}/{w['finding_id']} {','.join(w['files'])}")
+            lines.append(f"    PR #{w['pr']} {w['action']}{' (low)' if w['low_priority'] else ''} -> "
+                         f"{w['investigation_id']}/{w['finding_id']} {','.join(w['files'])}")
     return "\n".join(lines)
 
 
@@ -375,7 +517,11 @@ def main(argv=None) -> int:
     ap.add_argument("--dry-run", action="store_true", help="print what would be queued; write nothing")
     ap.add_argument("--repo", action="append", help="limit to these OWNER/NAME repos")
     ap.add_argument("--config", help="JSON {repo: [investigation globs]} replacing DEFAULT_SCOPES")
-    ap.add_argument("--initial", type=int, default=20, help="PRs to scan for a repo with no mark yet")
+    ap.add_argument("--initial-days", type=float, default=7,
+                    help="first run per repo: consider merges from the last N days (0 = start now)")
+    ap.add_argument("--churn-window", type=int, default=CHURN_WINDOW, help="recent merges counted for churn")
+    ap.add_argument("--churn-threshold", type=int, default=CHURN_THRESHOLD,
+                    help="a file changed by more than this many of the window's merges is churned")
     ap.add_argument("--state", help="state file (default <memory dir>/_reverify/state.json)")
     ap.add_argument("--json", action="store_true")
     a = ap.parse_args(argv)
@@ -384,7 +530,8 @@ def main(argv=None) -> int:
         scopes = {r: scopes[r] for r in a.repo}
     memory_dir = loci_groom.MEMORY_DIR
     state_path = Path(a.state) if a.state else memory_dir / "_reverify" / "state.json"
-    report = run(memory_dir, state_path, scopes, dry_run=a.dry_run, initial=a.initial)
+    report = run(memory_dir, state_path, scopes, dry_run=a.dry_run, initial_days=a.initial_days,
+                 churn_window=a.churn_window, churn_threshold=a.churn_threshold)
     print(json.dumps(report, indent=2) if a.json else _summary(report))
     return 0 if report["status"] == "ok" else 3
 

@@ -860,16 +860,31 @@ Exit 3 means the pass refused or degraded; the reason is on stderr. See
 ### Merge re-verification poller
 
 `scripts/merge_reverify.py` polls `gh` for PRs merged since a per-repo high-water
-mark (`$LOCI_MEMORY_DIR/_reverify/state.json`), and for each finding that cites a
+mark (`$LOCI_MEMORY_DIR/_reverify/state.json`). For each finding that cites a
 changed file (exact path in the text or in `code_refs`, including the old path of
-a rename) adds one coordination-queue item to the finding's own investigation:
-`reverify:<finding id>:<merge sha[:12]>`, `scope_kind` `finding_reverify`, with
-the PR, merge SHA, changed files, changed line ranges and the cited lines in its
-`notes`. It never demotes or retracts. Cold and retracted findings are skipped
-(re-checked under the investigation `.lock` at enqueue time), each repo only
-reaches the investigations in its scope (`DEFAULT_SCOPES`, or `--config`), and a
-rerun never duplicates an item. There is no webhook: nothing on this host accepts
-inbound connections. It needs `gh` logged in.
+a rename) it records the merge on the finding's one open re-verify item in its own
+investigation's coordination queue (`scope_kind` `finding_reverify`). `notes.merges`
+lists each merge with its PR, merge SHA, changed files, changed line ranges and
+the cited lines that fall inside changed hunks. It never demotes or retracts.
+
+- One open item per finding: while an item is `queued` or `claimed`, later merges
+  are appended to it. Once it is `done`, `blocked` or `cancelled`, the next merge
+  opens a new item, `reverify:<finding id>:<sha[:12] of that merge>`.
+- Idempotent per (finding, merge SHA): a rerun or a reset mark changes nothing.
+- Cold and retracted findings are skipped (re-checked under the investigation
+  `.lock` at enqueue time). Each repo only reaches the investigations in its scope
+  (`DEFAULT_SCOPES`, or `--config`).
+- A file changed by more than `--churn-threshold` (3) of the repo's last
+  `--churn-window` (20) merges is churned. A merge whose every cited file is
+  churned is marked `low_priority`, and an item whose merges are all low priority
+  has `priority: low`. It is still queued.
+- First run per repo: only merges from the last `--initial-days` (7) count, and the
+  mark is always set (`--initial-days 0` queues nothing and starts the mark now).
+- A PR whose items could not all be written keeps the mark before it, so the next
+  run retries. Exit 3 means degraded (a `gh` error or a failed write).
+
+There is no webhook: nothing on this host accepts inbound connections. It needs
+`gh` logged in.
 
 ```bash
 python $LOCI/scripts/merge_reverify.py --dry-run          # what would be queued; writes nothing
@@ -877,11 +892,7 @@ python $LOCI/scripts/merge_reverify.py                    # enqueue + advance th
 python $LOCI/scripts/merge_reverify.py --repo rjmendez/loci --json
 ```
 
-A repo without a mark scans its newest `--initial` (20) merged PRs. A PR whose
-items could not all be written keeps the mark before it, so the next run retries.
-Exit 3 means degraded (a `gh` error or a failed write).
-
-Scheduling it (not done by default; the owner approves it) — Windows, hourly:
+Scheduling it (not done by default; the owner approves it) -- Windows, hourly:
 
 ```powershell
 $py = (Get-Command python).Source
