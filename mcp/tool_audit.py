@@ -71,7 +71,7 @@ MAX_OUTPUT_PREVIEW_CHARS = 200
 QUEUE_MAX = 1000
 _QUERY_KEYS = ("query", "question", "claim", "claims", "text", "prompt", "content", "title")
 _SECRET_KEY_RE = re.compile(
-    r"(?i)(secret|token|passw|api[_-]?key|credential|authorization|bearer|private[_-]?key|cookie|session[_-]?key)")
+    r"(?i)(secret|token|passw|pwd|api[_-]?key|credential|authorization|bearer|private[_-]?key|cookie|session[_-]?key)")
 # Secret-named keys in "key: value" / "key=value" / JSON text, case-insensitive. Anchored on the right: the name ends
 # in a secret word, glued or camelCase on the left (authToken, PGPASSWORD, clientSecret, OPENAI_API_KEY), and the
 # separator follows at once, so max_tokens / token_count / secret_scan are not names. A *_key name counts only for
@@ -79,13 +79,14 @@ _SECRET_KEY_RE = re.compile(
 # idempotency_key and monkey/hotkey are not secrets.
 # pwd counts with a prefix segment (MYSQL_PWD, db-pwd), as a JSON-quoted key ("pwd"), after a connection/query-string
 # separator (;Pwd= &pwd= ?pwd=) or at the start of a line / after whitespace (PWD=). Only the shell forms -- the
-# exact name pwd, JSON-quoted or at the start of a line / after whitespace -- keep a path value (_pair_repl).
+# exact name pwd, JSON-quoted or at the start of a line / after whitespace with no ; & ? as the previous non-space
+# character -- keep a path value (_pair_repl). An ODBC value may be braced ({hun;ter2}) and is taken whole.
 _SECRET_NAME = (r"(?:[a-z0-9_-]*(?:token|secret|passw(?:or)?d|passphrase)"
                 r"|[a-z0-9_-]*(?:api|access|secret|private|signing|client|auth|encryption|master|session)[_-]?key"
                 r"|[a-z0-9_-]*[a-z0-9][_-]pwd|(?<=[\"';&?])pwd|(?<![^\s])pwd)")
 _SECRET_PAIR_RE = re.compile(
     r"(?i)(?P<q>[\"']?)\b(?P<name>" + _SECRET_NAME + r")(?P=q)(?P<sep>\s*[=:]\s*)"
-    r"(?P<value>\"(?:[^\"\\]|\\.)*\"|'[^']*'|[^\s,;}]+)")
+    r"(?P<value>\"(?:[^\"\\]|\\.)*\"|'[^']*'|\{[^}]*\}|[^\s,;}]+)")
 _AUTH_HEADER_RE = re.compile(
     r"(?i)(?P<q>[\"']?)\b(?P<name>(?:proxy-)?authorization)(?P=q)(?P<sep>\s*[=:]\s*)"
     r"(?P<value>\"[^\"]*\"|'[^']*'|(?:basic|bearer|digest|token|negotiate)\s+[^\s,;}\"']+|[^\s,;}\"']+)")
@@ -120,13 +121,24 @@ _PATH_VALUE_RE = re.compile(r"""^["']?(?:/|~[A-Za-z0-9._-]*/|[A-Za-z]:[\\/])""")
 
 def _is_shell_pwd(m: "re.Match") -> bool:
     """The shell's working directory: the exact name pwd with a path value, written as a JSON key or as a plain
-    PWD= at the start of a line or after whitespace. MYSQL_PWD=/x, ;Pwd=/x and ?pwd=/x are passwords."""
+    PWD= at the start of a line or after whitespace. MYSQL_PWD=/x, ;Pwd=/x and ?pwd=/x are passwords, and so are
+    "; Pwd=/x" and ";\nPwd=/x": whitespace after a ; & ? separator is still a connection or query string
+    when the pair is written with "="."""
     if m.group("name").lower() != "pwd" or not _PATH_VALUE_RE.match(m.group("value")):
         return False
     if m.group("q"):
         return True
     start = m.start("name")
-    return start == 0 or m.string[start - 1].isspace()
+    if start and not m.string[start - 1].isspace():
+        return False
+    before = m.string[:start].rstrip()
+    # ODBC and query strings write key=value; "cd $PWD; pwd: /srv" (a shell command then its output) stays.
+    return not before or before[-1] not in ";&?" or m.group("sep").strip() != "="
+
+
+def _is_pwd_path(key: str, value: Any) -> bool:
+    """A dict entry that is the shell's working directory: the exact key pwd with a path value, as in the text."""
+    return key.lower() == "pwd" and isinstance(value, str) and bool(_PATH_VALUE_RE.match(value))
 
 
 def _pair_repl(m: "re.Match") -> str:
@@ -170,7 +182,8 @@ def _redact(value: Any) -> Any:
     if isinstance(value, str):
         return scrub(value)
     if isinstance(value, dict):
-        return {str(k): (REDACTED if _SECRET_KEY_RE.search(str(k)) else _redact(v)) for k, v in value.items()}
+        return {str(k): (REDACTED if _SECRET_KEY_RE.search(str(k)) and not _is_pwd_path(str(k), v) else _redact(v))
+                for k, v in value.items()}
     if isinstance(value, (list, tuple)):
         return [_redact(v) for v in value]
     if isinstance(value, (int, float, bool)) or value is None:

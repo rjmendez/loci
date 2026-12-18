@@ -692,3 +692,63 @@ def test_quoted_literal_strings_are_still_secrets(secret, expected):
 ])
 def test_path_shaped_values_are_redacted_outside_the_shell_pwd_forms(secret, expected):
     assert tool_audit.scrub(secret) == expected
+
+
+# ---- follow-up: ODBC Pwd after "; " or ";\n", dict pwd keys, braced ODBC values ----------------------------------
+
+@pytest.mark.parametrize("secret,expected", [
+    ("Server=db; Pwd=/hunter2;", "Server=db; Pwd=<redacted>;"),
+    ("UID=a; PWD=/hunter2", "UID=a; PWD=<redacted>"),
+    ("Server=db;\nPwd=/hunter2;", "Server=db;\nPwd=<redacted>;"),
+    ("url?user=a& pwd=/x", "url?user=a& pwd=<redacted>"),
+    ("url? pwd=/x", "url? pwd=<redacted>"),
+])
+def test_a_pwd_after_a_separator_and_whitespace_is_a_password(secret, expected):
+    """The shell-PWD exemption needs the previous non-space character to be something other than ; & ?."""
+    assert tool_audit.scrub(secret) == expected
+
+
+@pytest.mark.parametrize("text", [
+    "PWD=/home/u",
+    "cd x\nPWD=/srv/app",
+    "cd x  PWD=/srv/app",
+    "cd $PWD; pwd: /srv",     # a shell command and its output: ODBC and query strings use "=", not ":"
+])
+def test_a_pwd_after_ordinary_text_and_whitespace_is_still_the_working_directory(text):
+    """Twins: the same whitespace before PWD, but no connection-string separator before it."""
+    assert tool_audit.scrub(text) == text
+
+
+@pytest.mark.parametrize("args,expected", [
+    ({"pwd": "hunter2", "db_pwd": "x"}, {"pwd": "<redacted>", "db_pwd": "<redacted>"}),
+    ({"PWD": "hunter2"}, {"PWD": "<redacted>"}),
+    ({"db_pwd": "/s3cret"}, {"db_pwd": "<redacted>"}),     # only the exact name pwd keeps a path
+    ({"pwd": "~hunter2"}, {"pwd": "<redacted>"}),          # not a path: ~name needs a slash
+    ({"pwd": 12345678}, {"pwd": "<redacted>"}),
+])
+def test_pwd_dict_keys_are_redacted(args, expected):
+    assert json.loads(tool_audit.summarize_args(args)) == expected
+
+
+@pytest.mark.parametrize("args", [
+    {"pwd": "/home/u"},
+    {"PWD": "C:\\work"},
+    {"pwd": "~/src", "cwd": "/x"},
+])
+def test_a_path_valued_pwd_dict_key_is_the_working_directory(args):
+    """Twin: the exact key pwd with a path value is kept, as in the text path."""
+    assert json.loads(tool_audit.summarize_args(args)) == args
+
+
+@pytest.mark.parametrize("secret,expected", [
+    ("Server=db;PWD={hun;ter2};Uid=sa", "Server=db;PWD=<redacted>;Uid=sa"),
+    ("Pwd={a b,c}", "Pwd=<redacted>"),
+    ("password={x;y}", "password=<redacted>"),
+])
+def test_a_braced_odbc_value_is_redacted_whole(secret, expected):
+    assert tool_audit.scrub(secret) == expected
+
+
+def test_an_unbraced_value_still_stops_at_the_semicolon():
+    """Twin: without braces the value ends at ';' and the rest of the string stays."""
+    assert tool_audit.scrub("Server=db;PWD=hun;ter2=x") == "Server=db;PWD=<redacted>;ter2=x"
