@@ -8,9 +8,9 @@ Per-pass rules:
                (`pass`, `model`, `score`) and never into `findings.jsonl`; proposals
                must stay distinguishable from author-written fields
 
-`--apply` promotes only passes that declare `applyable` — today just `index`,
-whose write is a re-upsert of the record already on disk, so it can restore but
-cannot invent.
+`--apply` promotes only passes that declare `applyable`: `index`, whose write is
+a re-upsert of the record already on disk, so it can restore but cannot invent,
+and `audit_retention`, which drops expired, uncited audit rows.
 
 Usage:
     loci_groom.py index
@@ -1132,6 +1132,141 @@ def pass_summaries(limit: Optional[int] = None, memory_dir: Optional[Path] = Non
     return report
 
 
+# --- audit_retention ----------------------------------------------------------
+
+AUDIT_DISPATCH_RETENTION_DAYS = 14
+AUDIT_LONG_RETENTION_DAYS = 90
+
+
+def _audit_days(env: str, key: str, default: int) -> int:
+    raw = os.environ.get(env, "").strip()
+    if not raw:
+        try:
+            import backends
+            raw = str(backends._cfg("audit", key, "") or "").strip()
+        except Exception as exc:
+            logger.debug("audit_retention: [audit].%s unreadable: %r", key, exc)
+            raw = ""
+    try:
+        return max(1, int(raw)) if raw else default
+    except ValueError:
+        return default
+
+
+def _cited_receipt_ids(memory_dir: Path) -> set:
+    cited: set = set()
+    for rec in iter_findings(memory_dir):
+        meta = rec.get("metadata") if isinstance(rec, dict) else None
+        if isinstance(meta, str):
+            try:
+                meta = json.loads(meta)
+            except ValueError:
+                meta = None
+        ids = meta.get("receipt_ids") if isinstance(meta, dict) else None
+        for rid in ([ids] if isinstance(ids, str) else ids if isinstance(ids, (list, tuple)) else []):
+            if str(rid).strip():
+                cited.add(str(rid).strip())
+    return cited
+
+
+def _row_epoch(row: dict) -> Optional[float]:
+    ts = row.get("created_at_ts")
+    if isinstance(ts, (int, float)):
+        return float(ts)
+    raw = row.get("ts")
+    if isinstance(raw, str) and raw:
+        try:
+            from datetime import datetime, timezone
+            parsed = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+            if parsed.tzinfo is None:
+                parsed = parsed.replace(tzinfo=timezone.utc)
+            return parsed.timestamp()
+        except ValueError:
+            return None
+    return None
+
+
+def pass_audit_retention(apply: bool = False, memory_dir: Optional[Path] = None,
+                         now: Optional[float] = None, **_) -> dict:
+    """Drop expired audit rows from the global daily logs and each investigation's audit.jsonl.
+
+    Dispatch receipts (source "tool_dispatch", one per tool call) are kept
+    LOCI_AUDIT_RETENTION_DAYS / [audit].retention_days (default 14); every other
+    row -- hand-written audit_log receipts, route traces -- is kept
+    LOCI_AUDIT_LONG_RETENTION_DAYS / [audit].long_retention_days (default 90).
+    A row whose receipt_id any finding cites in metadata.receipt_ids is never
+    dropped, and a row without a readable timestamp is kept.
+
+    Dry run unless ``apply``: files are only read, and nothing connects to Qdrant.
+    With ``apply`` each file is re-read and rewritten in place under the same
+    exclusive lock the server's appends take, so a concurrent append is not lost.
+    """
+    root = Path(memory_dir or MEMORY_DIR)
+    clock = time.time() if now is None else float(now)
+    dispatch_days = _audit_days("LOCI_AUDIT_RETENTION_DAYS", "retention_days", AUDIT_DISPATCH_RETENTION_DAYS)
+    long_days = _audit_days("LOCI_AUDIT_LONG_RETENTION_DAYS", "long_retention_days", AUDIT_LONG_RETENTION_DAYS)
+    cited = _cited_receipt_ids(root)
+    counts = {"dropped_dispatch": 0, "dropped_other": 0, "kept_cited": 0, "kept": 0}
+
+    def _keep(row) -> bool:
+        if not isinstance(row, dict):
+            return True
+        if row.get("receipt_id") in cited:
+            counts["kept_cited"] += 1
+            return True
+        epoch = _row_epoch(row)
+        if epoch is None:
+            return True
+        dispatch = row.get("source") == "tool_dispatch"
+        limit = dispatch_days if dispatch else long_days
+        if clock - epoch > limit * 86400:
+            counts["dropped_dispatch" if dispatch else "dropped_other"] += 1
+            return False
+        return True
+
+    def _filter(lines: list) -> list:
+        out = []
+        for line in lines:
+            if not line.strip():
+                continue
+            try:
+                row = json.loads(line)
+            except ValueError:
+                out.append(line)      # never drop what we cannot read
+                continue
+            if _keep(row):
+                counts["kept"] += 1
+                out.append(line)
+        return out
+
+    files = sorted((root.parent / "audit").glob("*.jsonl")) + sorted(root.glob("*/audit.jsonl"))
+    errors = 0
+    for path in files:
+        try:
+            if not apply:
+                with open(path, encoding="utf-8", errors="replace") as fh:
+                    _filter(fh.read().splitlines(keepends=True))
+                continue
+            from inv_store import _jsonl_cache_invalidate, _locked_file
+            with _locked_file(path, "r+", exclusive=True) as fh:
+                lines = fh.read().splitlines(keepends=True)
+                kept = _filter(lines)
+                if len(kept) != len([ln for ln in lines if ln.strip()]):
+                    fh.seek(0)
+                    fh.write("".join(ln if ln.endswith("\n") else ln + "\n" for ln in kept))
+                    fh.truncate()
+            _jsonl_cache_invalidate(str(path))
+        except Exception as exc:
+            errors += 1
+            logger.warning("audit_retention: %s: %r", path, exc)
+    report = {"pass": "audit_retention", "status": "ok", "applied": bool(apply), "files": len(files),
+              "dispatch_days": dispatch_days, "long_days": long_days, "cited_receipts": len(cited),
+              "errors": errors, **counts}
+    if errors and errors == len(files):
+        report.update(status="degraded", detail=f"every audit file failed ({errors})")
+    return report
+
+
 PASSES = {
     "index": {"fn": pass_index, "applyable": True},
     "tags": {"fn": pass_tags, "applyable": False},
@@ -1141,6 +1276,7 @@ PASSES = {
     "verify": {"fn": pass_verify, "applyable": False},
     "reflect": {"fn": pass_reflect, "applyable": False},
     "summaries": {"fn": pass_summaries, "applyable": False},
+    "audit_retention": {"fn": pass_audit_retention, "applyable": True},
 }
 
 
@@ -1149,7 +1285,7 @@ def main(argv: Optional[list] = None) -> int:
     ap.add_argument("passes", nargs="*", default=["all"],
                     help=f"one or more of: {', '.join(PASSES)}, all")
     ap.add_argument("--apply", action="store_true",
-                    help="promote results for passes that allow it (index only)")
+                    help="promote results for passes that allow it (index, audit_retention)")
     ap.add_argument("--limit", type=int, default=None)
     ap.add_argument("--json", action="store_true")
     ap.add_argument("--no-rerank", action="store_true",

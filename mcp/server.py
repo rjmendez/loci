@@ -1890,10 +1890,18 @@ def build_validation_evidence(
     # Backfilled provenance tiers (provenance_updates.jsonl) overlay untagged rows.
     findings = inv_store._fold_provenance_overrides(
         _read_jsonl(_inv_dir(investigation_id) / "findings.jsonl"), investigation_id)
-    scoped_audit = _read_jsonl(_inv_dir(investigation_id) / "audit.jsonl")
+    # Only evidence receipts (tool_audit.is_evidence_receipt): a dispatch receipt
+    # for investigation_store or pre_answer_check must not support the claim it
+    # stored or checked, nor keep the lane looking fresh. A receipt written to both
+    # logs is counted once, as scoped.
+    scoped_audit = [e for e in _read_jsonl(_inv_dir(investigation_id) / "audit.jsonl")
+                    if tool_audit.is_evidence_receipt(e)]
+    _scoped_rids = {e.get("receipt_id") for e in scoped_audit if e.get("receipt_id")}
     global_recent_audit = _collect_recent_global_audit(
         limit=150, days=2,
-        predicate=lambda e: str(e.get("investigation_id") or "") == investigation_id)
+        predicate=lambda e: (str(e.get("investigation_id") or "") == investigation_id
+                             and tool_audit.is_evidence_receipt(e)
+                             and not (e.get("receipt_id") and e.get("receipt_id") in _scoped_rids)))
     audit_lane, scoped_audit, global_recent_audit = _audit_lane_state(
         investigation_id, findings, scoped_audit, global_recent_audit
     )
@@ -2143,7 +2151,8 @@ def _compute_self_check(investigation_id: str, llm_verify: bool = False) -> dict
     if retracted:
         raw_findings = [f for f in raw_findings if str(f.get("id", "")) not in retracted]
     findings = _tag_finding_ids(raw_findings, investigation_id)
-    audit_entries = _read_jsonl(_inv_dir(investigation_id) / "audit.jsonl")
+    audit_entries = [e for e in _read_jsonl(_inv_dir(investigation_id) / "audit.jsonl")
+                     if tool_audit.is_evidence_receipt(e)]
     audit_lane = _audit_lane_status(findings, audit_entries)
 
     # Per-check outcome: a crashed check yields [] exactly like a clean store, so the
@@ -3895,8 +3904,11 @@ _TIERS_REQUIRING_EVIDENCE = frozenset({"tool_verified", "deterministic_derived"}
 
 
 def _receipt_recorded(path, receipt_id: str) -> bool:
+    """True when ``path`` holds this receipt and it may stand as evidence: a dispatch
+    receipt only for an external-observation tool whose run succeeded."""
     try:
-        return any(isinstance(e, dict) and e.get("receipt_id") == receipt_id for e in _read_jsonl(path))
+        return any(isinstance(e, dict) and e.get("receipt_id") == receipt_id
+                   and tool_audit.is_evidence_receipt(e) for e in _read_jsonl(path))
     except OSError:
         return False
 
@@ -8828,6 +8840,10 @@ def loci_health() -> str:
         "warm": False,
     }
     try:
+        out["audit_writer"] = tool_audit.stats()
+    except Exception as exc:
+        logger.debug("loci_health: audit writer stats failed: %r", exc)
+    try:
         out["code_version"] = _code_version()
     except Exception as exc:
         logger.debug("loci_health: code_version probe failed: %r", exc)
@@ -12819,7 +12835,8 @@ def memory_route_counterfactual_simulate(
     """
     try:
         if investigation_id:
-            entries = list(reversed(_read_jsonl(_inv_dir(investigation_id) / "audit.jsonl")))
+            entries = [e for e in reversed(_read_jsonl(_inv_dir(investigation_id) / "audit.jsonl"))
+                       if isinstance(e, dict) and _is_route_replay_entry(e)]
             source = f"investigation:{investigation_id}"
         else:
             entries = _collect_recent_global_audit(limit=max(int(limit) * 10, 100), days=7,
@@ -13257,7 +13274,8 @@ def memory_route_policy_optimize(
     """
     try:
         if investigation_id:
-            entries = list(reversed(_read_jsonl(_inv_dir(investigation_id) / "audit.jsonl")))
+            entries = [e for e in reversed(_read_jsonl(_inv_dir(investigation_id) / "audit.jsonl"))
+                       if isinstance(e, dict) and _is_route_replay_entry(e)]
             source = f"investigation:{investigation_id}"
         else:
             entries = _collect_recent_global_audit(limit=max(int(limit) * 20, 200), days=max(1, int(days)),

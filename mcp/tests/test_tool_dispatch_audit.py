@@ -1,4 +1,4 @@
-"""Every Loci tool run dispatched through MCP writes an audit receipt.
+"""Every Loci tool run dispatched through MCP writes an audit receipt -- a log, not evidence.
 
 Before this, receipts existed only when an agent remembered to call audit_log by
 hand after a tool run. The live global audit log held 82 entries across nine days
@@ -6,21 +6,30 @@ between 2026-10-04 and 2026-12-18, all hand-written or route-trace samples, so
 investigation_pre_answer_check reported its audit lane empty and
 investigation_store could not accept tool_verified for most claims.
 
-These tests go through the real FastMCP dispatch (``mcp.call_tool``), write into a
-temporary MEMORY_DIR, and read the receipt back with the same readers the server
-uses (the global daily log, _receipt_known, build_validation_evidence).
+A dispatch receipt records what ran. It is evidence only for a tool that observes
+something outside Loci's memory (tool_audit.EVIDENCE_TOOLS) and only when the run
+succeeded: a receipt for investigation_store must never support the claim it stored.
 
-Mutations run (each reverted after; see the PR body for the output):
+These tests go through the real FastMCP dispatch (``mcp.call_tool``), write into a
+temporary MEMORY_DIR, drain the background writer, and read receipts back with
+the readers the server uses (the daily log, _receipt_known,
+build_validation_evidence, investigation_pre_answer_check).
+
+Mutations run (each reverted after; the PR body lists the output):
   - post_call hook not passed to tool_offload.install -> every dispatch test FAILED
-  - _receipt_known looks up audit/YYYYMMDD.jsonl again -> test_receipt_without_investigation_is_accepted FAILED
+  - _receipt_known looks up audit/YYYYMMDD.jsonl again -> global receipt tests FAILED
   - include_trace no longer forces the route trace -> test_include_trace_is_recorded_even_with_sampling_off FAILED
   - recent-global collector limits before filtering by investigation -> test_audit_lane_survives_other_investigations FAILED
-  - redaction removed from summarize_args -> test_secret_named_arguments_are_redacted FAILED
+  - is_evidence_receipt admits every entry -> self-support / store-receipt / error-receipt tests FAILED
+  - global entries not deduplicated against scoped -> test_hand_receipt_is_counted_once FAILED
+  - redaction at depth / value scrub removed -> redaction tests FAILED
+  - writer runs inline instead of on the queue -> test_tool_call_does_not_wait_on_the_audit_lock FAILED
 """
 import asyncio
 import json
 import re
-from datetime import datetime, timezone
+import threading
+from datetime import datetime, timedelta, timezone
 
 import pytest
 
@@ -31,6 +40,8 @@ import tool_audit
 QUERY = "auth failure during the nightly batch"
 TEXT_1 = "auth failure on cluster alpha during the nightly batch window"
 TEXT_3 = "billing export stalled"
+CLAIM = "the backup job on host-q runs at 03:00 nightly"
+TODAY = datetime.now(timezone.utc).strftime("%Y-%m-%d")
 
 
 def _hits():
@@ -51,22 +62,29 @@ def mem(tmp_path, monkeypatch):
     monkeypatch.setattr(server, "_qdrant_search_collection", lambda *a, **k: [dict(h) for h in _hits()])
     monkeypatch.setattr(server, "observe", lambda *a, **k: None)
     monkeypatch.setattr(server, "_mnemo_remember", lambda *a, **k: False)
+    monkeypatch.setattr(server, "_should_run_pre_answer_entailment_check", lambda *a, **k: False)
     monkeypatch.setenv("HERMES_AGENT_ID", "proc-agent")
     monkeypatch.delenv("LOCI_ROUTE_TRACE_AUDIT_RATE", raising=False)
     monkeypatch.delenv("LOCI_TOOL_AUDIT", raising=False)
-    return root
+    yield root
+    assert tool_audit.flush(10.0)
 
 
-def _global_entries(mem_root):
-    day = datetime.now(timezone.utc).strftime("%Y-%m-%d")
-    path = mem_root.parent / "audit" / f"{day}.jsonl"
+def _read(path):
     if not path.exists():
         return []
     return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
 
 
+def _global_entries(mem_root):
+    return _read(mem_root.parent / "audit" / f"{TODAY}.jsonl")
+
+
 def _dispatch(name, args):
-    return asyncio.run(server.mcp.call_tool(name, args))
+    result = asyncio.run(server.mcp.call_tool(name, args))
+    assert tool_audit.flush(10.0)
+    blocks = result[0] if isinstance(result, tuple) else result
+    return json.loads(blocks[0].text)
 
 
 def _dispatch_receipts(mem_root, tool):
@@ -78,7 +96,7 @@ def test_dispatched_tool_run_writes_a_receipt_with_query_and_source(mem):
     _dispatch("memory_route", {"query": QUERY, "top_k": 3})
     [entry] = _dispatch_receipts(mem, "memory_route")
     assert re.fullmatch(r"rcpt-\d{8}-[0-9a-f]{12}", entry["receipt_id"])
-    assert entry["receipt_id"][5:13] == datetime.now(timezone.utc).strftime("%Y%m%d")
+    assert entry["receipt_id"][5:13] == TODAY.replace("-", "")
     assert entry["source"] == "tool_dispatch"
     assert entry["query"] == QUERY
     assert entry["caller"] == "proc-agent"
@@ -88,7 +106,8 @@ def test_dispatched_tool_run_writes_a_receipt_with_query_and_source(mem):
     # FastMCP hands the tool every parameter, defaults included
     assert json.loads(entry["inputs"]) == {"query": QUERY, "agent_id": None, "top_k": 3, "deduplicate": True,
                                            "include_trace": False, "drive_state": None}
-    assert entry["evidence_provenance_tier"] == "tool_verified"
+    assert len(entry["output"]) == tool_audit.MAX_OUTPUT_PREVIEW_CHARS + len(
+        f"...<+{entry['output_chars'] - tool_audit.MAX_OUTPUT_PREVIEW_CHARS} chars>")
 
 
 def test_transport_bound_caller_is_recorded(mem):
@@ -102,13 +121,13 @@ def test_transport_bound_caller_is_recorded(mem):
 def test_direct_python_call_is_not_a_dispatch(mem):
     # twin of the dispatch test on the same fixture: only MCP-dispatched runs are receipted
     server.memory_route(query=QUERY, top_k=3)
+    assert tool_audit.flush(10.0)
     assert _dispatch_receipts(mem, "memory_route") == []
 
 
 def test_audit_log_is_not_receipted_twice(mem):
     _dispatch("audit_log", {"tool_name": "nmap", "inputs_json": "{}", "output": "22/tcp open"})
-    entries = _global_entries(mem)
-    assert [(e["tool"], e.get("source")) for e in entries] == [("nmap", None)]
+    assert [(e["tool"], e.get("source")) for e in _global_entries(mem)] == [("nmap", None)]
 
 
 def test_error_result_is_reported_as_error(mem, monkeypatch):
@@ -122,25 +141,100 @@ def test_error_result_is_reported_as_error(mem, monkeypatch):
     assert entry["error"] == "memory_route requires Qdrant: qdrant down"
 
 
-def test_failed_audit_write_never_fails_the_tool(mem, monkeypatch):
-    calls = []
-
-    def _refuse(path, entry):
-        calls.append(path.name)
-        raise OSError("disk full")
-
-    monkeypatch.setattr(tool_audit, "_append", _refuse)
-    result = _dispatch("memory_route", {"query": QUERY, "top_k": 3})
-    text = result[0][0].text if isinstance(result, tuple) else result[0].text
-    assert [r["finding_id"] for r in json.loads(text)["routed"]] == ["f-1", "f-3"]
-    assert calls == [datetime.now(timezone.utc).strftime("%Y-%m-%d") + ".jsonl"]
-
-
 def test_tool_audit_can_be_switched_off(mem, monkeypatch):
     monkeypatch.setenv("LOCI_TOOL_AUDIT", "0")
     _dispatch("memory_route", {"query": QUERY, "top_k": 3})
     assert _dispatch_receipts(mem, "memory_route") == []
 
+
+def test_read_tools_keep_no_output_preview(mem, inv):
+    _dispatch("investigation_search", {"investigation_id": inv, "query": "auth"})
+    [entry] = _dispatch_receipts(mem, "investigation_search")
+    assert entry["output"] == ""
+    assert entry["output_chars"] > 0
+    assert re.fullmatch(r"[0-9a-f]{64}", entry["output_sha256"])
+
+
+# ---- non-blocking writer ----------------------------------------------------------
+
+def test_tool_call_does_not_wait_on_the_audit_lock(mem, monkeypatch):
+    release = threading.Event()
+    written = []
+
+    def _held(path, entry):
+        release.wait(10.0)       # the audit lock is held by someone else
+        written.append((path.name, entry["tool"]))
+
+    monkeypatch.setattr(tool_audit, "_append", _held)
+    out = _dispatch_no_flush("memory_route", {"query": QUERY, "top_k": 3})
+    assert [r["finding_id"] for r in out["routed"]] == ["f-1", "f-3"]
+    assert written == []         # the tool returned while the write was still blocked
+    release.set()
+    assert tool_audit.flush(10.0)
+    assert written == [(f"{TODAY}.jsonl", "memory_route")]
+
+
+def _dispatch_no_flush(name, args):
+    result = asyncio.run(server.mcp.call_tool(name, args))
+    blocks = result[0] if isinstance(result, tuple) else result
+    return json.loads(blocks[0].text)
+
+
+def test_failed_global_write_still_writes_the_investigation_log(mem, inv, monkeypatch):
+    calls = []
+    real = tool_audit._append
+
+    def _global_down(path, entry):
+        calls.append(path.name)
+        if path.name == f"{TODAY}.jsonl":
+            raise OSError("disk full")
+        real(path, entry)
+
+    monkeypatch.setattr(tool_audit, "_append", _global_down)
+    _dispatch("investigation_search", {"investigation_id": inv, "query": "auth"})
+    assert calls == [f"{TODAY}.jsonl", "audit.jsonl"]
+    assert [e["tool"] for e in _read(mem / inv / "audit.jsonl")] == ["investigation_search"]
+
+
+def test_full_queue_drops_the_oldest_and_counts_it(tmp_path, monkeypatch):
+    writer = tool_audit._Writer(maxlen=2)
+    started, gate = threading.Event(), threading.Event()
+    seen = []
+
+    def _write(entry, audit_dir, scoped_path):
+        started.set()
+        gate.wait(10.0)
+        seen.append(entry["n"])
+        return True, False
+
+    monkeypatch.setattr(tool_audit, "write_entry", _write)
+    writer.submit(({"n": 0}, tmp_path, None))
+    assert started.wait(10.0)          # n=0 is in the writer; the queue is empty
+    for n in range(1, 5):              # queue holds 2: 3 drops 1, 4 drops 2
+        writer.submit(({"n": n}, tmp_path, None))
+    gate.set()
+    assert writer.flush(10.0)
+    assert seen == [0, 3, 4]
+    assert {k: writer.stats()[k] for k in ("queued", "written", "dropped", "pending")} == \
+        {"queued": 5, "written": 3, "dropped": 2, "pending": 0}
+
+
+def test_loci_health_reports_the_audit_writer(mem, monkeypatch):
+    import backends
+    monkeypatch.setattr(backends, "_alive", lambda *a, **k: True)
+    monkeypatch.setattr(backends, "_http_probe", lambda *a, **k: (True, {}))
+    monkeypatch.setattr(server, "_ladybug_health_state", lambda: "available")
+    before = tool_audit.stats()["written"]
+    _dispatch("memory_route", {"query": QUERY, "top_k": 3})
+    out = json.loads(server.loci_health())
+    assert tool_audit.flush(10.0)
+    assert set(out["audit_writer"]) == {"queued", "written", "write_failed", "dropped", "pending",
+                                        "capacity", "enabled"}
+    assert out["audit_writer"]["written"] >= before + 1
+    assert out["audit_writer"]["capacity"] == tool_audit.QUEUE_MAX
+
+
+# ---- redaction ----------------------------------------------------------------------
 
 def test_secret_named_arguments_are_redacted():
     out = json.loads(tool_audit.summarize_args({"api_key": "sk-live-123", "token": "t0k",
@@ -148,10 +242,50 @@ def test_secret_named_arguments_are_redacted():
     assert out == {"api_key": "<redacted>", "token": "<redacted>", "password": "<redacted>", "query": "x"}
 
 
+def test_secret_named_keys_are_redacted_at_every_depth():
+    out = json.loads(tool_audit.summarize_args({"metadata": {"a": {"b": {"api_key": "plain", "n": 1}}}}))
+    assert out == {"metadata": {"a": json.dumps({"b": {"api_key": "<redacted>", "n": 1}})}}
+
+
+@pytest.mark.parametrize("secret,expected", [
+    ("sk-abcdefghijklmnop", "<redacted>"),
+    ("AKIAABCDEFGHIJKLMNOP", "<redacted>"),
+    ("Bearer abc.def-ghi", "<redacted>"),
+    ("eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.c2lnbmF0dXJl", "<redacted>"),
+    ("-----BEGIN RSA PRIVATE KEY-----\nMIIEow\n-----END RSA PRIVATE KEY-----", "<redacted>"),
+    ("OPENAI_API_KEY=abc123", "OPENAI_API_KEY=<redacted>"),
+    ("GH_TOKEN: xyz", "GH_TOKEN=<redacted>"),
+])
+def test_secret_shaped_values_are_scrubbed_from_args_query_and_output(secret, expected):
+    assert json.loads(tool_audit.summarize_args({"note": f"see {secret} here"})) == {"note": f"see {expected} here"}
+    assert tool_audit.query_text({"query": f"see {secret} here"}) == f"see {expected} here"
+    entry = tool_audit.build_entry("memory_health", {}, f"see {secret} here", None, 1.0, lambda t: {})
+    assert entry["output"] == f"see {expected} here"
+    assert entry["output_chars"] == len(f"see {secret} here")
+
+
+def test_plain_values_are_not_scrubbed():
+    # twin of the scrub tests: ordinary text passes through unchanged
+    text = "skip the AKIA prefix talk; bearer of news; sk-1 is short"
+    assert tool_audit.scrub(text) == text
+
+
+def test_query_is_bounded_and_claims_count_as_query():
+    assert tool_audit.query_text({"claims": ["a b", "c"]}) == "a b | c"
+    long = "q" * 1000
+    assert tool_audit.query_text({"query": long}) == "q" * 300 + "...<+700 chars>"
+
+
 def test_long_arguments_are_truncated_not_dropped():
     out = json.loads(tool_audit.summarize_args({"output": "a" * 5000, "top_k": 3}))
     assert out == {"output": "a" * tool_audit.MAX_ARG_CHARS + f"...<+{5000 - tool_audit.MAX_ARG_CHARS} chars>",
                    "top_k": 3}
+
+
+def test_provenance_fields_cannot_overwrite_receipt_fields():
+    entry = tool_audit.build_entry("memory_health", {}, "{}", None, 1.0,
+                                   lambda t: {"tool": "forged", "source": "forged", "evidence_provenance_tier": "x"})
+    assert (entry["tool"], entry["source"], entry["evidence_provenance_tier"]) == ("memory_health", "tool_dispatch", "x")
 
 
 # ---- receipts reach the readers -------------------------------------------------
@@ -162,19 +296,37 @@ def inv(mem):
     return "inv-a"
 
 
-def test_receipt_for_an_investigation_is_accepted_as_tool_verified(mem, inv):
-    _dispatch("memory_route", {"query": QUERY, "top_k": 3, "agent_id": None})
+def _write_receipt(mem_root, tool, output, investigation_id=None):
+    entry = tool_audit.build_entry(tool, {"investigation_id": investigation_id} if investigation_id else {},
+                                   output, None, 1.0, server.audit_provenance_fields)
+    scoped = server._tool_audit_inv_path(investigation_id) if investigation_id else None
+    tool_audit.write_entry(entry, mem_root.parent / "audit", scoped)
+    return entry
+
+
+def test_internal_tool_receipt_is_refused_as_tool_verified(mem, inv):
     _dispatch("investigation_search", {"investigation_id": inv, "query": "auth"})
     [entry] = _dispatch_receipts(mem, "investigation_search")
-    assert entry["investigation_id"] == inv
-    scoped = [json.loads(l) for l in (mem / inv / "audit.jsonl").read_text(encoding="utf-8").splitlines()]
-    assert [e["receipt_id"] for e in scoped if e.get("tool") == "investigation_search"] == [entry["receipt_id"]]
+    tier, err = server._resolve_write_provenance(inv, "tool_verified", None, {"receipt_ids": [entry["receipt_id"]]})
+    assert tier is None
+    assert json.loads(err)["error"] == f"receipt_ids name no recorded audit receipt: ['{entry['receipt_id']}']"
+
+
+def test_external_observation_receipt_is_accepted_as_tool_verified(mem, inv):
+    # twin: same reader, a receipt for a tool that observes outside Loci's memory
+    entry = _write_receipt(mem, "memory_health", '{"status": "ok"}')
     assert server._resolve_write_provenance(inv, "tool_verified", None,
                                             {"receipt_ids": [entry["receipt_id"]]}) == ("tool_verified", None)
 
 
+def test_error_receipt_is_refused_as_tool_verified(mem, inv):
+    entry = _write_receipt(mem, "memory_health", '{"error": "qdrant down"}')
+    assert entry["status"] == "error"
+    tier, _ = server._resolve_write_provenance(inv, "tool_verified", None, {"receipt_ids": [entry["receipt_id"]]})
+    assert tier is None
+
+
 def test_tool_verified_without_a_recorded_receipt_is_refused(mem, inv):
-    # twin: same fixture, a receipt id nothing wrote
     tier, err = server._resolve_write_provenance(inv, "tool_verified", None,
                                                  {"receipt_ids": ["rcpt-20261218-000000000000"]})
     assert tier is None
@@ -182,36 +334,77 @@ def test_tool_verified_without_a_recorded_receipt_is_refused(mem, inv):
         "receipt_ids name no recorded audit receipt: ['rcpt-20261218-000000000000']"
 
 
-def test_receipt_without_investigation_is_accepted(mem, inv):
-    # Global-only receipts live in audit/YYYY-MM-DD.jsonl; the reader looked in audit/YYYYMMDD.jsonl.
-    _dispatch("memory_route", {"query": QUERY, "top_k": 3})
-    [entry] = _dispatch_receipts(mem, "memory_route")
-    assert not (mem / inv / "audit.jsonl").exists() or entry["receipt_id"] not in \
-        (mem / inv / "audit.jsonl").read_text(encoding="utf-8")
-    assert server._resolve_write_provenance(inv, "tool_verified", None,
-                                            {"receipt_ids": [entry["receipt_id"]]}) == ("tool_verified", None)
-
-
 def test_hand_written_global_receipt_is_accepted(mem, inv):
+    # Global-only receipts live in audit/YYYY-MM-DD.jsonl; the reader looked in audit/YYYYMMDD.jsonl.
     out = json.loads(server.audit_log(tool_name="nmap", inputs_json="{}", output="22/tcp open"))
     assert server._resolve_write_provenance(inv, "tool_verified", None,
                                             {"receipt_ids": [out["receipt_id"]]}) == ("tool_verified", None)
 
 
-def test_pre_answer_audit_lane_is_usable_after_a_dispatched_run(mem, inv):
-    _, before = server.build_validation_evidence(inv, "low")
-    assert (before["audit"]["status"], before["audit"]["reason"]) == ("empty", "no_audit_entries")
+def _check(inv, claim):
+    out = _dispatch("investigation_pre_answer_check",
+                    {"investigation_id": inv, "claims": [claim], "min_confidence": "high", "record": False})
+    return out["claim_results"][0], out
+
+
+def test_stored_claim_does_not_support_itself(mem, inv):
+    _dispatch("investigation_store", {"investigation_id": inv, "finding_type": "inferred", "text": CLAIM,
+                                      "source": "guess", "confidence": "low"})
+    first, meta = _check(inv, CLAIM)
+    assert (first["supported"], first["support_refs"]) == (False, [])
+    second, _ = _check(inv, CLAIM)   # the first check's own receipt is not evidence either
+    assert (second["supported"], second["support_refs"], second["contradiction_refs"]) == (False, [], [])
+
+
+def test_hand_receipt_still_supports_the_claim(mem, inv):
+    # positive twin on the same fixture: an observation recorded by hand is evidence
+    _dispatch("investigation_store", {"investigation_id": inv, "finding_type": "inferred", "text": CLAIM,
+                                      "source": "guess", "confidence": "low"})
+    rid = _dispatch("audit_log", {"tool_name": "crontab-l", "inputs_json": "{}", "output": CLAIM,
+                                  "investigation_id": inv})["receipt_id"]
+    result, _ = _check(inv, CLAIM)
+    assert result["supported"] is True
+    assert {r["origin"] for r in result["support_refs"]} == {"audit_jsonl"}
+    assert {r["source"] for r in result["support_refs"]} == {"crontab-l"}
+    assert rid.startswith("rcpt-")
+
+
+def test_pre_answer_audit_lane_ignores_dispatch_receipts(mem, inv):
     _dispatch("investigation_search", {"investigation_id": inv, "query": "auth"})
-    _, after = server.build_validation_evidence(inv, "low")
-    assert (after["audit"]["status"], after["audit"]["usable"]) == ("fresh", True)
-    assert after["audit"]["scoped_receipts"] == 1
-    assert after["audit"]["global_receipts"] == 1
+    _, meta = server.build_validation_evidence(inv, "low")
+    assert (meta["audit"]["status"], meta["audit"]["reason"]) == ("empty", "no_audit_entries")
+
+
+def test_pre_answer_audit_lane_is_fresh_after_a_hand_receipt(mem, inv):
+    # twin of the dispatch-only case
+    server.audit_log(tool_name="nmap", inputs_json="{}", output="22/tcp open", investigation_id=inv)
+    _, meta = server.build_validation_evidence(inv, "low")
+    assert (meta["audit"]["status"], meta["audit"]["usable"]) == ("fresh", True)
+
+
+def test_hand_receipt_is_counted_once(mem, inv):
+    server.audit_log(tool_name="nmap", inputs_json="{}", output="22/tcp open", investigation_id=inv)
+    evidence, meta = server.build_validation_evidence(inv, "low")
+    assert (meta["audit"]["scoped_receipts"], meta["audit"]["global_receipts"]) == (1, 0)
+    assert [e["origin"] for e in evidence if e["record_type"] == "audit"] == ["audit_jsonl"]
+
+
+def test_stale_lane_is_still_detected_with_fresh_dispatch_receipts(mem, inv):
+    old = (datetime.now(timezone.utc) - timedelta(days=30)).isoformat()
+    (mem / inv / "audit.jsonl").write_text(
+        json.dumps({"ts": old, "receipt_id": "rcpt-20261118-aaaaaaaaaaaa", "tool": "nmap",
+                    "investigation_id": inv, "output": "22/tcp open"}) + "\n", encoding="utf-8")
+    _dispatch("investigation_store", {"investigation_id": inv, "finding_type": "inferred", "text": CLAIM,
+                                      "source": "guess", "confidence": "low"})
+    _, meta = server.build_validation_evidence(inv, "low")
+    assert (meta["audit"]["status"], meta["audit"]["reason"]) == ("stale", "audit_older_than_investigation")
 
 
 def test_audit_lane_survives_other_investigations(mem, inv):
-    # One receipt for inv-a, then 200 newer receipts for other investigations: the
-    # collector must filter before it applies its window, or inv-a's lane reads empty.
-    _dispatch("investigation_search", {"investigation_id": inv, "query": "auth"})
+    # One hand receipt for inv-a (global only), then 200 newer receipts for other
+    # investigations: the collector must filter before its window.
+    server.audit_log(tool_name="nmap", inputs_json="{}", output="host a",
+                     investigation_id=inv)
     (mem / inv / "audit.jsonl").unlink()
     for i in range(200):
         server.audit_log(tool_name="nmap", inputs_json="{}", output=f"host {i}", investigation_id=f"other-{i}")
