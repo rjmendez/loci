@@ -420,7 +420,6 @@ def test_later_passes_sleep_only_the_sessions_with_backlog():
 
 def test_pass_details_and_errors_are_kept_for_every_pass():
     beam = FakeBeamModule()
-    m = FakeMnemosyne(_rows(250), beam)
     errs = {1: [{"session_id": "default", "error": "e1"}], 3: [{"session_id": "default", "error": "e3"}]}
 
     class Detailed(FakeMnemosyne):
@@ -483,3 +482,133 @@ def test_dry_plan_flags_a_truncated_preview():
     assert [p["item_count"] for p in out["session_results"][0]["planned_summaries"]] == [100] * 5
     assert out["summary_cap"]["preview_truncated"] is True
     assert out["summary_cap"]["projected_backlog_remaining"] == 371
+
+
+# ── review fixes (2): a failing later pass, the no-progress guard, the budget edge ─
+
+class FailingSessionFake(PerSessionFake):
+    """session_sleep for ``fail_session`` raises the first time it is called."""
+
+    def __init__(self, rows, beam_module, fail_session):
+        super().__init__(rows, beam_module)
+        self.fail_session = fail_session
+        self.failed = False
+
+    def session_sleep(self, session_id):
+        if session_id == self.fail_session and not self.failed:
+            self.session_calls.append(session_id)
+            self.failed = True
+            raise RuntimeError("boom")
+        return super().session_sleep(session_id)
+
+
+def test_a_session_failing_in_a_later_pass_is_reported_and_the_rest_continue():
+    """Pass 1 wrote 200 rows; pass 2's sleep of 'default' raises. The run used to
+    abort (memory_consolidate -> "internal error", audit and causal steps
+    skipped). Now the failure is recorded like the library's own
+    sleep_all_sessions does and 'sess-2', later in the same pass, still sleeps."""
+    beam = FakeBeamModule()
+    rows = _rows(250) + _rows(130, session="sess-2", start=500)
+    m = FailingSessionFake(rows, beam, fail_session="default")
+    out = _run_ps(m, beam, max_passes=50)
+    assert m.session_calls == ["default", "sess-2"]
+    assert out["items_consolidated"] == 230
+    assert out["errors"] == 1
+    assert out["error_details"] == [{"session_id": "default", "error": "RuntimeError('boom')",
+                                     "pass": 2}]
+    assert out["status"] == "consolidated"
+    assert out["summary_cap"] == {"max_items_per_summary": 100, "applied": True,
+                                  "mode": "batched_passes", "passes": 2,
+                                  "backlog_remaining": 150, "stopped": "session_errors"}
+    assert beam.SLEEP_BATCH_SIZE == 5000
+
+
+def test_same_fixture_without_a_failure_drains():
+    """Twin of the above: nothing raises, both sessions drain."""
+    beam = FakeBeamModule()
+    rows = _rows(250) + _rows(130, session="sess-2", start=500)
+    m = FailingSessionFake(rows, beam, fail_session="no-such-session")
+    out = _run_ps(m, beam, max_passes=50)
+    assert m.session_calls == ["default", "sess-2", "default"]
+    assert out["items_consolidated"] == 380
+    assert out["errors"] == 0
+    assert out["error_details"] == []
+    assert out["summary_cap"] == {"max_items_per_summary": 100, "applied": True,
+                                  "mode": "batched_passes", "passes": 3,
+                                  "backlog_remaining": 0, "stopped": "drained"}
+
+
+class SupersededFake(FakeMnemosyne):
+    """The eligible count includes superseded rows that sleep() never claims."""
+
+    def __init__(self, rows, beam_module, superseded):
+        super().__init__(rows, beam_module)
+        self.superseded = set(superseded)
+
+    def sleep_all_sessions(self, dry_run=False):
+        batch = self.beam_module.SLEEP_BATCH_SIZE
+        self.calls.append((dry_run, batch))
+        eligible = self._eligible("default")
+        take = [r for r in eligible if r[0] not in self.superseded][:batch]
+        ids = [r[0] for r in take]
+        if ids:
+            self.written.append(("default", "loci-mcp", ids))
+            self.consumed.update(ids)
+        return {"status": "consolidated" if ids else "no_op", "items_consolidated": len(ids),
+                "summaries_created": 1 if ids else 0, "llm_used": 0, "errors": 0,
+                "conflicts_resolved": 0, "conflicts_detected_only": 0,
+                "session_results": [{"status": "consolidated" if ids else "no_op",
+                                     "session_id": "default", "eligible": len(eligible),
+                                     "items_consolidated": len(ids),
+                                     "summaries_created": 1 if ids else 0}]}
+
+
+def test_a_pass_that_claims_nothing_ends_the_run():
+    """150 rows, 7 of them superseded: the eligible count says 7 are left after
+    the real rows drain, but sleep() never claims them. Without the
+    no-progress guard the run spins to max_passes."""
+    beam = FakeBeamModule()
+    rows = _rows(150)
+    m = SupersededFake(rows, beam, superseded=[r[0] for r in rows[:7]])
+    out = _run(m, beam, dry_run=False, cap=100, max_passes=9)
+    assert [len(ids) for _, _, ids in m.written] == [100, 43]
+    assert len(m.calls) == 3
+    assert out["items_consolidated"] == 143
+    assert out["summary_cap"] == {"max_items_per_summary": 100, "applied": True,
+                                  "mode": "batched_passes", "passes": 3,
+                                  "backlog_remaining": 0, "stopped": "drained"}
+
+
+def test_without_superseded_rows_the_same_backlog_drains_in_two_passes():
+    """Twin: every eligible row is claimable, the eligible count reaches 0."""
+    beam = FakeBeamModule()
+    m = SupersededFake(_rows(150), beam, superseded=[])
+    out = _run(m, beam, dry_run=False, cap=100, max_passes=9)
+    assert [len(ids) for _, _, ids in m.written] == [100, 50]
+    assert len(m.calls) == 2
+    assert out["summary_cap"]["stopped"] == "drained"
+    assert out["summary_cap"]["passes"] == 2
+
+
+def test_time_budget_stops_exactly_at_the_budget():
+    """Clock reads 0 at start, then 100, 200 after passes 1 and 2. A budget of
+    200 is spent at 200 (>=), so pass 3 does not start."""
+    beam = FakeBeamModule()
+    m = PerSessionFake(_rows(871), beam)
+    ticks = iter(range(0, 10000, 100))
+    out = _run_ps(m, beam, max_passes=50, time_budget_s=200, clock=lambda: next(ticks))
+    assert len(m.written) == 2
+    assert out["summary_cap"] == {"max_items_per_summary": 100, "applied": True,
+                                  "mode": "batched_passes", "passes": 2,
+                                  "backlog_remaining": 671, "stopped": "time_budget"}
+
+
+def test_time_budget_one_tick_above_the_elapsed_time_runs_another_pass():
+    """Twin: a budget of 201 is not spent at 200, so pass 3 runs."""
+    beam = FakeBeamModule()
+    m = PerSessionFake(_rows(871), beam)
+    ticks = iter(range(0, 10000, 100))
+    out = _run_ps(m, beam, max_passes=50, time_budget_s=201, clock=lambda: next(ticks))
+    assert len(m.written) == 3
+    assert out["summary_cap"]["passes"] == 3
+    assert out["summary_cap"]["backlog_remaining"] == 571

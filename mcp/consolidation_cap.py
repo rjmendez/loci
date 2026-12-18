@@ -16,6 +16,13 @@ maintenance runs once per call, not once per pass. Each pass claims the oldest
 ``cap`` rows per session, so every summary holds at most ``cap`` source ids;
 the library records them (``summary_of``) per summary.
 
+A session whose later-pass sleep raises is recorded in ``error_details`` (as
+the library's ``sleep_all_sessions`` records its own) and dropped from the
+retry set; the other sessions go on and pass 1's writes are still reported. A
+pass that claims nothing for a session ends that session's backlog, even when
+the library's eligible count says rows are left (superseded rows are counted
+there but never claimed by ``sleep()``).
+
 ``SLEEP_BATCH_SIZE`` is a module global, and the Loci server runs tools on
 several worker threads, so every capped run holds ``_LOCK`` for its whole
 duration: two concurrent runs would otherwise save and restore each other's
@@ -34,6 +41,7 @@ boundary (sizes and counts do not change).
 """
 from __future__ import annotations
 
+import logging
 import os
 import threading
 import time
@@ -48,6 +56,8 @@ DEFAULT_MAX_PASSES = 50
 DEFAULT_TIME_BUDGET_S = 900
 
 _LOCK = threading.Lock()
+
+logger = logging.getLogger(__name__)
 
 _SUM_KEYS = ("items_consolidated", "summaries_created", "llm_used",
              "conflicts_resolved", "conflicts_detected_only")
@@ -167,15 +177,24 @@ def _dry_run(m: Any, cap: int, order_rows: Callable, passes_limit: int) -> dict:
 
 
 def _session_pass(session_sleep: Callable, pending: Mapping[str, int]) -> dict:
-    srs = []
+    """One later pass over the sessions with a backlog. A session whose sleep
+    raises is recorded in ``error_details`` and the pass goes on, as the
+    library's ``sleep_all_sessions`` does; earlier passes have already written
+    rows, so aborting here would lose their result and the caller's audit."""
+    srs, errors = [], []
     for sid in pending:
-        sr = dict(session_sleep(sid))
+        try:
+            sr = dict(session_sleep(sid))
+        except Exception as exc:  # noqa: BLE001 -- reported per session, like the library
+            logger.error("capped sleep: session %r failed: %r", sid, exc, exc_info=True)
+            errors.append({"session_id": sid, "error": repr(exc)})
+            continue
         sr["session_id"] = sid
         srs.append(sr)
     out: dict[str, Any] = {k: sum(int(s.get(k, 0) or 0) for s in srs) for k in _SUM_KEYS}
     out["session_results"] = srs
-    out["errors"] = 0
-    out["error_details"] = []
+    out["errors"] = len(errors)
+    out["error_details"] = errors
     out["model_refresh"] = {
         "proposals": sum(int((s.get("model_refresh") or {}).get("proposals", 0) or 0) for s in srs),
         "applied": sum(int((s.get("model_refresh") or {}).get("applied", 0) or 0) for s in srs)}
@@ -187,11 +206,14 @@ def _real_run(m: Any, cap: int, session_sleep: Optional[Callable], passes_limit:
     t0 = clock()
     passes: list[dict] = []
     pending: dict[str, int] = {}
+    failed: dict[str, int] = {}     # sessions whose later-pass sleep raised: not retried
     exact: set[str] = set()
     stopped = "drained"
     while True:
         if passes and session_sleep is not None:
             r = _session_pass(session_sleep, pending)
+            for e in r["error_details"]:
+                failed[e["session_id"]] = pending.get(e["session_id"], 0)
         else:
             r = dict(m.sleep_all_sessions(dry_run=False))
         passes.append(r)
@@ -213,6 +235,8 @@ def _real_run(m: Any, cap: int, session_sleep: Optional[Callable], passes_limit:
                 new_pending[sid] = left
         pending = new_pending
         if not pending:
+            if failed:
+                stopped = "session_errors"
             break
         if len(passes) >= passes_limit:
             stopped = "max_passes"
@@ -242,7 +266,8 @@ def _real_run(m: Any, cap: int, session_sleep: Optional[Callable], passes_limit:
     result["status"] = "consolidated" if result["items_consolidated"] else "no_op"
     result["summary_cap"] = {"max_items_per_summary": cap, "applied": True,
                              "mode": "batched_passes", "passes": len(passes),
-                             "backlog_remaining": sum(pending.values()), "stopped": stopped}
+                             "backlog_remaining": sum(pending.values()) + sum(failed.values()),
+                             "stopped": stopped}
     return result
 
 
