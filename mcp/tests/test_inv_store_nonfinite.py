@@ -146,3 +146,52 @@ def test_orjson_reads_an_integer_past_64_bits_as_a_float(with_orjson):
     out = with_orjson._json_loads('{"v": 18446744073709551617}')
     assert out == {"v": 1.8446744073709552e19}
     assert type(out["v"]) is float
+
+
+# --- _save_manifest writes null too (it does not go through _json_dumps) ----------
+
+@pytest.mark.parametrize("install", ["no_orjson", "with_orjson"])
+def test_save_manifest_writes_null_for_a_non_finite_value(request, tmp_path, monkeypatch, install):
+    mod = request.getfixturevalue(install)
+    monkeypatch.setattr(mod, "_now", lambda: "2026-12-18T00:00:00+00:00")
+    (tmp_path / "inv1").mkdir()
+    manifest = {"id": "inv1", "metadata": {"x": NAN, "y": [INF, 0.5]}}
+    mod._save_manifest(manifest)
+    assert (tmp_path / "inv1" / "manifest.json").read_text(encoding="utf-8") == (
+        '{\n  "id": "inv1",\n  "metadata": {\n    "x": null,\n    "y": [\n      null,\n'
+        '      0.5\n    ]\n  },\n  "updated_at": "2026-12-18T00:00:00+00:00"\n}')
+    expected = {"id": "inv1", "metadata": {"x": None, "y": [None, 0.5]},
+                "updated_at": "2026-12-18T00:00:00+00:00", "owner": "", "acl": []}
+    assert mod._load_manifest("inv1") == expected        # from the write-through cache
+    assert mod._load_manifest_fresh("inv1") == expected  # from disk
+
+
+@pytest.mark.parametrize("install", ["no_orjson", "with_orjson"])
+def test_save_manifest_writes_finite_values_unchanged(request, tmp_path, monkeypatch, install):
+    """Twin: finite values, and the same indented layout."""
+    mod = request.getfixturevalue(install)
+    monkeypatch.setattr(mod, "_now", lambda: "2026-12-18T00:00:00+00:00")
+    (tmp_path / "inv1").mkdir()
+    mod._save_manifest({"id": "inv1", "metadata": {"x": 1.5, "s": "NaN"}})
+    assert (tmp_path / "inv1" / "manifest.json").read_text(encoding="utf-8") == (
+        '{\n  "id": "inv1",\n  "metadata": {\n    "x": 1.5,\n    "s": "NaN"\n  },\n'
+        '  "updated_at": "2026-12-18T00:00:00+00:00"\n}')
+    assert mod._load_manifest_fresh("inv1") == {
+        "id": "inv1", "metadata": {"x": 1.5, "s": "NaN"},
+        "updated_at": "2026-12-18T00:00:00+00:00", "owner": "", "acl": []}
+
+
+def test_a_circular_manifest_still_raises(no_orjson, tmp_path):
+    """Only non-finite floats are nulled; any other dumps error still surfaces."""
+    (tmp_path / "inv1").mkdir()
+    loop = {"id": "inv1"}
+    loop["self"] = loop
+    with pytest.raises(ValueError, match="Circular reference detected"):
+        no_orjson._save_manifest(loop)
+
+
+def test_fallback_dumps_a_circular_row_still_raises(no_orjson):
+    loop = {"id": "a"}
+    loop["self"] = loop
+    with pytest.raises(ValueError, match="Circular reference detected"):
+        no_orjson._json_dumps(loop)

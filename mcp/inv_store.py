@@ -126,6 +126,18 @@ def _finite_or_none(obj):
     return obj
 
 
+def _dumps_finite(obj, **kw) -> str:
+    """json.dumps that writes non-finite floats as null, as orjson does. The
+    plain dump runs first; only one that hits a non-finite float pays for the
+    _finite_or_none copy. Any other error (a circular reference, say) raises."""
+    try:
+        return json.dumps(obj, allow_nan=False, **kw)
+    except ValueError as e:
+        if "Out of range float values" not in str(e):
+            raise
+    return json.dumps(_finite_or_none(obj), allow_nan=False, **kw)
+
+
 def _strict_json_loads(text):
     """Stdlib parse with orjson's accept/reject set, used when orjson is absent.
 
@@ -157,8 +169,7 @@ except ImportError:
     def _json_dumps(obj) -> str:  # type: ignore[misc]
         # orjson writes non-finite floats as null; json.dumps would write NaN,
         # which _strict_json_loads (and orjson) then reject as a corrupt row.
-        return _escape_splitlines(json.dumps(_finite_or_none(obj), ensure_ascii=False,
-                                             allow_nan=False))
+        return _escape_splitlines(_dumps_finite(obj, ensure_ascii=False))
 
 import caller_identity
 
@@ -403,7 +414,9 @@ def _atomic_write_text(path: Path, data: str) -> None:
 def _save_manifest(manifest: dict) -> None:
     manifest["updated_at"] = _now()
     p = _inv_dir(manifest["id"]) / "manifest.json"
-    data = json.dumps(manifest, indent=2)
+    # Not _json_dumps (the file is indented), but the same rule on both installs:
+    # a non-finite float is written as null, never NaN, so it reads back.
+    data = _dumps_finite(manifest, indent=2)
     _atomic_write_text(p, data)
     if len(_manifest_cache) >= _MANIFEST_CACHE_MAXSIZE:
         _manifest_cache.pop(next(iter(_manifest_cache)))
