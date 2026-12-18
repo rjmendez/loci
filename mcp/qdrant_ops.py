@@ -13,6 +13,7 @@ from __future__ import annotations
 import collections
 import logging
 import os
+import re
 import socket
 import threading
 import time
@@ -674,26 +675,29 @@ def _embed_uncached(text: str) -> list[float] | None:
     return _embed(text, use_cache=False)
 
 
+# 32 hex digits, or 8-4-4-4-12 bare, braced or as a urn. `uuid.UUID` is looser: it
+# drops every hyphen (and "urn:"/"uuid:" anywhere) before parsing, so it takes
+# "12345678-1234-1234-1234-1234-56789abc", which Qdrant rejects.
+_UUID_HYPHENATED = r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}"
+_POINT_ID_UUID_RE = re.compile(
+    rf"[0-9a-fA-F]{{32}}|{_UUID_HYPHENATED}|\{{{_UUID_HYPHENATED}\}}|urn:uuid:{_UUID_HYPHENATED}")
+
+
 def _valid_point_id(point_id) -> bool:
     """True if Qdrant takes ``point_id`` as a point id: an int in [0, 2**64) or a UUID.
 
-    A str must be a UUID (hyphenated, simple, braced or urn form): ``_qdrant_upsert``
-    sends str ids, and Qdrant rejects a digit string such as "123" as a point id.
-    Anything else is rejected on upsert, so a finding carrying such an id can never
-    be indexed under it.
+    A str must be a UUID in a form Qdrant parses (simple, hyphenated 8-4-4-4-12,
+    braced or urn): ``_qdrant_upsert`` sends str ids, and Qdrant rejects a digit
+    string such as "123" as a point id. Anything else is rejected on upsert, so a
+    finding carrying such an id can never be indexed under it.
     """
-    import uuid
     if isinstance(point_id, bool):
         return False
     if isinstance(point_id, int):
         return 0 <= point_id < 2**64
     if not isinstance(point_id, str):
         return False
-    try:
-        uuid.UUID(point_id)
-    except ValueError:
-        return False
-    return True
+    return _POINT_ID_UUID_RE.fullmatch(point_id) is not None
 
 
 def _qdrant_upsert(point_id: str, text: str, payload: dict) -> bool:

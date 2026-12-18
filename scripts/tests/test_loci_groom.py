@@ -1289,3 +1289,105 @@ def test_index_sees_a_same_size_rewrite_within_one_timestamp_tick(monkeypatch, t
     assert upserts == ["stays-warm"]
     assert index.points == {"stays-warm"}
     assert (report["applied"], report["skipped_now_cold"], report["failed"]) == (1, 1, 0)
+
+
+# --- delta review of #568: bounded settle waits ---------------------------------
+
+_TICK_NS = 100  # NTFS keeps mtimes in 100 ns ticks; the fake clock ticks the same way
+
+
+class _FakeClock:
+    """groom's `time`: sleep advances `now` (rounded up to a tick) and records the ns asked for.
+
+    `on_sleep(now)` runs after each advance, so a test can play a writer.
+    """
+
+    def __init__(self, start_ns, on_sleep=None):
+        self.now = start_ns
+        self.sleeps = []
+        self._on_sleep = on_sleep
+
+    def time_ns(self):
+        return self.now
+
+    def sleep(self, s):
+        ns = round(s * 1e9)
+        self.sleeps.append(ns)
+        self.now += -(-ns // _TICK_NS) * _TICK_NS
+        if self._on_sleep is not None:
+            self._on_sleep(self.now)
+
+
+def _clock_start():
+    import time as _time
+    return _time.time_ns() // 1_000_000_000 * 1_000_000_000
+
+
+def _set_mtime(path, ns):
+    os.utime(path, ns=(ns, ns))
+
+
+def _settle_fixture(monkeypatch, tmp_path, mtime_offset_ns):
+    root = _corpus(tmp_path, {"inv": [{"id": "w0", "text": "warm", "tier": "warm"}]})
+    monkeypatch.setattr(groom, "MEMORY_DIR", root)
+    clock = _FakeClock(_clock_start())
+    _set_mtime(root / "inv" / "findings.jsonl", clock.now + mtime_offset_ns)
+    monkeypatch.setattr(groom, "time", clock)
+    index = _Index([])
+    upserts = []
+    _index_ops(monkeypatch, index,
+               lambda pid, text, payload: upserts.append(pid) or index.points.add(pid) or True)
+    return clock, upserts
+
+
+def test_index_does_not_wait_on_a_log_whose_mtime_is_in_the_future(monkeypatch, tmp_path):
+    # Reproduced in review: an mtime 1 h ahead made the pass sleep 3602 s. Waiting
+    # cannot take such a log out of the racy window, so the pass does not wait.
+    clock, upserts = _settle_fixture(monkeypatch, tmp_path, 3600 * 1_000_000_000)
+    report = groom.pass_index(apply=True)
+    assert clock.sleeps == []
+    assert upserts == ["w0"]
+    assert (report["applied"], report["failed"], report["status"]) == (1, 0, "ok")
+
+
+def test_index_waits_a_recent_past_log_out_of_the_racy_window(monkeypatch, tmp_path):
+    # Twin of the future-mtime test: written 0.5 s before the clock, the log is
+    # waited out once, exactly to the end of the 2 s window (+1 ns, the boundary
+    # `_get` still counts as racy).
+    clock, upserts = _settle_fixture(monkeypatch, tmp_path, -500_000_000)
+    report = groom.pass_index(apply=True)
+    assert clock.sleeps == [1_500_000_001]
+    assert upserts == ["w0"]
+    assert (report["applied"], report["failed"], report["status"]) == (1, 0, "ok")
+
+
+def test_index_settles_a_constantly_written_investigation_once_per_pass(monkeypatch, tmp_path):
+    # Reproduced in review: 20 findings in one hot investigation slept 240 s
+    # (3 rounds x ~2 s, twice per finding). Each investigation gets one settle per
+    # pass; after that its racy re-parse is accepted under the lock. Two hot
+    # investigations pin "per investigation", not "per pass": 2 x 3 rounds.
+    # The total is exact, so an unbounded loop fails here instead of hanging.
+    root = _corpus(tmp_path, {
+        "hot-a": [{"id": f"a{i}", "text": f"a {i}", "tier": "warm"} for i in range(4)],
+        "hot-b": [{"id": f"b{i}", "text": f"b {i}", "tier": "warm"} for i in range(4)],
+    })
+    monkeypatch.setattr(groom, "MEMORY_DIR", root)
+    logs = [root / inv / "findings.jsonl" for inv in ("hot-a", "hot-b")]
+
+    def writer(now):  # both logs are written again at every moment the pass looks
+        for log in logs:
+            _set_mtime(log, now)
+
+    clock = _FakeClock(_clock_start(), on_sleep=writer)
+    writer(clock.now)
+    monkeypatch.setattr(groom, "time", clock)
+    index = _Index([])
+    upserts = []
+    _index_ops(monkeypatch, index,
+               lambda pid, text, payload: upserts.append(pid) or index.points.add(pid) or True)
+    report = groom.pass_index(apply=True)
+
+    assert clock.sleeps == [2_000_000_001] * 6
+    assert sum(clock.sleeps) == 12_000_000_006
+    assert sorted(upserts) == ["a0", "a1", "a2", "a3", "b0", "b1", "b2", "b3"]
+    assert (report["applied"], report["failed"], report["status"]) == (8, 0, "ok")

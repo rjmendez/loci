@@ -333,6 +333,7 @@ def test_the_unindexable_list_is_capped_but_the_count_is_not(live_like, monkeypa
     "{00000000-0000-4000-8000-000000000001}",
     "urn:uuid:00000000-0000-4000-8000-000000000001",
     "00000000000040008000000000000001",
+    "12345678-1234-1234-1234-123456789abc",  # twin of the misplaced-hyphen reject below
     0,
     2**64 - 1,
 ])
@@ -346,6 +347,11 @@ def test_valid_point_id_accepts_what_qdrant_takes(pid):
     "\u00b2",         # superscript two passes str.isdigit()
     "browser-analysis-icepick-20261029",
     "",
+    # uuid.UUID drops every hyphen before parsing; Qdrant wants 8-4-4-4-12 or 32 hex.
+    "12345678-1234-1234-1234-1234-56789abc",
+    "1234567812341234-1234-123456789abc",
+    "{12345678123412341234123456789abc}",
+    "uuid:12345678-1234-1234-1234-123456789abc",
     -1,
     2**64,
     True,

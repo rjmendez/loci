@@ -333,13 +333,16 @@ class _StateCache:
     def pending_ns(self, inv_dir: Path) -> int:
         """Nanoseconds until this investigation's cached logs leave the racy window; 0 if settled.
 
+        Never more than `_RACY_WINDOW_NS` + 1. A log whose mtime is ahead of the
+        clock is not waitable: it stays racy (re-parsed on every lookup) until the
+        clock passes it, which waiting here would not usefully bring about.
         Reads only the cache, so it costs no stat and no parse.
         """
         now_ns = time.time_ns()
         out = 0
         for name in ("findings.jsonl", "retractions.jsonl"):
             hit = self._files.get(inv_dir / name)
-            if hit is not None and hit[2] and hit[0] is not None:
+            if hit is not None and hit[2] and hit[0] is not None and hit[0][1] <= now_ns:
                 # +1: `_get` counts mtime == now - window as still racy.
                 out = max(out, hit[0][1] + _RACY_WINDOW_NS - now_ns + 1)
         return out
@@ -382,22 +385,29 @@ _MAX_DEFERS = 3
 _SETTLE_ROUNDS = 3
 
 
-def _settle(cache: "_StateCache", inv_dir: Path) -> None:
+def _settle(cache: "_StateCache", inv_dir: Path, waited: set) -> None:
     """Refresh the investigation's logs unlocked until they are out of the racy window.
 
     A racy log is re-parsed on every lookup, including the one under the lock, and
     store calls give up on that lock after 1.5 s. Waiting the window out here keeps
     the locked lookup to two stats; only a write landing between this refresh and
-    the lock costs a parse under it (one per changed log). Bounded: a log written
-    continuously stops being waited for after `_SETTLE_ROUNDS`.
+    the lock costs a parse under it (one per changed log).
+
+    Bounded per pass: an investigation in `waited` (the pass's set) has had its
+    wait, so it is only refreshed and a racy re-parse under the lock is accepted.
+    Otherwise it waits at most `_SETTLE_ROUNDS` rounds of at most the window each,
+    and is added to `waited` once it sleeps. A log written continuously therefore
+    costs one bounded wait per investigation per pass, not one per finding.
     """
-    for _ in range(_SETTLE_ROUNDS):
-        cache.findings(inv_dir)
-        cache.retractions(inv_dir)
-        wait = cache.pending_ns(inv_dir)
-        if wait <= 0:
-            return
-        time.sleep(wait / 1e9)
+    if inv_dir not in waited:
+        for _ in range(_SETTLE_ROUNDS):
+            cache.findings(inv_dir)
+            cache.retractions(inv_dir)
+            wait = cache.pending_ns(inv_dir)
+            if wait <= 0:
+                return
+            waited.add(inv_dir)
+            time.sleep(wait / 1e9)
     cache.findings(inv_dir)
     cache.retractions(inv_dir)
 
@@ -538,8 +548,10 @@ def pass_index(apply: bool = False, limit: Optional[int] = None, **_) -> dict:
     report["rolled_back_now_gone"] = 0
     report["flagged_now_retracted"] = 0
 
+    waited: set = set()  # investigations that have had their settle wait this pass
+
     def check(inv_dir, fid):
-        _settle(cache, inv_dir)            # any re-parse happens here, unlocked
+        _settle(cache, inv_dir, waited)            # any re-parse happens here, unlocked
         with _investigation_lock(inv_dir):
             # Two stats when nothing changed since the line above.
             return cache.state(inv_dir, fid)
@@ -578,7 +590,7 @@ def pass_index(apply: bool = False, limit: Optional[int] = None, **_) -> dict:
             report["failed"] += 1
             continue
         try:
-            _settle(cache, inv_dir)
+            _settle(cache, inv_dir, waited)
             with _investigation_lock(inv_dir):
                 state, _row, ts = cache.state(inv_dir, fid)
                 if state == "retracted":
