@@ -127,7 +127,7 @@ def test_direct_python_call_is_not_a_dispatch(mem):
 
 def test_audit_log_is_not_receipted_twice(mem):
     _dispatch("audit_log", {"tool_name": "nmap", "inputs_json": "{}", "output": "22/tcp open"})
-    assert [(e["tool"], e.get("source")) for e in _global_entries(mem)] == [("nmap", None)]
+    assert [(e["tool"], e.get("source")) for e in _global_entries(mem)] == [("nmap", "audit_log")]
 
 
 def test_error_result_is_reported_as_error(mem, monkeypatch):
@@ -450,3 +450,68 @@ def test_counterfactual_replay_reads_traces_past_dispatch_receipts(mem):
     assert out["simulated"] == 1
     assert out["skipped_missing_trace"] == 0
     assert out["results"][0]["query"] == QUERY
+
+
+# ---- review fixes (#567): only allowlisted sources are evidence -----------------------------------------------------
+
+def test_route_trace_is_refused_as_tool_verified(mem, inv):
+    """memory_route's trace sample is Loci's own routing decision (deterministic_derived), not an observation."""
+    server.memory_route(query=QUERY, top_k=3)
+    [entry] = _route_traces(mem)
+    tier, err = server._resolve_write_provenance(inv, "tool_verified", None, {"receipt_ids": [entry["receipt_id"]]})
+    assert tier is None
+    assert json.loads(err)["error"] == f"receipt_ids name no recorded audit receipt: ['{entry['receipt_id']}']"
+
+
+def test_hand_audit_log_receipt_is_the_accepted_twin_of_a_route_trace(mem, inv):
+    """Same fixture, same reader: the hand audit_log row (now tagged source=audit_log) is accepted."""
+    server.memory_route(query=QUERY, top_k=3)
+    out = json.loads(server.audit_log(tool_name="nmap", inputs_json="{}", output="22/tcp open"))
+    [hand] = [e for e in _global_entries(mem) if e["receipt_id"] == out["receipt_id"]]
+    assert hand["source"] == "audit_log"
+    assert server._resolve_write_provenance(inv, "tool_verified", None,
+                                            {"receipt_ids": [out["receipt_id"]]}) == ("tool_verified", None)
+
+
+@pytest.mark.parametrize("entry,expected", [
+    ({"receipt_id": "r", "tool": "nmap", "source": "audit_log"}, True),
+    ({"receipt_id": "r", "tool": "nmap"}, True),                                   # legacy hand row, no source
+    ({"receipt_id": "r", "tool": "memory_health", "source": "tool_dispatch", "status": "ok"}, True),
+    ({"receipt_id": "r", "tool": "memory_route", "source": "route_trace_sampler"}, False),
+    ({"receipt_id": "r", "tool": "nmap", "source": "some_other_writer"}, False),
+    ({"receipt_id": "r", "tool": "memory_route", "source": "tool_dispatch", "status": "ok"}, False),
+    ("not a dict", False),
+])
+def test_is_evidence_receipt_allowlists_sources(entry, expected):
+    assert tool_audit.is_evidence_receipt(entry) is expected
+
+
+# ---- review fixes (#567): more secret shapes, no over-redaction --------------------------------------------------
+
+@pytest.mark.parametrize("secret,expected", [
+    ('{"api_key": "abcd1234efgh5678"}', '{"api_key": "<redacted>"}'),
+    ('{"token":"abcd1234efgh5678"}', '{"token":"<redacted>"}'),
+    ("{'client_secret': 'abcd1234efgh5678'}", "{'client_secret': '<redacted>'}"),
+    ('{"db_password": 12345678}', '{"db_password": "<redacted>"}'),
+    ("hf_AbCdEfGhIjKlMnOpQrStUvWxYz01234567", "<redacted>"),
+    ("xoxb-123456789012-abcdefABCDEF", "<redacted>"),
+    ("https://alice:s3cretpw@git.example.com/repo.git", "https://<redacted>@git.example.com/repo.git"),
+    ("Authorization: Basic dXNlcjpwYXNzd29yZA==", "Authorization: <redacted>"),
+    ('{"Authorization": "Basic dXNlcjpwYXNzd29yZA=="}', '{"Authorization": "<redacted>"}'),
+])
+def test_more_secret_shapes_are_scrubbed(secret, expected):
+    assert tool_audit.scrub(f"see {secret} here") == f"see {expected} here"
+    assert tool_audit.query_text({"query": f"see {secret} here"}) == f"see {expected} here"
+
+
+@pytest.mark.parametrize("text", [
+    "monkey: banana",
+    '{"monkey": "banana"}',
+    '{"api_version": "2024-01-01", "max_tokens": 320}',
+    "keyboard: qwerty; primary key: id",
+    "hf_model is a column; xoxo-hugs",
+    "https://git.example.com/repo.git and alice@example.com",
+    "Basic authorization setup guide; Authorization required",
+])
+def test_plain_twins_of_the_new_secret_shapes_are_not_scrubbed(text):
+    assert tool_audit.scrub(text) == text

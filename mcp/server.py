@@ -6445,6 +6445,8 @@ def audit_log(
         "receipt_id": receipt_id,
         "created_at_ts": int(datetime.now(timezone.utc).timestamp()),
         "tool": tool_name,
+        # Hand receipts are the only non-dispatch source tool_audit.is_evidence_receipt admits.
+        "source": tool_audit.HAND_SOURCE,
         "investigation_id": investigation_id,
         "inputs": inputs_json,
         "output": output,

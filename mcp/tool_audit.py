@@ -25,7 +25,8 @@ output's length and sha256, and a short scrubbed output preview -- none for tool
 that return stored corpus text or model output (NO_PREVIEW_TOOLS).
 
 Dispatch receipts are a log of what ran, not evidence. :func:`is_evidence_receipt`
-admits one only for a tool that observes something outside Loci's own memory
+admits hand audit_log receipts, refuses route traces and any other internal source, and admits a dispatch receipt
+only for a tool that observes something outside Loci's own memory
 (EVIDENCE_TOOLS) and only when it succeeded; a receipt for investigation_store or
 pre_answer_check must never support the claim it stored or checked.
 """
@@ -47,6 +48,8 @@ from typing import Any, Callable, Optional
 _LOG = logging.getLogger("loci-mcp.tool_audit")
 
 SOURCE = "tool_dispatch"
+#: The source audit_log stamps on the receipts an agent writes by hand.
+HAND_SOURCE = "audit_log"
 #: Tools that are never receipted by the hook: audit_log writes its own receipt.
 EXCLUDED_TOOLS = frozenset({"audit_log"})
 #: Dispatch receipts that may stand as evidence: tools that observe state outside
@@ -69,6 +72,17 @@ QUEUE_MAX = 1000
 _QUERY_KEYS = ("query", "question", "claim", "claims", "text", "prompt", "content", "title")
 _SECRET_KEY_RE = re.compile(
     r"(?i)(secret|token|passw|api[_-]?key|credential|authorization|bearer|private[_-]?key|cookie|session[_-]?key)")
+# Secret-named keys in "key: value" / "key=value" / JSON text. The name is anchored: a whole word that is one of the
+# secret words, optionally after prefix segments joined by _ or - (OPENAI_API_KEY, client_secret, db-password), or
+# any name ending in a _key / -key segment. "monkey: banana" and "primary key: id" are not secrets.
+_SECRET_NAME = (r"(?:(?:[a-z0-9]+[_-])*(?:token|secret|passw(?:or)?d|pwd|api[_-]?key)"
+                r"|(?:[a-z0-9]+[_-])+key)")
+_SECRET_PAIR_RE = re.compile(
+    r"(?i)(?P<q>[\"']?)\b(?P<name>" + _SECRET_NAME + r")(?P=q)(?P<sep>\s*[=:]\s*)"
+    r"(?P<value>\"(?:[^\"\\]|\\.)*\"|'[^']*'|[^\s,;}]+)")
+_AUTH_HEADER_RE = re.compile(
+    r"(?i)(?P<q>[\"']?)\b(?P<name>authorization)(?P=q)(?P<sep>\s*[=:]\s*)"
+    r"(?P<value>\"[^\"]*\"|'[^']*'|(?:basic|bearer|digest|token|negotiate)\s+[^\s,;}\"']+|[^\s,;}\"']+)")
 _SECRET_VALUE_RES = (
     re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|\Z)", re.S),
     re.compile(r"\bBearer\s+[A-Za-z0-9._~+/=-]{8,}"),
@@ -76,8 +90,11 @@ _SECRET_VALUE_RES = (
     re.compile(r"\bsk-[A-Za-z0-9_-]{8,}"),
     re.compile(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b"),
     re.compile(r"\bgh[pousr]_[A-Za-z0-9]{20,}"),
-    re.compile(r"(?i)\b([A-Z0-9_]*(?:KEY|TOKEN|SECRET|PASSWORD|PASSWD))\s*[=:]\s*(\"[^\"]*\"|'[^']*'|\S+)"),
+    re.compile(r"\bhf_[A-Za-z0-9]{30,}"),                       # Hugging Face token
+    re.compile(r"\bxox[abposr]-[A-Za-z0-9-]{10,}"),             # Slack token
 )
+# user:password@ in a URL: the scheme and host stay, the credentials go.
+_URL_USERINFO_RE = re.compile(r"(?i)\b([a-z][a-z0-9+.-]*://)[^\s/@:]+:[^\s/@]+@")
 REDACTED = "<redacted>"
 
 
@@ -85,11 +102,29 @@ def enabled() -> bool:
     return os.environ.get("LOCI_TOOL_AUDIT", "1").strip().lower() not in ("0", "false", "no", "off")
 
 
+def _pair_repl(m: "re.Match") -> str:
+    """A quoted key keeps its quoting (JSON stays JSON); a bare key is written NAME=<redacted>."""
+    q = m.group("q")
+    if not q:
+        return f"{m.group('name')}={REDACTED}"
+    vq = m.group("value")[0] if m.group("value")[0] in "\"'" else q
+    return f"{q}{m.group('name')}{q}{m.group('sep')}{vq}{REDACTED}{vq}"
+
+
+def _auth_repl(m: "re.Match") -> str:
+    q = m.group("q")
+    vq = m.group("value")[0] if m.group("value")[0] in "\"'" else ""
+    return f"{q}{m.group('name')}{q}{m.group('sep')}{vq}{REDACTED}{vq}"
+
+
 def scrub(text: str) -> str:
     """``text`` with secret-shaped values replaced by <redacted>."""
-    for rx in _SECRET_VALUE_RES[:-1]:
+    text = _SECRET_VALUE_RES[0].sub(REDACTED, text)
+    text = _URL_USERINFO_RE.sub(lambda m: f"{m.group(1)}{REDACTED}@", text)
+    text = _AUTH_HEADER_RE.sub(_auth_repl, text)
+    for rx in _SECRET_VALUE_RES[1:]:
         text = rx.sub(REDACTED, text)
-    return _SECRET_VALUE_RES[-1].sub(lambda m: f"{m.group(1)}={REDACTED}", text)
+    return _SECRET_PAIR_RE.sub(_pair_repl, text)
 
 
 def _truncate(value: str, limit: int) -> str:
@@ -163,16 +198,22 @@ def _status(result_text: str, exc: Optional[BaseException]) -> tuple[str, Option
 
 
 def is_evidence_receipt(entry: Any) -> bool:
-    """Whether an audit entry may stand as evidence for a claim.
+    """Whether an audit entry may stand as evidence for a claim. An allowlist by source:
 
-    Hand-written audit_log receipts and other writers' entries: yes. A dispatch
-    receipt: only for an EVIDENCE_TOOLS tool whose run succeeded.
+    * a hand-written audit_log receipt (source HAND_SOURCE, or no source at all: rows written before the tag
+      existed, and the memcheck hook's rows) -- yes;
+    * a dispatch receipt -- only for an EVIDENCE_TOOLS tool whose run succeeded;
+    * anything else -- no. That includes memory_route's route_trace_sampler rows (Loci's own routing decision) and
+      any other internal writer: a new source is not evidence until it is added here.
     """
     if not isinstance(entry, dict):
         return False
-    if entry.get("source") != SOURCE:
+    source = entry.get("source")
+    if source is None or source == HAND_SOURCE:
         return True
-    return entry.get("tool") in EVIDENCE_TOOLS and entry.get("status") == "ok"
+    if source == SOURCE:
+        return entry.get("tool") in EVIDENCE_TOOLS and entry.get("status") == "ok"
+    return False
 
 
 def _caller() -> tuple[str, bool]:
