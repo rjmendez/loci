@@ -13506,8 +13506,8 @@ def policy_adherence_record(
             r_cor=r_cor,
             r_step=r_step,
         )
-        AdherenceStore().record(rec)
-        return json.dumps({"recorded": True, "policy_id": policy_id, "call_id": call_id})
+        recorded = AdherenceStore().record(rec)
+        return json.dumps({"recorded": recorded, "policy_id": policy_id, "call_id": call_id})
     except Exception as exc:
         return json.dumps({"error": str(exc)})
 

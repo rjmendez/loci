@@ -102,8 +102,10 @@ def test_wrapper_zero_rows_is_status_1(home):
     assert out["rows_read"] == 0
     assert out["status"] == 1
     assert out["error"] == "rows_read=0"
-    # the policy itself was evolved (a policy with no rows scores 0.0 and is demoted)
-    assert (out["total"], out["demoted"], out["policies_evolved"]) == (1, 1, 1)
+    # the policy itself was evolved; with no rows it scores 0.0 but is kept: a demotion persists and turns the
+    # policy off for litellm_call, so it needs MIN_STEPS_TO_DEMOTE rows
+    assert (out["total"], out["demoted"], out["policies_evolved"]) == (1, 0, 1)
+    assert out["results"][0]["reason"] == "insufficient_data: 0 steps < 5 needed to demote"
 
 
 def test_wrapper_refuses_more_than_64_policies(home):
@@ -147,7 +149,7 @@ def pool_recorder(monkeypatch):
 def evolve_calls(monkeypatch):
     calls = []
 
-    def evolve_policy(policy_id, backend, store):
+    def evolve_policy(policy_id, backend, store, adherence_dir=None):
         calls.append(policy_id)
         return {"policy_id": policy_id, "action": "keep", "score": 0.5, "suggestions": [], "steps_analyzed": 1}
 

@@ -300,21 +300,23 @@ class TestEvolvePolicy:
         assert reloaded.metadata.source == "drpg-evolved"
         assert reloaded.metadata.version == original_version + 1
 
-    def test_evolve_demote_does_not_modify_policy(self, tmp_path):
+    def test_evolve_demote_persists_status(self, tmp_path):
         backend = PolicyBackend(tmp_path / "policies")
         store = TrajectoryStore(tmp_path / "traj")
         policy = _stored_policy(backend)
         original_version = policy.metadata.version
 
         # Push steps scoring < 0.2: everything zero except r_ovp=-0.5 → per-step = -0.5
-        for _ in range(3):
+        # (5 steps = MIN_STEPS_TO_DEMOTE; fewer are kept, see tests/test_drpg_local_loop.py)
+        for _ in range(5):
             store.push(policy.policy_id, _step(r_ovp=-0.5))
 
-        result = evolve_policy(policy.policy_id, backend, store)
+        result = evolve_policy(policy.policy_id, backend, store, tmp_path / "adherence")
         assert result["action"] == "demote"
 
         reloaded = backend.load(policy.policy_id)
-        assert reloaded.metadata.version == original_version  # unchanged on demote
+        assert reloaded.metadata.version == original_version + 1
+        assert (reloaded.metadata.status, reloaded.metadata.source) == ("demoted", "drpg-demoted")
 
     def test_evolve_returns_suggestions_list(self, tmp_path):
         backend = PolicyBackend(tmp_path / "policies")

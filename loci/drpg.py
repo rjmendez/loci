@@ -1,8 +1,11 @@
 """
 DRPG (Dynamic Retrieval-based Policy Generation) evolution loop.
 
-Reads step-level reward trajectories persisted by eval_hook_stub,
-scores them, and promotes high-quality policies back to Loci memory.
+Reads step-level reward trajectories (TrajectoryStore) plus the production adherence rows that
+litellm_call(policy_id=...) writes (loci.adherence, see ``adherence_steps``), scores them, and persists the
+decision: promote bumps the version and marks the policy active, demote marks it ``status="demoted"``
+so ``loci.policy.effective_constraints_for`` stops applying it.  Run nightly on this machine by
+scripts/policy_evolve_nightly.py.
 
 Architecture:
 - TrajectoryStore: reads/writes JSONL trajectory files per policy_id
@@ -27,10 +30,11 @@ from fractions import Fraction
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Union
 
+from loci.adherence import PRODUCTION_SOURCE, default_adherence_dir, read_records
 from loci.degeneracy import DEGENERATE, HINGE_REWARD, MIN_ARM_N, Verdict
 from loci.jsonl_bounds import MAX_FILE_ROWS, append_bounded, tail_lines
 from loci.policy import (
-    GENE_STEP_MAX, GENES, LEARNED_GENES_FLAG, LEARNED_GENES_KEY, Policy, PolicyBackend, _q, apply_genes,
+    GENE_STEP_MAX, GENES, LEARNED_GENES_FLAG, POLICY_STATUS_ACTIVE, POLICY_STATUS_DEMOTED, LEARNED_GENES_KEY, Policy, PolicyBackend, _q, apply_genes,
     check_genome_step, loci_home, validate_policy_id,
 )
 from loci.mtime_cache import MtimeCache
@@ -40,6 +44,10 @@ logger = logging.getLogger(__name__)
 # evolve_all_policies is serial and bounded: one process, one thread, at most this many
 # policies per call.  A bigger batch is refused, not truncated.
 MAX_POLICIES_PER_CALL = 64
+
+
+# A demotion turns a policy off for its callers, so it needs at least this many scored steps.
+MIN_STEPS_TO_DEMOTE = 5
 
 
 class PolicyLimitError(ValueError):
@@ -324,18 +332,49 @@ class DrpgSuggestionGenerator:
         return suggestions
 
 
+def adherence_steps(policy_id: str, adherence_dir: Optional[Path] = None,
+                    limit: int = MAX_FILE_ROWS) -> List[Dict[str, Any]]:
+    """The production adherence rows of *policy_id* as reward steps, oldest first.
+
+    Only rows litellm_call wrote while the policy was applied (``context.source == "litellm_call"`` and
+    ``context.policy_applied`` true) count: the manual ``policy_adherence_record`` MCP tool has no caller
+    identity and cannot set a context, so it cannot decide promotion (the reason policy_trajectory_push was
+    removed).  Each row becomes ``{"action": "LLM_CALL", "reward": {r_cor, r_step, the rest 0.0}}``; a row whose
+    reward is outside [-1, 1] is skipped, as TrajectoryStore.push would refuse it.
+    """
+    base = Path(adherence_dir) if adherence_dir is not None else default_adherence_dir()
+    steps: List[Dict[str, Any]] = []
+    for rec in read_records(base, policy_id, limit):
+        ctx = rec.context if isinstance(rec.context, dict) else {}
+        if ctx.get("source") != PRODUCTION_SOURCE or ctx.get("policy_applied") is not True:
+            continue
+        reward = {k: 0.0 for k in _REWARD_DIMS}
+        reward["r_cor"], reward["r_step"] = rec.r_cor, rec.r_step
+        try:
+            _check_reward(reward, strict=True, present=True)
+        except ValueError:
+            continue
+        steps.append({"step": len(steps), "action": "LLM_CALL", "policy_id": policy_id, "source": "adherence",
+                      "call_id": rec.call_id, "reward": reward})
+    return steps
+
+
 def evolve_policy(
     policy_id: str,
     backend: PolicyBackend,
     trajectory_store: TrajectoryStore,
+    adherence_dir: Optional[Path] = None,
 ) -> Dict[str, Any]:
     """
     Full DRPG pipeline:
-      1. Read trajectory from store
+      1. Read trajectory from store, plus the production adherence rows (``adherence_steps``;
+         *adherence_dir* defaults to $LOCI_ADHERENCE_DIR or <LOCI_HOME>/adherence)
       2. Score via TrajectoryScorer, weighted by the policy's own reward weights
          (Policy.get_reward_vector_weights: its tier and discovery/refinement phase)
       3. Decide promote/demote/keep via PolicyPromoter
-      4. If promote: update policy metadata and re-store
+      4. Persist: promote bumps the version, sets source "drpg-evolved" and status "active";
+         demote (only with at least MIN_STEPS_TO_DEMOTE steps, else "keep" with a reason) bumps the version,
+         sets source "drpg-demoted" and status "demoted" -- once: an already-demoted policy is not rewritten
       5. Return summary dict
 
     Returns:
@@ -347,7 +386,7 @@ def evolve_policy(
             "steps_analyzed": int,
         }
     """
-    steps = trajectory_store.read(policy_id)
+    steps = trajectory_store.read(policy_id) + adherence_steps(policy_id, adherence_dir)
 
     policy: Optional[Policy] = backend.load(policy_id)
     if policy is None:
@@ -366,12 +405,26 @@ def evolve_policy(
     promoter = PolicyPromoter()
     decision = promoter.decide(score, policy)
     action = decision["action"]
+    extra: Dict[str, Any] = {}
+    if action == "demote" and len(steps) < MIN_STEPS_TO_DEMOTE:
+        action = "keep"
+        extra["reason"] = f"insufficient_data: {len(steps)} steps < {MIN_STEPS_TO_DEMOTE} needed to demote"
 
     if action == "promote":
         policy.metadata.source = "drpg-evolved"
+        policy.metadata.status = POLICY_STATUS_ACTIVE
         policy.metadata.version += 1
         policy.metadata.updated_at = datetime.utcnow().isoformat() + "Z"
         backend.store(policy)
+    elif action == "demote":
+        if policy.metadata.status == POLICY_STATUS_DEMOTED:
+            extra["already_demoted"] = True
+        else:
+            policy.metadata.source = "drpg-demoted"
+            policy.metadata.status = POLICY_STATUS_DEMOTED
+            policy.metadata.version += 1
+            policy.metadata.updated_at = datetime.utcnow().isoformat() + "Z"
+            backend.store(policy)
 
     suggester = DrpgSuggestionGenerator()
     suggestions = suggester.generate(steps, policy)
@@ -382,6 +435,7 @@ def evolve_policy(
         "score": score,
         "suggestions": suggestions,
         "steps_analyzed": len(steps),
+        **extra,
     }
 
 
@@ -391,12 +445,14 @@ def _default_trajectory_store() -> TrajectoryStore:
 
 
 def _evolve_worker(args):
-    """Evolve one policy from a (policy_id, policy_dir, trajectory_dir) tuple; errors become an 'error' result."""
-    policy_id, policy_dir_str, traj_dir_str = args
+    """Evolve one policy from a (policy_id, policy_dir, trajectory_dir[, adherence_dir]) tuple; errors become an
+    'error' result."""
+    policy_id, policy_dir_str, traj_dir_str = args[:3]
+    adherence_dir = Path(args[3]) if len(args) > 3 and args[3] is not None else None
     try:
         backend = PolicyBackend(Path(policy_dir_str))
         store = TrajectoryStore(Path(traj_dir_str))
-        return evolve_policy(policy_id, backend, store)
+        return evolve_policy(policy_id, backend, store, adherence_dir)
     except Exception as e:
         return {
             "policy_id": policy_id,
@@ -412,6 +468,7 @@ async def evolve_all_policies(
     policy_dir: Path,
     trajectory_dir: Path,
     max_workers: int = None,
+    adherence_dir: Optional[Path] = None,
 ) -> List[Dict[str, Any]]:
     """Evolve the given policies one after another, in sorted policy_id order, in this process.
 
@@ -425,7 +482,8 @@ async def evolve_all_policies(
         raise PolicyLimitError(
             f"{len(ids)} policies requested; at most {MAX_POLICIES_PER_CALL} per call"
         )
-    return [_evolve_worker((pid, str(policy_dir), str(trajectory_dir))) for pid in ids]
+    adh = str(adherence_dir) if adherence_dir is not None else None
+    return [_evolve_worker((pid, str(policy_dir), str(trajectory_dir), adh)) for pid in ids]
 
 
 # ===========================================================================

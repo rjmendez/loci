@@ -420,6 +420,7 @@ class PolicyMetadata:
     created_by: str = "loci-system"
     version: int = 1
     source: Optional[str] = None  # e.g., "REA_HERMES_ENHMENT", "DRPG-evolution"
+    status: str = "active"        # "active" | "demoted": DRPG demotion persists here (see effective_constraints_for)
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)
@@ -500,7 +501,8 @@ class Policy:
         The feature is OFF unless ``LOCI_LEARNED_GENES=1`` AND ``learned_genes`` is not registered default-off
         in ``scripts/policy_flags.toml`` (see ``learned_feature_on``).  Off, this returns exactly
         ``get_constraints()``.  On, a limit can only get tighter: never above the tier value, never below 1
-        for a limit the tier allows.  Nothing calls this yet.
+        for a limit the tier allows.  Read through ``effective_constraints_for`` (litellm_call's policy_id path),
+        which returns None for a demoted policy.
         """
         base = self.get_constraints()
         if not learned_feature_on(LEARNED_GENES_FLAG, environ=environ, registry_path=registry_path):
@@ -584,6 +586,18 @@ class Policy:
                 "r_step": -0.1,
                 "r_cor":  1.0,
             }
+
+
+POLICY_STATUS_ACTIVE = "active"
+POLICY_STATUS_DEMOTED = "demoted"
+
+
+def effective_constraints_for(policy: Policy, **kwargs: Any) -> Optional[Dict[str, int]]:
+    """The constraints a caller must apply for *policy*: ``get_effective_constraints(**kwargs)``, or None when
+    DRPG evolution has demoted it (``metadata.status == "demoted"``) and it must not be applied."""
+    if policy.metadata.status == POLICY_STATUS_DEMOTED:
+        return None
+    return policy.get_effective_constraints(**kwargs)
 
 
 @dataclass

@@ -9,18 +9,18 @@ The **DRPG (Dynamic Retrieval-based Policy Generation) loop** closes the reward 
 ## Architecture
 
 ```
-  LiteLLM eval_hook_stub
-         │
-         │ StepFeedback.to_dict()
-         ▼
-  ┌─────────────────┐   push(policy_id, step)
-  │ TrajectoryStore  │◄──────────────────────────── recorder only (not an MCP tool)
-  │  ~/.loci/traj/  │
-  │  {policy_id}.   │
-  │  jsonl          │
-  └────────┬────────┘
-           │ read(policy_id)
-           ▼
+  litellm_call(policy_id=...)                 recorder (record_trajectory_step,
+         │ one adherence row per call          investigation_policy); not an MCP tool
+         ▼                                           │
+  ┌──────────────────────┐                    ┌──────▼──────────┐
+  │ AdherenceStore       │                    │ TrajectoryStore │
+  │ ~/.loci/adherence/   │                    │ ~/.loci/        │
+  │ {policy_id}.jsonl    │                    │ trajectories/   │
+  └────────┬─────────────┘                    └──────┬──────────┘
+           │ adherence_steps(): source=litellm_call, │ read(policy_id)
+           │ policy_applied=true rows only           │
+           └───────────────────┬─────────────────────┘
+                               ▼
   ┌──────────────────┐
   │ TrajectoryScorer │   score = Σ(r_ret - |r_ovp| - |r_bkp| + r_ref - |r_step| + r_cor) / N
   └────────┬─────────┘
@@ -39,9 +39,12 @@ The **DRPG (Dynamic Retrieval-based Policy Generation) loop** closes the reward 
            │
            ▼
   ┌────────────────────┐
-  │   PolicyBackend    │   if promote: bump version, set source="drpg-evolved"
-  │  ~/.loci/policies/ │   re-store policy document
-  └────────────────────┘
+  │   PolicyBackend    │   promote: version+1, source="drpg-evolved", status="active"
+  │  ~/.loci/policies/ │   demote (>= 5 steps): version+1, source="drpg-demoted", status="demoted"
+  └─────────┬──────────┘
+            │ effective_constraints_for(policy): None when demoted
+            ▼
+  litellm_call(policy_id=...) applies the policy's tier and max_context_chars (active only)
 ```
 
 ---
@@ -69,7 +72,27 @@ Each step is appended as a JSONL line to `$LOCI_TRAJECTORY_DIR/{policy_id}.jsonl
 }
 ```
 
-Steps are written by `eval_hook_stub` in `mcp/hooks.py` automatically whenever a LiteLLM call carries `policy_id`, `step`, `action`, and `reward_vector` in its kwargs.
+`eval_hook_stub` (`loci/hooks.py`) can push such a step when it is called with `policy_id`, `step`, `action`
+and `reward_vector`, but nothing in production calls it (it is not registered as a LiteLLM proxy callback).
+The production signal is the adherence row below.
+
+### Adherence rows are steps (the bridge)
+
+`litellm_call(..., policy_id="<id>")` (`mcp/tools/litellm_tools.py`; the parameter is optional and off by
+default) records one adherence row per call in `~/.loci/adherence/{policy_id}.jsonl` with
+`context={"source": "litellm_call", "policy_applied": <bool>, "outcome": ok|empty|error|context_over_limit|tier_forbids_model}`,
+`r_cor` 1.0 when the model returned non-empty content and 0.0 otherwise, and `r_step` -0.01.
+`evolve_policy` reads those rows as steps (`loci.drpg.adherence_steps`): reward `{r_cor, r_step}`, every other
+dimension 0.0. Only rows with `source == "litellm_call"` and `policy_applied == true` count: the manual
+`policy_adherence_record` MCP tool cannot set a context, so (like the removed `policy_trajectory_push`) it
+cannot decide promotion. Rows recorded while a policy is demoted are not applied rows and do not count.
+
+Evolution reads adherence instead of `AdherenceStore.record` also writing a trajectory row: one write per
+call (no second file to fall out of step), existing adherence history counts, and the recorder-only rule for
+`TrajectoryStore` is unchanged.
+
+With only adherence steps, a discovery-phase policy (`discovery_mode: true`, weight `r_cor` 0.5) scores at most
+0.5 and so can never be promoted; a refinement-phase policy (`r_cor` 1.0) can.
 
 There is no MCP tool for pushing steps. `mcp__loci__policy_trajectory_push` was removed: it had no
 caller identity, so any agent could write the reward vector that decides promotion. Only the recorder
@@ -151,7 +174,29 @@ The DRPG loop is the feedback mechanism for EVO-RAG curriculum learning:
 - High overlap (avg `|r_ovp|` > 0.15) → enable dedup filter
 - High refusal rate (>40%) → transition from discovery to refinement phase
 
-Promoted policies (score > 0.7) have their `metadata.source` set to `"drpg-evolved"` and `metadata.version` incremented, making them traceable in Loci memory as curriculum-evolved artifacts.
+Promoted policies (score > 0.7) have their `metadata.source` set to `"drpg-evolved"`, `metadata.status` set to
+`"active"` and `metadata.version` incremented. Demoted policies (score < 0.2, with at least 5 steps; fewer are
+kept with `reason: "insufficient_data: ..."`) get `metadata.status = "demoted"`, `metadata.source = "drpg-demoted"`
+and a version bump, once: demoting an already-demoted policy writes nothing (`already_demoted: true`). A demoted
+policy is not applied by `litellm_call`, so it collects no new applied rows; it comes back by a promotion or when
+the owner re-stores it with `policy_store`.
+
+---
+
+## Nightly run (local, this machine)
+
+The GitHub workflow `policy-evolve.yml` was removed: it ran on a fresh runner against empty `/tmp` dirs and
+exited 0 on any import error. `scripts/policy_evolve_nightly.py` runs here, against `~/.loci` (or
+`--loci-home`), evolves every policy with trajectory or adherence rows, appends one JSON summary line to
+`~/.loci/logs/policy_evolve_nightly.jsonl` (`status` ok / no_data / error, counts, per-policy results) and
+exits 1 on any per-policy error or crash.
+
+Register it as a Windows scheduled task (owner's step; not registered by the code):
+
+```
+schtasks /Create /TN "Loci-PolicyEvolve" /SC DAILY /ST 03:17 ^
+  /TR "conhost.exe --headless cmd.exe /c <python.exe> <loci checkout>\scripts\policy_evolve_nightly.py >> %USERPROFILE%\.loci\logs\policy_evolve_nightly.run.log 2>&1"
+```
 
 ---
 
