@@ -80,7 +80,8 @@ The production signal is the adherence row below.
 
 `litellm_call(..., policy_id="<id>")` (`mcp/tools/litellm_tools.py`; the parameter is optional and off by
 default) records one adherence row per call in `~/.loci/adherence/{policy_id}.jsonl` with
-`context={"source": "litellm_call", "policy_applied": <bool>, "probation": <bool>, "outcome": ...}` and
+`context={"source": "litellm_call", "policy_applied": <bool>, "probation": <bool>, "outcome": ...,
+"caller": <id>, "caller_bound": <bool>}` and
 `r_step` -0.01. `r_cor` is a deterministic grade of the call:
 
 | outcome | r_cor | when |
@@ -99,9 +100,12 @@ default) records one adherence row per call in `~/.loci/adherence/{policy_id}.js
 `refused_calls` in the evolve result and `refused_count` in the adherence report, and never become steps: the model
 never ran, and a caller that keeps breaking a policy must not be able to demote it (and switch it off) for everyone.
 Likewise `error`, `context_window_exceeded` and `caller_max_tokens` (`UNGRADED_OUTCOMES`) are counted as
-`ungraded_calls` / `ungraded_count` and never become steps: none says anything the caller could not have caused,
-and a proxy outage would otherwise demote every policy at once. At or above the floor, truncated, empty and
-invalid-JSON answers stay graded 0.0.
+`ungraded_calls` / `ungraded_count` and never become steps: each is either outside the policy's control (a proxy
+outage would otherwise demote every policy at once) or a direct result of a caller parameter. At or above the floor,
+truncated, empty and invalid-JSON answers stay graded 0.0, **but they are caller-caused too**: a prompt such as
+"reply with nothing", "write 10,000 words" under `max_tokens=256`, or "answer in prose" with `response_format`
+JSON produces them on demand. That is why a graded outcome counts only when the policy's owner made the call (next
+section), never because the outcome itself is the policy's fault.
 
 **Context-window rejections are never graded.** Whether a context fits the model's window is up to the caller, not
 the policy: the caller picks the model within the tier (a smaller window), the number of messages, keys other than
@@ -116,14 +120,41 @@ model window?", would need each model's context window. Loci has none: `TIER_MOD
 which provider model a tier alias such as `medium-tier` reaches, so LiteLLM's own `model_cost` table cannot be keyed
 from here. Until a window per tier alias is configured, neither `policy_store` nor `evolve_policy` checks it.
 
-Each governed row also records `context.caller`: the transport-bound agent id, else `HERMES_AGENT_ID`, else
-`"unknown"` (`caller_identity.caller_id`, the order the audit receipts use). `"unknown"` owns nothing: a call
-recorded with it cannot be labelled (any other unidentified caller would share it).
+### Owner-only grading
+
+Each governed row records `context.caller` and `context.caller_bound` (`caller_identity.caller_binding`): the
+transport-bound agent id with `caller_bound: true`, else `HERMES_AGENT_ID` (or `"unknown"`) with
+`caller_bound: false`. Only the transport binding is authenticated: a per-agent bearer token
+(`LOCI_MCP_AGENT_TOKENS[_FILE]`, streamable-http/SSE) or an A2A session token. `HERMES_AGENT_ID` is whatever the
+server process was started with, so on stdio, with the shared `LOCI_MCP_TOKEN`, or on loopback with no token every
+caller is unbound.
+
+A policy's owners are `metadata.owners`. `policy_store` sets them to the transport-bound caller plus any
+`owners=[...]` it lists; only a bound caller may list owners (an unbound caller that tries is refused and nothing is
+stored), and an unbound caller's policy has no owners.
+
+`evolve_policy` grades an applied row (probation rows included) only when `caller_bound` is true and `caller` is one
+of the owners. Every other applied row (unbound, `"unknown"`, or a bound caller that does not own the policy) keeps
+its outcome but is counted as `unowned_caller_calls` (`unowned_caller_count` in `policy_adherence_report`) and
+never becomes a step, so it can neither demote nor re-promote the policy. Counting distinct callers instead was
+rejected: identities are free to mint.
+
+**Policies without owners grade nothing.** A policy stored before owners existed (or by an unbound caller) is never
+graded from adherence; evolution reports `no_owner: true`, and when it read governed calls,
+`reason: "no_owner: ..."`. No owner is invented for it. To give one an owner: re-create it with `policy_store` from
+a token-bound caller (a new `policy_id`), or, as the operator, add `"owners": ["<agent id>"]` under `metadata` in
+`~/.loci/policies/<policy_id>.json` (the agent id is the name its token maps to in `LOCI_MCP_AGENT_TOKENS`); there
+is no MCP tool that changes the owners of an existing policy.
+
+**Promote does not rewrite an active policy.** Promoting an already-active policy writes nothing and reports
+`already_active: true`; only re-promotion of a demoted policy bumps the version.
 
 **Outcome labels.** The result's `policy.call_id` names the row. `policy_adherence_record(policy_id, call_id=<that id>, r_cor=...)`
-from the **same caller** writes a label to `adherence/labels/{policy_id}.jsonl`: its r_cor (0..1; the latest wins)
-replaces that governed row's r_cor in evolution, so a later judge or merge signal can correct the grade. Another
-caller's label is refused (`caller mismatch`), and a label line whose caller is not the row's is ignored on read.
+from the **same caller**, when that caller is transport-bound and an owner of the policy, writes a label to `adherence/labels/{policy_id}.jsonl`: its r_cor (0..1; the latest wins)
+replaces that governed row's r_cor in evolution, so a later judge or merge signal can correct the grade. An unbound
+caller is refused with `status: "unbound_caller"`, a bound caller that is not an owner with `status: "not_owner"`,
+another caller's call with `caller mismatch`; a label line whose caller is not the row's (or no longer an owner) is
+ignored on read.
 A label for a governed call that has rotated out of the live file returns `status: "rotated_out"` and writes nothing.
 Any other `policy_adherence_record` row goes to `adherence/manual/{policy_id}.jsonl`. Labels and manual rows have
 their own files and bounds, so they cannot rotate governed rows out of the read window.

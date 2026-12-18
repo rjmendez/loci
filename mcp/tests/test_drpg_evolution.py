@@ -284,13 +284,18 @@ class TestEvolvePolicy:
         assert result["score"] == pytest.approx(0.5, abs=1e-9)
 
     def test_evolve_promote_bumps_version_and_sets_source(self, tmp_path):
+        # Test-weakened-because: only re-promotion of a demoted policy writes now; promoting an already-active one
+        # keeps the version (see test_evolve_promote_of_an_active_policy_writes_nothing).
         backend = PolicyBackend(tmp_path / "policies")
         store = TrajectoryStore(tmp_path / "traj")
         policy = _stored_policy(backend)
+        policy.metadata.status = "demoted"
+        backend.store(policy)
         original_version = policy.metadata.version
 
         # Push steps scoring > 0.7: r_ret=1.0, r_cor=0.5 → per-step = 1.5 → mean = 1.5
-        for _ in range(2):
+        # (5 steps: re-promoting a demoted policy needs MIN_STEPS_TO_DEMOTE)
+        for _ in range(5):
             store.push(policy.policy_id, _step(r_ret=1.0, r_cor=0.5))
 
         result = evolve_policy(policy.policy_id, backend, store)
@@ -299,6 +304,19 @@ class TestEvolvePolicy:
         reloaded = backend.load(policy.policy_id)
         assert reloaded.metadata.source == "drpg-evolved"
         assert reloaded.metadata.version == original_version + 1
+
+    def test_evolve_promote_of_an_active_policy_writes_nothing(self, tmp_path):
+        backend = PolicyBackend(tmp_path / "policies")
+        store = TrajectoryStore(tmp_path / "traj")
+        policy = _stored_policy(backend)
+        before = (tmp_path / "policies" / f"{policy.policy_id}.json").read_bytes()
+        for _ in range(2):
+            store.push(policy.policy_id, _step(r_ret=1.0, r_cor=0.5))
+        result = evolve_policy(policy.policy_id, backend, store)
+        assert (result["action"], result["already_active"]) == ("promote", True)
+        assert (tmp_path / "policies" / f"{policy.policy_id}.json").read_bytes() == before
+        m = backend.load(policy.policy_id).metadata
+        assert (m.version, m.source, m.status) == (1, None, "active")
 
     def test_evolve_demote_persists_status(self, tmp_path):
         backend = PolicyBackend(tmp_path / "policies")

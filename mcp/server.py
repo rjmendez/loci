@@ -13497,8 +13497,9 @@ def policy_adherence_record(
     Rows go to ``manual/<policy_id>.jsonl``: reported, never evolution steps. With the ``call_id`` of a call that
     litellm_call(policy_id=...) governed (its result's ``policy.call_id``) and made by the same caller, this is
     an outcome label instead (``labels/<policy_id>.jsonl``): its r_cor (0..1, latest wins) replaces that call's
-    graded r_cor in DRPG evolution. Another caller's label, and any label for a call whose caller was not
-    identified, is refused. A label for a governed call that has rotated out of the evolution window returns
+    graded r_cor in DRPG evolution. Only a transport-bound owner of the policy may label: an unbound caller gets
+    ``status: "unbound_caller"``, a caller not in the policy's owners ``status: "not_owner"``, and nothing is
+    written. Another caller's call, and any call whose caller was not identified, is refused. A label for a governed call that has rotated out of the evolution window returns
     ``status: "rotated_out"`` and writes nothing."""
     if not _ADHERENCE_AVAILABLE:
         return json.dumps({"error": "adherence module unavailable"})
@@ -13525,9 +13526,14 @@ def policy_adherence_record(
             return json.dumps({"recorded": False, "policy_id": policy_id, "call_id": call_id, "status": "rotated_out",
                                "error": f"call {call_id} has rotated out of the evolution window; not labelled"})
         if names_a_call:
-            ok, reason = record_label(store.adherence_dir, policy_id, call_id, r_cor, caller_identity.caller_id())
+            from loci.policy import PolicyBackend, policy_owners
+            caller, caller_bound = caller_identity.caller_binding()
+            ok, reason = record_label(store.adherence_dir, policy_id, call_id, r_cor, caller,
+                                      caller_bound=caller_bound, owners=policy_owners(PolicyBackend().load(policy_id)))
             out = {"recorded": ok, "policy_id": policy_id, "call_id": call_id}
             out.update({"label": True} if ok else {"error": reason})
+            if not ok and reason.startswith(("unbound_caller:", "not_owner:")):
+                out["status"] = reason.split(":", 1)[0]
             return json.dumps(out)
         recorded = store.record_manual(rec)
         return json.dumps({"recorded": recorded, "policy_id": policy_id, "call_id": call_id})
@@ -13544,7 +13550,9 @@ def policy_adherence_report(
     if not _ADHERENCE_AVAILABLE:
         return json.dumps({"error": "adherence module unavailable"})
     try:
-        report = AdherenceStore().compute_report(policy_id, min_records)
+        from loci.policy import PolicyBackend, policy_owners
+        owners = policy_owners(PolicyBackend().load(policy_id))
+        report = AdherenceStore().compute_report(policy_id, min_records, owners=owners)
         return json.dumps(report)
     except Exception as exc:
         return json.dumps({"error": str(exc)})

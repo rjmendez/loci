@@ -56,9 +56,11 @@ def run(home: Path, policy_ids: Optional[List[str]] = None) -> Dict[str, Any]:
         batch = ids[i:i + MAX_POLICIES_PER_CALL]
         results += asyncio.run(evolve_all_policies(batch, policy_dir, traj_dir, adherence_dir=adh_dir))
     for r in results:
-        # rows for a policy that is not stored, none of them a step (e.g. a manual row with a made-up id): skipped,
-        # not an error, so one stray file cannot fail every night.  Steps for a missing policy stay an error.
-        if r.get("action") == "error" and r.get("error") == "policy_not_found" and not r.get("steps_analyzed"):
+        # rows for a policy that is not stored, none of them a step or a governed call (e.g. a manual row with a
+        # made-up id): skipped, not an error, so one stray file cannot fail every night.  Steps or governed calls
+        # (unowned_caller_calls: a missing policy has no owners) for a missing policy stay an error.
+        if r.get("action") == "error" and r.get("error") == "policy_not_found" and not r.get("steps_analyzed") \
+                and not r.get("unowned_caller_calls"):
             r["action"] = "skipped"
             r["reason"] = r.pop("error")
     count = lambda action: sum(1 for r in results if r.get("action") == action)  # noqa: E731

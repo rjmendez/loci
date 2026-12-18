@@ -10,7 +10,8 @@ Stored as JSONL per policy: ~/.loci/adherence/{policy_id}.jsonl
 
 Written in production by ``litellm_call(policy_id=...)`` (mcp/tools/litellm_tools.py), whose rows carry
 ``context={"source": "litellm_call", "policy_applied": ..., "outcome": ...}``.  Only those rows, with
-``policy_applied`` true, feed DRPG evolution (``loci.drpg.adherence_steps``); rows written through the
+``policy_applied`` true and made by a transport-bound owner of the policy (``context.caller_bound``, see
+``is_owner_row``), feed DRPG evolution (``loci.drpg.adherence_steps``); rows written through the
 manual ``policy_adherence_record`` MCP tool have no source and are reported but never decide promotion.
 """
 
@@ -19,7 +20,7 @@ import os
 from dataclasses import dataclass, field, asdict
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, Iterable, List, Optional
 
 import math
 
@@ -105,6 +106,16 @@ def is_governed(rec: "PolicyAdherenceRecord") -> bool:
     return ctx.get("source") == PRODUCTION_SOURCE
 
 
+def is_owner_row(rec: "PolicyAdherenceRecord", owners: Iterable[str]) -> bool:
+    """Was *rec* made by a transport-bound caller (``context.caller_bound is True``) that is one of *owners*?
+    Only such rows are graded: an unbound caller's id is self-asserted (HERMES_AGENT_ID or "unknown"), and any
+    other bound caller is a stranger to the policy."""
+    ctx = rec.context if isinstance(rec.context, dict) else {}
+    caller = ctx.get("caller")
+    return ctx.get("caller_bound") is True and isinstance(caller, str) and caller != UNKNOWN_CALLER \
+        and caller in frozenset(owners)
+
+
 def _label_value(r_cor: Any) -> Optional[float]:
     if isinstance(r_cor, bool) or not isinstance(r_cor, (int, float)) or not math.isfinite(r_cor):
         return None
@@ -172,12 +183,20 @@ def rotated_out_call(adherence_dir: Path, policy_id: str, call_id: str) -> bool:
 
 
 def record_label(adherence_dir: Path, policy_id: str, call_id: str, r_cor: Any, caller: str,
-                 *, keep_rotated: Optional[int] = None) -> "tuple[bool, str]":
-    """Label the governed call *call_id* of *policy_id* with *r_cor* (0..1).  Only the caller recorded on that
-    call's row may label it.  Returns ``(True, "labelled")`` or ``(False, reason)``; nothing is written on False."""
+                 *, caller_bound: bool, owners: Iterable[str],
+                 keep_rotated: Optional[int] = None) -> "tuple[bool, str]":
+    """Label the governed call *call_id* of *policy_id* with *r_cor* (0..1).  Only a transport-bound caller
+    (*caller_bound*) that is one of the policy's *owners* may label, and only a call that caller made.  Returns
+    ``(True, "labelled")`` or ``(False, reason)``; a refused caller's reason starts with ``unbound_caller:`` or
+    ``not_owner:``.  Nothing is written on False."""
     value = _label_value(r_cor)
     if value is None:
         return False, f"r_cor {r_cor!r} not in [0, 1]"
+    if caller_bound is not True or not caller or caller == UNKNOWN_CALLER:
+        return False, (f"unbound_caller: {caller or UNKNOWN_CALLER} is not authenticated by the transport; "
+                       "only a token-bound owner may label")
+    if caller not in frozenset(owners):
+        return False, f"not_owner: {caller} does not own policy {policy_id}"
     row = next((r for r in reversed(read_records(adherence_dir, policy_id, MAX_FILE_ROWS))
                 if is_governed(r) and r.call_id == call_id), None)
     if row is None:
@@ -275,7 +294,8 @@ class AdherenceStore:
         """
         return read_records(self.adherence_dir, policy_id, limit)
 
-    def compute_report(self, policy_id: str, min_records: int = 5) -> Dict[str, Any]:
+    def compute_report(self, policy_id: str, min_records: int = 5,
+                       owners: Optional[Iterable[str]] = None) -> Dict[str, Any]:
         """
         Compute adherence confidence report for a policy.
 
@@ -296,6 +316,13 @@ class AdherenceStore:
         governed_ids = {r.call_id for r in main if is_governed(r)}
         refused = sum(1 for r in main if is_governed(r) and is_refusal(r))
         ungraded = sum(1 for r in main if is_governed(r) and is_ungraded(r))
+        extra: Dict[str, Any] = {}
+        if owners is not None:      # owner-only grading: a governed call not made by a bound owner is not counted
+            owner_set = frozenset(owners)
+            unowned = [r for r in main if is_governed(r) and not is_refusal(r) and not is_ungraded(r)
+                       and not is_owner_row(r, owner_set)]
+            main = [r for r in main if not any(r is u for u in unowned)]
+            extra = {"unowned_caller_count": len(unowned), "no_owner": not owner_set}
         # refusals never ran and ungraded calls say nothing about the policy; a legacy label row (not governed,
         # call_id of a governed row) is not a call
         records = [r for r in main if (is_governed(r) and not is_refusal(r) and not is_ungraded(r))
@@ -309,6 +336,7 @@ class AdherenceStore:
                 "ungraded_count": ungraded,
                 "recommendation": "insufficient_data",
                 "confidence": 0.0,
+                **extra,
             }
 
         downgraded = [r for r in records if r.was_downgraded]
@@ -341,4 +369,5 @@ class AdherenceStore:
             "avg_r_step": round(avg_r_step, 4),
             "refused_count": refused,
             "ungraded_count": ungraded,
+            **extra,
         }

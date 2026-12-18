@@ -426,6 +426,9 @@ class PolicyMetadata:
     source: Optional[str] = None  # e.g., "REA_HERMES_ENHMENT", "DRPG-evolution"
     status: str = "active"        # "active" | "demoted": DRPG demotion persists here (see effective_constraints_for)
     status_since: Optional[str] = None  # UTC ISO time of the last status change; evolution scores rows since then
+    #: Transport-bound agent ids whose governed calls (and labels) DRPG evolution grades.  Set by policy_store from
+    #: the bound caller; empty (a policy stored before owners existed, or by an unbound caller) grades nothing.
+    owners: List[str] = field(default_factory=list)
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)
@@ -618,6 +621,16 @@ def probation_selected(call_id: str, share: float) -> bool:
     2**32, below *share*.  Share 0 selects nothing, share 1 selects every call."""
     fraction = int(hashlib.sha256(call_id.encode("utf-8")).hexdigest()[:8], 16) / 2 ** 32
     return fraction < share
+
+
+def policy_owners(policy: Optional[Policy]) -> frozenset:
+    """The usable owner ids of *policy* (``metadata.owners``): non-empty strings other than "unknown"."""
+    if policy is None:
+        return frozenset()
+    raw = getattr(policy.metadata, "owners", None)
+    if not isinstance(raw, (list, tuple)):
+        return frozenset()
+    return frozenset(o.strip() for o in raw if isinstance(o, str) and o.strip() and o.strip() != "unknown")
 
 
 def effective_constraints_for(policy: Policy, **kwargs: Any) -> Optional[Dict[str, int]]:

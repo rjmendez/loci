@@ -31,7 +31,9 @@ PROXY_MAP = {
     "standard": ["medium-tier"], "medium": ["medium-tier"],
     "turbo": ["complex-tier"], "heavy": ["complex-tier"], "research": ["complex-tier"],
 }
-PROD = {"source": "litellm_call", "policy_applied": True, "probation": False, "outcome": "ok", "caller": "agent-a"}
+PROD = {"source": "litellm_call", "policy_applied": True, "probation": False, "outcome": "ok", "caller": "agent-a",
+        "caller_bound": True}
+OWNER = "agent-a"     # the transport-bound owner every _policy() gets by default
 # sha256(call id)[:8] / 2**32: call-15 -> 0.0833 (on probation at the default share 0.1), call-27 -> 0.1135 (not)
 ON_PROBATION, NOT_ON_PROBATION = "call-15", "call-27"
 
@@ -49,10 +51,11 @@ def home(tmp_path, monkeypatch):
     return root
 
 
-def _policy(home, pid, tier=PolicyTier.STANDARD, discovery=False, status=None, config=None):
+def _policy(home, pid, tier=PolicyTier.STANDARD, discovery=False, status=None, config=None, owners=(OWNER,)):
     cfg = {"discovery_mode": discovery}
     cfg.update(config or {})
     pol = Policy(policy_id=pid, title=f"policy {pid}", tier=tier, config=cfg)
+    pol.metadata.owners = list(owners)
     if status:
         pol.metadata.status = status
     PolicyBackend(home / "policies").store(pol)
@@ -80,7 +83,7 @@ class TestAdherenceBridge:
     def test_production_rows_become_reward_steps(self, home):
         _adh(home, "pol-b", 1, 1.0)
         _adh(home, "pol-b", 1, 0.0, start=1)
-        assert adherence_steps("pol-b", home / "adherence") == [
+        assert adherence_steps("pol-b", home / "adherence", owners=[OWNER]) == [
             {"step": 0, "action": "LLM_CALL", "policy_id": "pol-b", "source": "adherence", "call_id": "c0",
              "probation": False, "reward": _zero_reward(1.0, -0.01)},
             {"step": 1, "action": "LLM_CALL", "policy_id": "pol-b", "source": "adherence", "call_id": "c1",
@@ -92,15 +95,15 @@ class TestAdherenceBridge:
         _adh(home, "pol-b", 2, 1.0, context={})
         _adh(home, "pol-b", 2, 1.0, context={"source": "litellm_call", "policy_applied": False}, start=2)
         _adh(home, "pol-b", 1, 1.0, context={"source": "other-writer", "policy_applied": True}, start=4)
-        assert adherence_steps("pol-b", home / "adherence") == []
+        assert adherence_steps("pol-b", home / "adherence", owners=[OWNER]) == []
         # twin: one production row on the same file is picked up, and only that one
         _adh(home, "pol-b", 1, 1.0, start=5)
-        assert [s["call_id"] for s in adherence_steps("pol-b", home / "adherence")] == ["c5"]
+        assert [s["call_id"] for s in adherence_steps("pol-b", home / "adherence", owners=[OWNER])] == ["c5"]
 
     def test_out_of_range_rows_are_skipped(self, home):
         _adh(home, "pol-b", 1, 1.5)          # r_cor outside [-1, 1]: refused like a bad trajectory push
         _adh(home, "pol-b", 1, 0.5, start=1)
-        assert [s["call_id"] for s in adherence_steps("pol-b", home / "adherence")] == ["c1"]
+        assert [s["call_id"] for s in adherence_steps("pol-b", home / "adherence", owners=[OWNER])] == ["c1"]
 
     def test_evolution_is_driven_by_adherence_alone(self, home):
         _policy(home, "pol-p")
@@ -108,9 +111,10 @@ class TestAdherenceBridge:
         out = evolve_policy("pol-p", PolicyBackend(home / "policies"), TrajectoryStore(home / "trajectories"),
                             adherence_dir=home / "adherence")
         # refinement weights: 1.0 * r_cor + (-0.1) * |r_step| = 1.0 - 0.001
-        assert (out["action"], out["steps_analyzed"]) == ("promote", 5)
+        assert (out["action"], out["steps_analyzed"], out["already_active"]) == ("promote", 5, True)
         assert out["score"] == pytest.approx(0.999, abs=1e-12)
-        assert PolicyBackend(home / "policies").load("pol-p").metadata.version == 2
+        # Test-weakened-because: promote of an already-active policy no longer bumps the version (review fixes 4)
+        assert PolicyBackend(home / "policies").load("pol-p").metadata.version == 1
 
     def test_manual_rows_do_not_drive_evolution(self, home):
         _policy(home, "pol-p")
@@ -160,7 +164,8 @@ class TestDemotePersists:
         _adh(home, "pol-d", 5, 0.0)
         self._evolve(home, "pol-d")
         # the rows that demoted it are before status_since; bad probation rows after it demote again
-        probation = {"source": "litellm_call", "policy_applied": True, "probation": True, "outcome": "empty"}
+        probation = {"source": "litellm_call", "policy_applied": True, "probation": True, "outcome": "empty",
+                     "caller": OWNER, "caller_bound": True}
         _adh(home, "pol-d", 5, 0.0, context=probation, start=5, ts="2099-01-01T00:00:00+00:00")
         out = self._evolve(home, "pol-d")
         assert (out["action"], out["already_demoted"], out["steps_analyzed"]) == ("demote", True, 5)
@@ -238,12 +243,16 @@ def call(home, monkeypatch):
     fake = FakeServer()
     litellm_tools.register(fake)
 
-    def go(rec=None, content="hi", call_id=NOT_ON_PROBATION, messages=None, **kw):
+    import caller_identity
+
+    def go(rec=None, content="hi", call_id=NOT_ON_PROBATION, messages=None, bound_as=OWNER, **kw):
+        """*bound_as*: the transport-bound caller (None: unbound, the HERMES_AGENT_ID / "unknown" fallback)."""
         rec = rec or _Recorder()
         monkeypatch.setattr(litellm_tools, "call_litellm_proxy", rec)
         monkeypatch.setattr(litellm_tools, "_new_call_id", lambda: call_id)
-        out = json.loads(fake.tools["litellm_call"](
-            messages=messages if messages is not None else [{"role": "user", "content": content}], **kw))
+        with caller_identity.bound(bound_as):
+            out = json.loads(fake.tools["litellm_call"](
+                messages=messages if messages is not None else [{"role": "user", "content": content}], **kw))
         return out, rec
     return go
 
@@ -266,7 +275,7 @@ class TestLitellmCallUnderPolicy:
             "policy_id": "pol-l", "call_id": "call-27", "tier_requested": "light", "model_requested": "complex-tier",
             "model_used": "simple-tier", "was_downgraded": True, "r_cor": 1.0, "r_step": -0.01,
             "context": {"source": "litellm_call", "policy_applied": True, "probation": False, "outcome": "ok",
-                        "caller": "agent-a"}}
+                        "caller": "agent-a", "caller_bound": True}}
 
     def test_a_real_call_id_is_random_hex(self, home, call, monkeypatch):
         from tools import litellm_tools
@@ -286,8 +295,8 @@ class TestLitellmCallUnderPolicy:
                                  "probation": False, "adherence_recorded": True}
         [row] = _records(home, "pol-l")
         assert row["context"] == {"source": "litellm_call", "policy_applied": False, "probation": False,
-                                  "outcome": "ok", "caller": "agent-a"}
-        assert adherence_steps("pol-l", home / "adherence") == []
+                                  "outcome": "ok", "caller": "agent-a", "caller_bound": True}
+        assert adherence_steps("pol-l", home / "adherence", owners=[OWNER]) == []
 
     def test_context_over_the_policy_limit_is_not_sent(self, home, call):
         _policy(home, "pol-n", tier=PolicyTier.NANO)          # max_context_chars 512
@@ -442,11 +451,11 @@ class TestGrade:
         assert rec.models == []
         assert self._one(home, "pol-n") == (0.0, "context_over_limit")
         assert self._one(home, "pol-z") == (0.0, "tier_forbids_model")
-        assert adherence_steps("pol-n", home / "adherence") == []
-        assert adherence_steps("pol-z", home / "adherence") == []
+        assert adherence_steps("pol-n", home / "adherence", owners=[OWNER]) == []
+        assert adherence_steps("pol-z", home / "adherence", owners=[OWNER]) == []
         # twin: a call that ran under the same policy is graded and counts
         call(model="simple-tier", content="x" * 100, policy_id="pol-n")
-        assert [s["reward"]["r_cor"] for s in adherence_steps("pol-n", home / "adherence")] == [1.0]
+        assert [s["reward"]["r_cor"] for s in adherence_steps("pol-n", home / "adherence", owners=[OWNER])] == [1.0]
 
 
 # ---------------------------------------------------------------------------
@@ -456,10 +465,10 @@ class TestGrade:
 class TestLabels:
     def _label(self, home, call_id, r_cor, pid="pol-b"):
         from loci.adherence import record_label
-        return record_label(home / "adherence", pid, call_id, r_cor, "agent-a")
+        return record_label(home / "adherence", pid, call_id, r_cor, "agent-a", caller_bound=True, owners=[OWNER])
 
     def _cors(self, home):
-        return [(s["call_id"], s["reward"]["r_cor"]) for s in adherence_steps("pol-b", home / "adherence")]
+        return [(s["call_id"], s["reward"]["r_cor"]) for s in adherence_steps("pol-b", home / "adherence", owners=[OWNER])]
 
     def test_a_label_overrides_the_governed_row(self, home):
         _adh(home, "pol-b", 2, 1.0)
@@ -513,8 +522,8 @@ class TestProbation:
                                  "probation": True, "adherence_recorded": True}
         [row] = _records(home, "pol-l")
         assert row["context"] == {"source": "litellm_call", "policy_applied": True, "probation": True,
-                                  "outcome": "ok", "caller": "agent-a"}
-        assert [(s["call_id"], s["probation"]) for s in adherence_steps("pol-l", home / "adherence")] == \
+                                  "outcome": "ok", "caller": "agent-a", "caller_bound": True}
+        assert [(s["call_id"], s["probation"]) for s in adherence_steps("pol-l", home / "adherence", owners=[OWNER])] == \
             [("call-15", True)]
 
     def test_share_zero_turns_probation_off(self, home, call, monkeypatch):
@@ -530,7 +539,8 @@ class TestProbation:
 # ---------------------------------------------------------------------------
 
 NOW = datetime(2026, 8, 1, tzinfo=timezone.utc)
-PROBATION = {"source": "litellm_call", "policy_applied": True, "probation": True, "outcome": "ok"}
+PROBATION = {"source": "litellm_call", "policy_applied": True, "probation": True, "outcome": "ok",
+             "caller": OWNER, "caller_bound": True}
 
 
 class TestReturnFromDemotion:
@@ -668,37 +678,37 @@ class TestF2LabelsAreOwnedAndSeparate:
 
     def test_the_caller_that_made_the_call_can_label_it(self, home, call):
         cid = self._governed(home, call)
-        assert record_label(home / "adherence", "pol-b", cid, 0.0, "agent-a") == (True, "labelled")
-        assert [s["reward"]["r_cor"] for s in adherence_steps("pol-b", home / "adherence")] == [0.0]
+        assert record_label(home / "adherence", "pol-b", cid, 0.0, "agent-a", caller_bound=True, owners=[OWNER]) == (True, "labelled")
+        assert [s["reward"]["r_cor"] for s in adherence_steps("pol-b", home / "adherence", owners=[OWNER])] == [0.0]
         assert len(_records(home, "pol-b")) == 1                 # the label is not in the governed file
         assert [(lb["call_id"], lb["r_cor"], lb["caller"]) for lb in read_labels(home / "adherence", "pol-b")] == \
             [("call-27", 0.0, "agent-a")]
 
     def test_another_caller_cannot(self, home, call):
         cid = self._governed(home, call)
-        assert record_label(home / "adherence", "pol-b", cid, 0.0, "agent-b") == \
+        assert record_label(home / "adherence", "pol-b", cid, 0.0, "agent-b", caller_bound=True, owners=[OWNER, "agent-b"]) == \
             (False, "caller mismatch: call call-27 was made by agent-a")
         assert read_labels(home / "adherence", "pol-b") == []
-        assert [s["reward"]["r_cor"] for s in adherence_steps("pol-b", home / "adherence")] == [1.0]
+        assert [s["reward"]["r_cor"] for s in adherence_steps("pol-b", home / "adherence", owners=[OWNER])] == [1.0]
 
     def test_a_forged_label_line_from_another_caller_is_ignored_on_read(self, home, call):
         cid = self._governed(home, call)
         path = home / "adherence" / "labels" / "pol-b.jsonl"
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(json.dumps({"call_id": cid, "r_cor": 0.0, "caller": "agent-b"}) + "\n")
-        assert [s["reward"]["r_cor"] for s in adherence_steps("pol-b", home / "adherence")] == [1.0]
-        record_label(home / "adherence", "pol-b", cid, 0.25, "agent-a")   # twin: the owner's label applies
-        assert [s["reward"]["r_cor"] for s in adherence_steps("pol-b", home / "adherence")] == [0.25]
+        assert [s["reward"]["r_cor"] for s in adherence_steps("pol-b", home / "adherence", owners=[OWNER])] == [1.0]
+        record_label(home / "adherence", "pol-b", cid, 0.25, "agent-a", caller_bound=True, owners=[OWNER])   # twin: the owner's label applies
+        assert [s["reward"]["r_cor"] for s in adherence_steps("pol-b", home / "adherence", owners=[OWNER])] == [0.25]
 
     def test_an_unknown_call_id_is_not_a_label(self, home, call):
         self._governed(home, call)
-        assert record_label(home / "adherence", "pol-b", "nope", 0.0, "agent-a") == (False, "unknown call_id nope")
+        assert record_label(home / "adherence", "pol-b", "nope", 0.0, "agent-a", caller_bound=True, owners=[OWNER]) == (False, "unknown call_id nope")
         assert read_labels(home / "adherence", "pol-b") == []
 
     def test_an_out_of_range_label_is_refused(self, home, call):
         cid = self._governed(home, call)
-        assert record_label(home / "adherence", "pol-b", cid, 1.5, "agent-a") == (False, "r_cor 1.5 not in [0, 1]")
-        assert record_label(home / "adherence", "pol-b", cid, 1.0, "agent-a") == (True, "labelled")
+        assert record_label(home / "adherence", "pol-b", cid, 1.5, "agent-a", caller_bound=True, owners=[OWNER]) == (False, "r_cor 1.5 not in [0, 1]")
+        assert record_label(home / "adherence", "pol-b", cid, 1.0, "agent-a", caller_bound=True, owners=[OWNER]) == (True, "labelled")
 
 
 class TestF4AtomicStoreAndConflicts:
@@ -729,8 +739,8 @@ class TestF4AtomicStoreAndConflicts:
         backend.store(newer, expected_version=2)                 # twin: the current version is accepted
 
     def test_evolution_does_not_overwrite_a_concurrent_update(self, home):
-        _policy(home, "pol-w")
-        _adh(home, "pol-w", 5, 1.0)
+        _policy(home, "pol-w", status="demoted")     # re-promotion writes; promoting an active policy does not
+        _adh(home, "pol-w", 5, 1.0, context=PROBATION)
 
         class Racing(PolicyBackend):
             raced = False
@@ -751,8 +761,8 @@ class TestF4AtomicStoreAndConflicts:
         assert (m.version, m.source) == (7, "owner-edit")
 
     def test_a_failed_store_leaves_the_cached_policy_unchanged(self, home):
-        _policy(home, "pol-w")
-        _adh(home, "pol-w", 5, 1.0)
+        _policy(home, "pol-w", status="demoted")
+        _adh(home, "pol-w", 5, 1.0, context=PROBATION)
         backend = PolicyBackend(home / "policies")
         cached = backend.load("pol-w")
         newer = Policy.from_dict(cached.to_dict())
@@ -940,9 +950,9 @@ from loci.litellm_client import LLMHTTPError  # noqa: E402
 
 
 class TestUnknownCallerOwnsNothing:
-    def _governed(self, home, call, pid="pol-u"):
+    def _governed(self, home, call, pid="pol-u", bound_as=OWNER):
         _policy(home, pid, tier=PolicyTier.LIGHT)
-        out, _ = call(model="simple-tier", policy_id=pid, call_id="call-27")
+        out, _ = call(model="simple-tier", policy_id=pid, call_id="call-27", bound_as=bound_as)
         return out["policy"]["call_id"]
 
     def test_the_fallback_identity_is_the_constant(self, monkeypatch):
@@ -953,17 +963,21 @@ class TestUnknownCallerOwnsNothing:
 
     def test_two_unidentified_callers_cannot_label_each_other(self, home, call, monkeypatch):
         monkeypatch.delenv("HERMES_AGENT_ID", raising=False)
-        cid = self._governed(home, call)
-        assert _records(home, "pol-u")[0]["context"]["caller"] == "unknown"
-        assert record_label(home / "adherence", "pol-u", cid, 0.0, "unknown") == \
-            (False, "caller unknown: call call-27 has no identified owner")
+        cid = self._governed(home, call, bound_as=None)
+        assert {k: _records(home, "pol-u")[0]["context"][k] for k in ("caller", "caller_bound")} == \
+            {"caller": "unknown", "caller_bound": False}
+        assert record_label(home / "adherence", "pol-u", cid, 0.0, "unknown", caller_bound=False,
+                            owners=["unknown"]) == \
+            (False, "unbound_caller: unknown is not authenticated by the transport; only a token-bound owner may label")
         assert read_labels(home / "adherence", "pol-u") == []
-        assert [s["reward"]["r_cor"] for s in adherence_steps("pol-u", home / "adherence")] == [1.0]
+        # Test-weakened-because: an unknown caller's row is not graded at all now (owner-only grading), so there is
+        # no 1.0 step left to show the label did not apply; the refusal and the empty label file show it.
+        assert adherence_steps("pol-u", home / "adherence", owners=[OWNER, "unknown"]) == []
 
     def test_an_identified_owner_can_label(self, home, call):
         cid = self._governed(home, call)
-        assert record_label(home / "adherence", "pol-u", cid, 0.0, "agent-a") == (True, "labelled")
-        assert [s["reward"]["r_cor"] for s in adherence_steps("pol-u", home / "adherence")] == [0.0]
+        assert record_label(home / "adherence", "pol-u", cid, 0.0, "agent-a", caller_bound=True, owners=[OWNER]) == (True, "labelled")
+        assert [s["reward"]["r_cor"] for s in adherence_steps("pol-u", home / "adherence", owners=[OWNER])] == [0.0]
 
     def test_an_unknown_label_line_is_ignored_on_read(self, home, call, monkeypatch):
         monkeypatch.delenv("HERMES_AGENT_ID", raising=False)
@@ -971,14 +985,14 @@ class TestUnknownCallerOwnsNothing:
         path = home / "adherence" / "labels" / "pol-u.jsonl"
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(json.dumps({"call_id": cid, "r_cor": 0.0, "caller": "unknown"}) + "\n")
-        assert [s["reward"]["r_cor"] for s in adherence_steps("pol-u", home / "adherence")] == [1.0]
+        assert [s["reward"]["r_cor"] for s in adherence_steps("pol-u", home / "adherence", owners=[OWNER])] == [1.0]
 
     def test_an_identified_label_line_applies_on_read(self, home, call):
         cid = self._governed(home, call)
         path = home / "adherence" / "labels" / "pol-u.jsonl"
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(json.dumps({"call_id": cid, "r_cor": 0.0, "caller": "agent-a"}) + "\n")
-        assert [s["reward"]["r_cor"] for s in adherence_steps("pol-u", home / "adherence")] == [0.0]
+        assert [s["reward"]["r_cor"] for s in adherence_steps("pol-u", home / "adherence", owners=[OWNER])] == [0.0]
 
 
 class TestCallerFailuresDoNotDecide:
@@ -1098,7 +1112,8 @@ class TestCallerFailuresDoNotDecide:
         _policy(home, "pol-w")
         for i in range(5):
             monkeypatch.setenv("HERMES_AGENT_ID", f"stranger-{i}")
-            call(rec=_Recorder(exc=LLMHTTPError(400, self._WINDOW_CODE)), model="medium-tier", policy_id="pol-w")
+            call(rec=_Recorder(exc=LLMHTTPError(400, self._WINDOW_CODE)), model="medium-tier", policy_id="pol-w",
+                 bound_as=None)
         assert [r["context"]["caller"] for r in _records(home, "pol-w")] == [f"stranger-{i}" for i in range(5)]
         out = self._evolve(home, "pol-w")
         assert (out["action"], out["steps_analyzed"], out["ungraded_calls"]) == ("keep", 0, 5)
@@ -1121,7 +1136,7 @@ class TestCallerFailuresDoNotDecide:
              call_id=NOT_ON_PROBATION)
         [row] = _records(home, "pol-w")
         assert (row["context"]["policy_applied"], row["context"]["outcome"]) == (False, "context_window_exceeded")
-        assert adherence_steps("pol-w", home / "adherence") == []
+        assert adherence_steps("pol-w", home / "adherence", owners=[OWNER]) == []
 
     def test_a_max_tokens_below_the_floor_does_not_demote(self, home, call):
         _policy(home, "pol-m")
@@ -1149,7 +1164,7 @@ class TestCallerFailuresDoNotDecide:
         _policy(home, "pol-m")
         call(rec=_Recorder(content="yes"), model="medium-tier", policy_id="pol-m", max_tokens=1)
         assert self._outcomes(home, "pol-m") == [(1.0, "ok")]
-        assert [s["reward"]["r_cor"] for s in adherence_steps("pol-m", home / "adherence")] == [1.0]
+        assert [s["reward"]["r_cor"] for s in adherence_steps("pol-m", home / "adherence", owners=[OWNER])] == [1.0]
 
     def test_the_report_counts_ungraded_calls_apart(self, home, call):
         _policy(home, "pol-e")
@@ -1215,7 +1230,7 @@ class TestStoreRefusesWhatItCannotCompare:
         out = evolve_policy("pol-o", PolicyBackend(home / "policies"), TrajectoryStore(home / "trajectories"),
                             adherence_dir=home / "adherence", now=NOW)
         assert out == {"policy_id": "pol-o", "action": "keep", "score": 0.0, "suggestions": [], "steps_analyzed": 0,
-                       "refused_calls": 0, "ungraded_calls": 0,
+                       "refused_calls": 0, "ungraded_calls": 0, "unowned_caller_calls": 0,
                        "reason": "unreadable policy file: Expecting property name enclosed in double quotes: "
                                  "line 1 column 2 (char 1)"}
         assert self._file(home).read_text() == "{"

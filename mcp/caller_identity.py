@@ -95,6 +95,15 @@ def caller_id() -> str:
     return bound_agent_id() or process_agent_id() or "unknown"
 
 
+def caller_binding() -> "tuple[str, bool]":
+    """``(caller_id(), bound)``: *bound* is True only when the id came from :func:`bound_agent_id` (the transport
+    vouched for it).  The process / "unknown" fallback is self-asserted, so it is never bound."""
+    bound_id = bound_agent_id()
+    if bound_id:
+        return bound_id, True
+    return process_agent_id() or "unknown", False
+
+
 def load_agent_tokens(environ: Optional[dict] = None) -> dict[str, str]:
     """Return ``{token: agent_id}`` from ``LOCI_MCP_AGENT_TOKENS[_FILE]``.
 

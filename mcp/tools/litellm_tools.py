@@ -88,7 +88,8 @@ def _failure_outcome(exc: BaseException) -> str:
 
 def _record(policy_id: str, call_id: str, tier: str, requested: str, used: str, downgraded: bool, applied: bool,
             probation: bool, outcome: str) -> bool:
-    """One adherence row for a governed call, with the caller (only it may label the call later).  r_cor is 1.0
+    """One adherence row for a governed call, with the caller and whether the transport bound it
+    (``caller_identity.caller_binding``); evolution grades it only for a bound owner, who alone may label it.  r_cor is 1.0
     only for outcome "ok"; failures, truncation and unparseable JSON are 0.0.  Refusals (REFUSAL_OUTCOMES) and
     UNGRADED_OUTCOMES (proxy errors; context-window rejections; failures under a max_tokens below
     GRADED_MAX_TOKENS_FLOOR) are recorded with 0.0 but never graded by evolution."""
@@ -96,11 +97,12 @@ def _record(policy_id: str, call_id: str, tier: str, requested: str, used: str, 
         store = AdherenceStore()
     except OSError:
         return False
+    caller, caller_bound = caller_identity.caller_binding()
     return store.record(PolicyAdherenceRecord(
         policy_id=policy_id, call_id=call_id, tier_requested=tier, model_requested=requested,
         model_used=used, was_downgraded=downgraded, r_cor=1.0 if outcome == "ok" else 0.0, r_step=CALL_STEP_COST,
         context={"source": PRODUCTION_SOURCE, "policy_applied": applied, "probation": probation, "outcome": outcome,
-                 "caller": caller_identity.caller_id()},
+                 "caller": caller, "caller_bound": caller_bound},
     ))
 
 
@@ -128,7 +130,9 @@ def register(mcp_server):
         (and valid JSON when ``response_format`` asks for JSON). A provider's context-window rejection (outcome
         ``context_window_exceeded``), an unreachable or failing proxy, a caller parameter the provider refused, or a
         failure with ``max_tokens`` below 256, is recorded but not graded. ``policy.call_id`` in the result names the row;
-        ``policy_adherence_record`` with that call_id relabels its r_cor.
+        ``policy_adherence_record`` with that call_id relabels its r_cor. Evolution grades a row only when its
+        caller was bound by the transport (a per-agent token) and owns the policy; other callers' rows are recorded
+        but never graded.
         """
         policy_info: Optional[Dict[str, Any]] = None
         limit: Optional[int] = None
