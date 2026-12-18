@@ -866,6 +866,81 @@ read is listed in `retractions_unreadable`.
 Exit 3 means the pass refused or degraded; the reason is on stderr. See
 [Passive grooming tier](#passive-grooming-tier).
 
+### Merge re-verification poller
+
+`scripts/merge_reverify.py` polls `gh` for PRs merged since a per-repo high-water
+mark (`$LOCI_MEMORY_DIR/_reverify/state.json`). For each finding that cites a
+changed file (exact path in the text or in `code_refs`, including the old path of
+a rename) it records the merge on the finding's one open re-verify item in its own
+investigation's coordination queue (`scope_kind` `finding_reverify`). `notes.merges`
+lists each merge with its PR, merge SHA, changed files, changed line ranges and
+the cited lines that fall inside changed hunks. It never demotes or retracts.
+
+- One open item per finding: while an item is `queued` or `claimed`, later merges
+  are appended to it. Once it is `done`, `blocked` or `cancelled`, the next merge
+  opens a new item, `reverify:<finding id>:<sha[:12] of that merge>`.
+- Idempotent per (finding, merge SHA): a rerun or a reset mark changes nothing.
+- Cold and retracted findings are skipped (re-checked under the investigation
+  `.lock` at enqueue time). Each repo only reaches the investigations in its scope
+  (`DEFAULT_SCOPES`, or `--config`).
+- A file changed by more than `--churn-threshold` (3) of the repo's merges in the
+  last `--churn-days` (14) is churned. The window is time-based, so a repo merging
+  150 PRs a week is weighed over the same span as one merging three. A merge whose
+  every cited file is churned is marked `low_priority`, and an item whose merges
+  are all low priority has `priority: low`. It is still queued.
+- Churn is counted over the window ending at the run time, not at each merge's
+  time: every merge recorded in one run sees the same counts.
+- `--config` takes `{repo: [investigation globs]}`, or per repo
+  `{"investigations": [...], "churn_days": N, "churn_threshold": K}` to override
+  the churn settings for that repo. `investigations` is required, `churn_days` is a
+  number in (0, 3650], `churn_threshold` an integer >= 0, and other keys are
+  rejected. A bad entry degrades that repo (`error: config: ...`); the other
+  repos still run. Bad command-line values are refused before anything runs.
+- Searches start one day before the mark (the search is date-only, and its day
+  need not be UTC); results at or before the mark are dropped. Only merges at
+  least 5 minutes old are recorded, and the mark only moves over those. A merge
+  the search index shows within those 5 minutes is picked up next run; one that
+  shows up later than that, behind a mark that has already moved past it, is
+  missed.
+- A search that returns `--limit` PRs may be cut off: the repo is degraded and its
+  mark stays. `--limit` is at most 1000, because GitHub search returns no more
+  than 1000 results. A repo with 1000 or more merges since the day before its
+  mark therefore stays degraded on every run until the mark is moved by hand. To
+  do that, stop any scheduled run, edit `$LOCI_MEMORY_DIR/_reverify/state.json`
+  and set `repos["<owner/name>"]` to a later merge, for example
+  `{"merged_at": "2026-12-10T00:00:00Z", "pr": 0, "merge_sha": ""}`. Merges at or
+  before that time are then never queued for that repo.
+- A retraction or findings log that cannot be read (for example a directory or
+  a permission error) leaves that investigation out of the run
+  (`retractions_unreadable`). Repos whose scope covers it are degraded and keep
+  their mark until it is readable; other repos run normally. If the log becomes
+  unreadable during the run, the write fails for that PR and the mark stays.
+- First run per repo: only merges from the last `--initial-days` (7) count, and the
+  mark is always set (`--initial-days 0` queues nothing and starts the mark at now
+  minus the 5-minute settle time).
+- A PR whose items could not all be written keeps the mark before it, so the next
+  run retries. Exit 3 means degraded (a `gh` error or a failed write).
+
+There is no webhook: nothing on this host accepts inbound connections. It needs
+`gh` logged in.
+
+```bash
+python $LOCI/scripts/merge_reverify.py --dry-run          # what would be queued; writes nothing
+python $LOCI/scripts/merge_reverify.py                    # enqueue + advance the marks
+python $LOCI/scripts/merge_reverify.py --repo rjmendez/loci --json
+```
+
+Scheduling it (not done by default; the owner approves it) -- Windows, hourly:
+
+```powershell
+$py = (Get-Command python).Source
+$act = New-ScheduledTaskAction -Execute $py -Argument "$env:LOCI\scripts\merge_reverify.py"
+$trg = New-ScheduledTaskTrigger -Once -At (Get-Date) -RepetitionInterval (New-TimeSpan -Hours 1)
+Register-ScheduledTask -TaskName "Loci-MergeReverify" -Action $act -Trigger $trg
+```
+
+or cron: `23 * * * * python $LOCI/scripts/merge_reverify.py >> ~/.loci/reverify.log 2>&1`.
+
 ### Check the adversarial skeptic
 
 ```bash
