@@ -35,10 +35,11 @@ REFUSAL_OUTCOMES = frozenset({"context_over_limit", "tier_forbids_model"})
 
 #: Outcomes of a call that ran but whose failure says nothing about the policy, so they are counted apart and never
 #: graded: "error" (the proxy raised: a bad caller parameter, or the proxy/provider down; neither is the policy's
-#: choice, and an outage would otherwise demote every policy at once; a provider rejecting the context as too long
-#: is not "error" but "context_window_exceeded", graded 0.0) and "caller_max_tokens" (the call failed
-#: while the caller capped max_tokens below GRADED_MAX_TOKENS_FLOOR, so the caller chose the truncation).
-UNGRADED_OUTCOMES = frozenset({"error", "caller_max_tokens"})
+#: choice, and an outage would otherwise demote every policy at once), "context_window_exceeded" (the provider's
+#: structured rejection of the context as too long: the caller picks the model within the tier, the message count,
+#: keys other than content and the token density, so any caller can provoke it), and "caller_max_tokens" (the call
+#: failed while the caller capped max_tokens below GRADED_MAX_TOKENS_FLOOR, so the caller chose the truncation).
+UNGRADED_OUTCOMES = frozenset({"error", "context_window_exceeded", "caller_max_tokens"})
 GRADED_MAX_TOKENS_FLOOR = 256
 
 #: caller_identity.caller_id() when the caller is not identified.  It owns nothing: a call recorded with it cannot
@@ -126,7 +127,8 @@ def read_labels(adherence_dir: Path, policy_id: str, limit: int = MAX_FILE_ROWS)
     return out
 
 
-_READ_TEXT = lambda path: Path(path).read_text(encoding="utf-8")   # noqa: E731 -- seam for tests
+# errors="replace": a bad byte spoils only its own line (skipped as bad JSON), not the whole rotated file.
+_READ_TEXT = lambda path: Path(path).read_text(encoding="utf-8", errors="replace")   # noqa: E731 -- seam for tests
 _ROTATED_CALLS: Dict[tuple, frozenset] = {}     # (path, mtime_ns, size) -> governed call_ids in that rotated file
 _ROTATED_CALLS_MAX = 256
 

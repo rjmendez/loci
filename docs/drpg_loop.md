@@ -90,6 +90,7 @@ default) records one adherence row per call in `~/.loci/adherence/{policy_id}.js
 | `truncated` | 0.0 | `finish_reason == "length"` |
 | `invalid_json` | 0.0 | JSON requested, text does not parse |
 | `error` | (0.0, not graded) | the proxy call raised (bad caller parameter, or proxy/provider down) |
+| `context_window_exceeded` | (0.0, not graded) | the provider's structured context-window rejection (a 400/413 whose JSON `error` has `code` or `type` `context_length_exceeded`, or a 400 whose message starts `litellm.ContextWindowExceededError`) |
 | `caller_max_tokens` | (0.0, not graded) | not `ok`, and the caller set `max_tokens` below 256 (`GRADED_MAX_TOKENS_FLOOR`) |
 | `context_over_limit` | (0.0, not graded) | refusal: context longer than the effective `max_context_chars`; not sent |
 | `tier_forbids_model` | (0.0, not graded) | refusal: the policy's tier allows no model; not sent |
@@ -97,9 +98,23 @@ default) records one adherence row per call in `~/.loci/adherence/{policy_id}.js
 **Refusals are not graded.** The two refusal outcomes (`loci.adherence.REFUSAL_OUTCOMES`) are recorded, counted as
 `refused_calls` in the evolve result and `refused_count` in the adherence report, and never become steps: the model
 never ran, and a caller that keeps breaking a policy must not be able to demote it (and switch it off) for everyone.
-Likewise `error` and `caller_max_tokens` (`UNGRADED_OUTCOMES`) are counted as `ungraded_calls` / `ungraded_count`
-and never become steps: neither says anything about the policy, and a proxy outage would otherwise demote every
-policy at once. At or above the floor, truncated, empty and invalid-JSON answers stay graded 0.0.
+Likewise `error`, `context_window_exceeded` and `caller_max_tokens` (`UNGRADED_OUTCOMES`) are counted as
+`ungraded_calls` / `ungraded_count` and never become steps: none says anything the caller could not have caused,
+and a proxy outage would otherwise demote every policy at once. At or above the floor, truncated, empty and
+invalid-JSON answers stay graded 0.0.
+
+**Context-window rejections are never graded.** Whether a context fits the model's window is up to the caller, not
+the policy: the caller picks the model within the tier (a smaller window), the number of messages, keys other than
+`content` (`name`, `tool_call_id`), and how densely the text tokenizes (emoji run several tokens per character);
+`max_context_chars` bounds none of these, and `litellm_call` does not check who owns a `policy_id`. Grading the
+rejection let any caller demote any policy, so it is recorded with its own outcome label (visible in reports) and
+left ungraded.
+
+**Known gap: no model-window data.** A caller-free check, "can this policy's `max_context_chars` fit its tier's
+model window?", would need each model's context window. Loci has none: `TIER_MODEL_MAP` / `LOCI_TIER_MODEL_MAP` /
+`LOCI_LITELLM_TIER_MAP` hold model names only, `backends.toml` has no window field, and the proxy (not Loci) decides
+which provider model a tier alias such as `medium-tier` reaches, so LiteLLM's own `model_cost` table cannot be keyed
+from here. Until a window per tier alias is configured, neither `policy_store` nor `evolve_policy` checks it.
 
 Each governed row also records `context.caller`: the transport-bound agent id, else `HERMES_AGENT_ID`, else
 `"unknown"` (`caller_identity.caller_id`, the order the audit receipts use). `"unknown"` owns nothing: a call

@@ -990,7 +990,8 @@ class TestCallerFailuresDoNotDecide:
         return [(r["r_cor"], r["context"]["outcome"]) for r in _records(home, pid)]
 
     def test_the_ungraded_outcomes_and_the_floor(self):
-        assert (UNGRADED_OUTCOMES, GRADED_MAX_TOKENS_FLOOR) == (frozenset({"error", "caller_max_tokens"}), 256)
+        assert (UNGRADED_OUTCOMES, GRADED_MAX_TOKENS_FLOOR) == \
+            (frozenset({"error", "context_window_exceeded", "caller_max_tokens"}), 256)
 
     def test_proxy_errors_do_not_demote(self, home, call):
         _policy(home, "pol-e")
@@ -1015,33 +1016,40 @@ class TestCallerFailuresDoNotDecide:
     _TEXT_PARTS = [{"role": "user", "content": [{"type": "text", "text": "look"}, {"type": "text", "text": "here"}]}]
     _IMAGE_PARTS = [{"role": "user", "content": [{"type": "text", "text": "look"},
                                                  {"type": "image_url", "image_url": {"url": "data:image/png;base64,AA"}}]}]
+    _TYPE_ONLY = ('{"error": {"message": "prompt is too long", "type": "context_length_exceeded", '
+                  '"param": null, "code": null}}')
+    _TYPE_OTHER = ('{"error": {"message": "prompt is too long", "type": "invalid_request_error", '
+                   '"param": null, "code": null}}')
 
-    def _five(self, home, call, exc, **kw):
+    def _five(self, home, call, exc, model="medium-tier", **kw):
         _policy(home, "pol-w")                                   # standard tier: max_context_chars 8192
         for _ in range(5):
-            call(rec=_Recorder(exc=exc), model="medium-tier", policy_id="pol-w", **kw)
+            call(rec=_Recorder(exc=exc), model=model, policy_id="pol-w", **kw)
         out = self._evolve(home, "pol-w")
         return self._outcomes(home, "pol-w"), (out["action"], out["steps_analyzed"], out["ungraded_calls"])
 
-    _DEMOTED = ([(0.0, "context_window_exceeded")] * 5, ("demote", 5, 0))
+    _WINDOW_KEPT = ([(0.0, "context_window_exceeded")] * 5, ("keep", 0, 5))
     _KEPT = ([(0.0, "error")] * 5, ("keep", 0, 5))
 
     @pytest.mark.parametrize("exc, kw", [
         (LLMHTTPError(400, _WINDOW), {}),
         (LLMHTTPError(400, _WINDOW_CODE), {}),
         (LLMHTTPError(413, _WINDOW_CODE), {}),
+        (LLMHTTPError(400, _TYPE_ONLY), {}),
         (LLMHTTPError(400, _WINDOW), {"max_tokens": 8192}),
         (LLMHTTPError(400, _WINDOW), {"messages": _TEXT_PARTS}),
-    ], ids=["litellm-400", "code-400", "code-413", "max-tokens-at-ceiling", "text-parts"])
-    def test_a_structured_window_rejection_of_the_policys_context_demotes(self, home, call, exc, kw):
-        # The policy's max_context_chars let the context through and the caller asked for a bounded answer of
-        # text only: the rejection is the policy's failure, graded 0.0, so the policy can be demoted.
-        assert self._five(home, call, exc, **kw) == self._DEMOTED
-
-    @pytest.mark.parametrize("exc, kw", [
         (LLMHTTPError(400, _MAX_TOKENS_WINDOW), {"max_tokens": 200000}),
         (LLMHTTPError(400, _WINDOW), {"max_tokens": 8193}),
         (LLMHTTPError(400, _WINDOW), {"messages": _IMAGE_PARTS}),
+    ], ids=["litellm-400", "code-400", "code-413", "type-only-400", "max-tokens-8192", "text-parts",
+            "caller-max-tokens-200k", "max-tokens-8193", "image-part"])
+    def test_a_structured_window_rejection_is_labelled_but_not_graded(self, home, call, exc, kw):
+        # Test-weakened-because: a window rejection is the caller's to provoke (model within the tier, message
+        # count, non-content keys, token density), so it no longer demotes; it keeps its own outcome label.
+        assert self._five(home, call, exc, **kw) == self._WINDOW_KEPT
+
+    @pytest.mark.parametrize("exc, kw", [
+        (LLMHTTPError(400, _TYPE_OTHER), {}),
         (LLMHTTPError(500, '{"error": {"message": "failed to compute context length"}}'), {}),
         (LLMHTTPError(500, _WINDOW), {}),
         (LLMHTTPError(400, '{"error": {"message": "Invalid value: \'context window\'"}}'), {}),
@@ -1053,28 +1061,67 @@ class TestCallerFailuresDoNotDecide:
         (LLMHTTPError(400, '{"error": {"message": "temperature must be <= 2"}}'), {}),
         (LLMHTTPError(503, "upstream connect error"), {}),
         (urllib.error.URLError(ConnectionRefusedError(10061, "refused")), {}),
-    ], ids=["caller-max-tokens-200k", "max-tokens-over-ceiling", "image-part", "500-free-text", "500-structured",
-            "400-echoed-caller-value", "400-free-text", "413-plain", "413-json-no-code", "413-litellm-class-only",
-            "500-code", "caller-param-400", "proxy-503", "unreachable"])
-    def test_a_rejection_the_policy_did_not_cause_does_not_demote(self, home, call, exc, kw):
+    ], ids=["400-other-type", "500-free-text", "500-structured", "400-echoed-caller-value", "400-free-text",
+            "413-plain", "413-json-no-code", "413-litellm-class-only", "500-code", "caller-param-400", "proxy-503",
+            "unreachable"])
+    def test_any_other_failure_is_a_plain_error(self, home, call, exc, kw):
         assert self._five(home, call, exc, **kw) == self._KEPT
 
-    @pytest.mark.parametrize("limit, outcome", [
-        (None, "error"), (0, "error"), (3, "error"), (4, "context_window_exceeded")])
-    def test_the_grade_needs_a_policy_limit_the_counted_context_fits(self, limit, outcome):
-        # litellm_call refuses an over-limit context before the call, so the "within the limit" arm is checked here.
+    @pytest.mark.parametrize("body, outcome", [
+        (_TYPE_ONLY, "context_window_exceeded"), (_TYPE_OTHER, "error")])
+    def test_the_type_field_alone_names_a_window_rejection(self, body, outcome):
         sys.path.insert(0, str(REPO / "mcp"))
         from tools import litellm_tools
-        msgs = [{"role": "user", "content": "abcd"}]
-        assert litellm_tools._failure_outcome(LLMHTTPError(400, self._WINDOW), limit=limit, messages=msgs,
-                                              max_tokens=1024) == outcome
+        assert litellm_tools._failure_outcome(LLMHTTPError(400, body)) == outcome
+
+    # The re-review's five ways a stranger demoted any policy at f8bf7be: each now stays "keep", counted ungraded.
+    def test_attack_a_cheaper_model_within_the_tier(self, home, call, monkeypatch):
+        # The caller names the light tier's model under a standard policy: the policy cannot bound its window.
+        monkeypatch.setenv("LOCI_LITELLM_TIER_MAP", json.dumps(dict(PROXY_MAP, standard=["medium-tier", "small-ctx"])))
+        outcomes, decision = self._five(home, call, LLMHTTPError(400, self._WINDOW), model="small-ctx")
+        assert (outcomes, decision) == self._WINDOW_KEPT
+        assert [r["model_used"] for r in _records(home, "pol-w")] == ["small-ctx"] * 5
+
+    def test_attack_twenty_thousand_empty_messages(self, home, call):
+        msgs = [{"role": "user", "content": ""}] * 20000          # 0 counted chars: under any limit
+        assert self._five(home, call, LLMHTTPError(400, self._WINDOW), messages=msgs) == self._WINDOW_KEPT
+
+    def test_attack_huge_name_and_tool_call_id(self, home, call):
+        msgs = [{"role": "tool", "content": "ok", "name": "n" * 200000, "tool_call_id": "t" * 200000}]
+        assert self._five(home, call, LLMHTTPError(400, self._WINDOW), messages=msgs) == self._WINDOW_KEPT
+
+    def test_attack_emoji_density(self, home, call):
+        msgs = [{"role": "user", "content": "\U0001F600" * 8192}]   # 8192 chars, at the limit; many more tokens
+        assert self._five(home, call, LLMHTTPError(400, self._WINDOW), messages=msgs) == self._WINDOW_KEPT
+
+    def test_attack_five_strangers_then_evolve(self, home, call, monkeypatch):
+        _policy(home, "pol-w")
+        for i in range(5):
+            monkeypatch.setenv("HERMES_AGENT_ID", f"stranger-{i}")
+            call(rec=_Recorder(exc=LLMHTTPError(400, self._WINDOW_CODE)), model="medium-tier", policy_id="pol-w")
+        assert [r["context"]["caller"] for r in _records(home, "pol-w")] == [f"stranger-{i}" for i in range(5)]
+        out = self._evolve(home, "pol-w")
+        assert (out["action"], out["steps_analyzed"], out["ungraded_calls"]) == ("keep", 0, 5)
+        assert PolicyBackend(home / "policies").load("pol-w").metadata.status == "active"
+
+    def test_genuine_bad_answers_still_demote_beside_window_rejections(self, home, call):
+        # Positive twin: the same policy, five window rejections (ungraded) and five empty answers (graded 0.0).
+        _policy(home, "pol-w")
+        for _ in range(5):
+            call(rec=_Recorder(exc=LLMHTTPError(400, self._WINDOW)), model="medium-tier", policy_id="pol-w")
+            call(rec=_Recorder(content=""), model="medium-tier", policy_id="pol-w")
+        out = self._evolve(home, "pol-w")
+        assert (out["action"], out["steps_analyzed"], out["ungraded_calls"]) == ("demote", 5, 5)
+        assert PolicyBackend(home / "policies").load("pol-w").metadata.status == "demoted"
 
     def test_a_demoted_policys_window_rejection_is_not_graded(self, home, call):
+        # Test-weakened-because: the window rejection now keeps its own label; it was "error" when not applied.
         _policy(home, "pol-w", status="demoted")
         call(rec=_Recorder(exc=LLMHTTPError(400, self._WINDOW)), model="medium-tier", policy_id="pol-w",
              call_id=NOT_ON_PROBATION)
         [row] = _records(home, "pol-w")
-        assert (row["context"]["policy_applied"], row["context"]["outcome"]) == (False, "error")
+        assert (row["context"]["policy_applied"], row["context"]["outcome"]) == (False, "context_window_exceeded")
+        assert adherence_steps("pol-w", home / "adherence") == []
 
     def test_a_max_tokens_below_the_floor_does_not_demote(self, home, call):
         _policy(home, "pol-m")
@@ -1338,3 +1385,24 @@ class TestRotatedOutCallCache:
         monkeypatch.setattr(adherence_mod, "_ROTATED_CALLS", ClearedAfterSet())
         base = home / "adherence"
         assert [adherence_mod.rotated_out_call(base, "pol-k", c) for c in ("c1", "nope")] == [True, False]
+
+
+class TestRotatedFileWithABadByte:
+    def _bad_rotated(self, home, pid="pol-b"):
+        _adh(home, pid, 2, 1.0)                                    # c0, c1
+        base = home / "adherence"
+        main = base / f"{pid}.jsonl"
+        main.write_bytes(b'{"call_id": "\xff\xfe broken"}\n' + main.read_bytes())
+        main.rename(base / f"{pid}.jsonl.1")
+        _adh(home, pid, 1, 1.0, start=5)                           # c5 in the live file
+
+    def test_an_unknown_call_is_not_rotated_out(self, home, monkeypatch):
+        monkeypatch.setattr(adherence_mod, "_ROTATED_CALLS", {})
+        self._bad_rotated(home)
+        assert adherence_mod.rotated_out_call(home / "adherence", "pol-b", "nope") is False
+
+    def test_a_call_beside_the_bad_line_is_still_rotated_out(self, home, monkeypatch):
+        monkeypatch.setattr(adherence_mod, "_ROTATED_CALLS", {})
+        self._bad_rotated(home)
+        assert [adherence_mod.rotated_out_call(home / "adherence", "pol-b", c) for c in ("c0", "c1", "c5")] == \
+            [True, True, False]

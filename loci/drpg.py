@@ -357,8 +357,8 @@ def scan_adherence(policy_id: str, adherence_dir: Optional[Path] = None, limit: 
 
     Rows at or before *since* (the policy's ``metadata.status_since``) are not read.  Refusals
     (``loci.adherence.REFUSAL_OUTCOMES``: the policy refused the call, the model never ran) are counted in
-    ``refused`` and never graded; so are ``UNGRADED_OUTCOMES`` (proxy errors, failures under a caller's own
-    max_tokens cap), in ``ungraded``.  Labels come from ``labels/<policy_id>.jsonl`` and apply only when their caller
+    ``refused`` and never graded; so are ``UNGRADED_OUTCOMES`` (proxy errors, provider context-window
+    rejections, failures under a caller's own max_tokens cap), in ``ungraded``.  Labels come from ``labels/<policy_id>.jsonl`` and apply only when their caller
     is the caller recorded on the governed row, and that caller is identified (not ``UNKNOWN_CALLER``).
     """
     base = Path(adherence_dir) if adherence_dir is not None else default_adherence_dir()

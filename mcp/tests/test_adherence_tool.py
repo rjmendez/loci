@@ -116,3 +116,17 @@ def test_a_label_for_a_call_in_the_window_is_applied(tmp_path, monkeypatch):
     _governed_by(tmp_path / "adh", "agent-a")
     assert _call("pol-ok") == {"recorded": True, "policy_id": "pol-ok", "call_id": "c1", "label": True}
     assert not (tmp_path / "adh" / "manual").exists()
+
+
+def test_a_rotated_file_with_a_bad_byte_still_reports_rotated_out(tmp_path, monkeypatch):
+    from loci import adherence as adherence_mod
+    monkeypatch.setattr(adherence_mod, "_ROTATED_CALLS", {})
+    monkeypatch.setenv("LOCI_ADHERENCE_DIR", str(tmp_path / "adh"))
+    monkeypatch.setenv("HERMES_AGENT_ID", "agent-a")
+    _governed_by(tmp_path / "adh", "agent-a")
+    main = tmp_path / "adh" / "pol-ok.jsonl"
+    main.write_bytes(b"\xff\n" + main.read_bytes())
+    _rotate(tmp_path / "adh")
+    assert _call("pol-ok") == {"recorded": False, "policy_id": "pol-ok", "call_id": "c1", "status": "rotated_out",
+                               "error": "call c1 has rotated out of the evolution window; not labelled"}
+    assert not (tmp_path / "adh" / "manual").exists()
