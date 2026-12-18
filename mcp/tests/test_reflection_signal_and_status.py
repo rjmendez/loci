@@ -166,7 +166,7 @@ class TestTickResultFitsInAContextWindow(unittest.TestCase):
             patch.object(server, "_process_reflection_item", side_effect=[_summary("process_log", errors={"disk full": 3})]),
             patch.object(server, "investigation_store", side_effect=lambda **k: json.dumps({"stored": True})),
             patch.object(server, "REFLECTION_SIGNATURE_OBSERVE_LIMIT", 10 ** 6),
-            patch.object(server, "_prune_signature_observations", side_effect=lambda m: m),
+            patch.object(server, "_prune_signature_observations", side_effect=lambda m, **k: m),
         ]
         for p in patches:
             p.start()
