@@ -15,6 +15,7 @@ import pytest
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
+import inv_store  # noqa: E402
 import legacy_env  # noqa: E402
 import server  # noqa: E402
 
@@ -91,11 +92,13 @@ def _hook_count(hook, inv) -> "int | None":
 @pytest.mark.parametrize("loader", ["default", "stdlib"])
 @pytest.mark.parametrize("name", sorted(FIXTURES))
 def test_hook_and_list_tool_count_the_same(hook, tmp_path, monkeypatch, name, loader):
-    """`stdlib` forces the hook's fallback parser, the one a python without
-    orjson (WSL's python3) runs; it must count what orjson counts."""
+    """`stdlib` forces both sides onto their fallback parser, the one a python
+    without orjson runs (WSL's python3; CI, which installs mcp `.[test]` and
+    not the `perf` extra). Either way both must count what orjson counts."""
     content, expected = FIXTURES[name]
     if loader == "stdlib":
         monkeypatch.setattr(hook, "_findings_loads", hook._strict_json_loads)
+        monkeypatch.setattr(inv_store, "_json_loads", inv_store._strict_json_loads)
     monkeypatch.delenv("LOCI_INVESTIGATIONS_DIR", raising=False)
     monkeypatch.setenv("LOCI_MEMORY_DIR", str(tmp_path))
     monkeypatch.setattr(server, "MEMORY_DIR", Path(legacy_env.memory_dir()))
@@ -122,3 +125,65 @@ def test_hook_and_server_resolve_the_same_dir(hook, tmp_path, monkeypatch, env):
     for var, sub in env.items():
         monkeypatch.setenv(var, str(tmp_path / sub))
     assert Path(hook._investigations_dir()) == Path(legacy_env.memory_dir())
+
+
+def _fresh_inv_store(monkeypatch, orjson_module):
+    """inv_store loaded afresh with orjson importable or blocked."""
+    monkeypatch.setitem(sys.modules, "orjson", orjson_module)
+    spec = importlib.util.spec_from_file_location(
+        "_inv_store_parity", Path(inv_store.__file__))
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def test_inv_store_falls_back_to_the_strict_parser_without_orjson(monkeypatch):
+    mod = _fresh_inv_store(monkeypatch, None)
+    assert mod._json_loads is mod._strict_json_loads
+    with pytest.raises(ValueError, match="non-finite number"):
+        mod._json_loads('{"v": NaN}')
+
+
+def test_inv_store_prefers_orjson_when_importable(monkeypatch):
+    """Twin: a recording stand-in for orjson is what _json_loads calls."""
+    calls = []
+
+    class _RecordingOrjson:
+        @staticmethod
+        def loads(b):
+            calls.append(b)
+            return {"parsed": b}
+
+        @staticmethod
+        def dumps(obj):
+            return json.dumps(obj).encode("utf-8")
+
+    mod = _fresh_inv_store(monkeypatch, _RecordingOrjson)
+    assert mod._json_loads('{"v": NaN}') == {"parsed": '{"v": NaN}'}
+    assert calls == ['{"v": NaN}']
+
+
+@pytest.mark.parametrize("text", [
+    '{"v": NaN}', '{"v": Infinity}', '{"v": -Infinity}', '{"v": 1e400}', '{"v": -1e400}',
+    '{"v": 2' + "0" * 308 + '}', '{"t": "\\ud800"}', '{"t": "\\uDC00"}', '{"\\udc00": 1}',
+    '{"t": ["ok", "\\ud83d"]}', '{"t": "raw \ud800"}',
+])
+def test_hook_and_server_strict_parsers_reject_the_same_rows(hook, text):
+    with pytest.raises(ValueError, match="non-finite number|lone surrogate"):
+        hook._strict_json_loads(text)
+    with pytest.raises(ValueError, match="non-finite number|lone surrogate"):
+        inv_store._strict_json_loads(text)
+
+
+@pytest.mark.parametrize("text, expected", [
+    ('{"v": 1.5e300, "n": -0}', {"v": 1.5e300, "n": 0}),
+    ('{"v": 17976931348623157' + "0" * 292 + '}', {"v": 17976931348623157 * 10 ** 292}),
+    ('{"t": "pair \\ud83d\\ude00", "u": "\\uDBFF\\uDFFF"}', {"t": "pair \U0001F600", "u": "\U0010ffff"}),
+    ('{"t": "raw \U0001F600 \u00e9"}', {"t": "raw \U0001F600 \u00e9"}),
+    (b'{"t": "bytes"}', {"t": "bytes"}),
+])
+def test_hook_and_server_strict_parsers_accept_the_same_rows(hook, text, expected):
+    """Twin: finite numbers, surrogate pairs and raw non-BMP text parse on both."""
+    if not isinstance(text, bytes):
+        assert hook._strict_json_loads(text) == expected
+    assert inv_store._strict_json_loads(text) == expected

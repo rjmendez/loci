@@ -15,6 +15,7 @@ from __future__ import annotations
 import fcntl
 import json
 import logging
+import math
 import os
 import re
 import tempfile
@@ -49,6 +50,79 @@ def _escape_splitlines(s: str) -> str:
     return s
 
 
+# Stdlib fallback with orjson's accept/reject set: json.loads accepts NaN,
+# Infinity, -Infinity, floats or integer literals past DBL_MAX, and lone
+# surrogates; orjson rejects them all. Without this a row was a record on an
+# install without orjson (CI, which installs `.[test]` and not the `perf`
+# extra) and corrupt on one with it. scripts/hooks/session_end_sync.py carries
+# the same parser (it runs standalone); mcp/tests/test_wiring_obligation_parity.py
+# pins the two together.
+_SURROGATE = re.compile("[\ud800-\udfff]")
+_ESCAPED_SURROGATE = re.compile(r"\\u[dD][89a-fA-F]")
+_SAFE_INT_DIGITS = 308  # every integer of up to 308 digits is below DBL_MAX
+
+
+def _reject_constant(name):
+    raise ValueError(f"non-finite number {name}")
+
+
+def _finite_float(text):
+    value = float(text)
+    if math.isinf(value):
+        raise ValueError(f"non-finite number {text}")
+    return value
+
+
+def _finite_int(text):
+    value = int(text)
+    if len(text) > _SAFE_INT_DIGITS:
+        try:
+            float(value)
+        except OverflowError:
+            raise ValueError(f"non-finite number {text[:20]}...") from None
+    return value
+
+
+def _may_hold_surrogate(text: str) -> bool:
+    if _ESCAPED_SURROGATE.search(text):
+        return True
+    if text.isascii():
+        return False
+    try:
+        text.encode("utf-8")
+    except UnicodeEncodeError:
+        return True
+    return False
+
+
+def _has_lone_surrogate(obj) -> bool:
+    stack = [obj]
+    while stack:
+        item = stack.pop()
+        if isinstance(item, str):
+            if _SURROGATE.search(item):
+                return True
+        elif isinstance(item, dict):
+            stack.extend(item.keys())
+            stack.extend(item.values())
+        elif isinstance(item, list):
+            stack.extend(item)
+    return False
+
+
+_STRICT_DECODER = json.JSONDecoder(parse_constant=_reject_constant, parse_float=_finite_float,
+                                   parse_int=_finite_int)
+
+
+def _strict_json_loads(text):
+    if isinstance(text, (bytes, bytearray, memoryview)):
+        text = bytes(text).decode("utf-8")
+    obj = _STRICT_DECODER.decode(text)
+    if _may_hold_surrogate(text) and _has_lone_surrogate(obj):
+        raise ValueError("lone surrogate in string")
+    return obj
+
+
 try:
     import orjson as _orjson
 
@@ -59,8 +133,7 @@ try:
         return _escape_splitlines(_orjson.dumps(obj).decode("utf-8"))
 
 except ImportError:
-    def _json_loads(b):  # type: ignore[misc]
-        return json.loads(b)
+    _json_loads = _strict_json_loads  # type: ignore[assignment]
 
     def _json_dumps(obj) -> str:  # type: ignore[misc]
         return _escape_splitlines(json.dumps(obj, ensure_ascii=False))
