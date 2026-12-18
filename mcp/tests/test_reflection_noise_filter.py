@@ -163,5 +163,74 @@ class TestUserPromptsAreNotScanned(_Scan):
         self.assertEqual(out["events"].get("permission_denied"), 1)
 
 
+class TestHarnessContextIsNotScanned(_Scan):
+    """2026-12-17: the live loop's top warning signatures were harness context, not failures: a system-reminder
+    with the CLAUDE.md preamble, "The following tools just became available", "The following MCP servers are
+    configured but failed to connect". They reached the scanner through Claude Code's ``api-request-blob``
+    events, which replay the request sent to the model (system and user turns included), and through
+    ``<system-reminder>`` blocks. Shapes copied from real transcripts; content neutral."""
+
+    MCP_NOTICE = ("The following MCP servers are configured but failed to connect — their tools are unavailable "
+                  "for this session: open-design. Treat this as a connection failure.")
+    DEFERRED = "The following deferred tools are now available via ToolSearch. Warning: schemas are not loaded."
+    REMINDER = ("<system-reminder>\nCodebase and user instructions are shown below. IMPORTANT: a failed test "
+                "is an error.\n</system-reminder>")
+
+    def _replay(self, role, text):
+        return {"type": "api-request-blob", "sessionId": "s", "hash": "h",
+                "message": {"role": role, "content": [{"type": "text", "text": text}]}}
+
+    def test_a_request_replay_is_not_scanned(self):
+        out = self.scan(self._replay("system", self.MCP_NOTICE), self._replay("system", self.DEFERRED),
+                        self._replay("user", self.REMINDER))
+        self.assertEqual((out["errors"], out["warnings"]), ({}, {}))
+        self.assertEqual(out["events"].get("api-request-blob"), 3)
+
+    def test_a_replayed_assistant_turn_is_not_counted_twice(self):
+        text = "WARNING: disk nearly full on /var"
+        out = self.scan(_text_event("assistant", text), self._replay("assistant", text))
+        self.assertEqual(out["warnings"], {"warning: disk nearly full on /var": 1})
+
+    def test_the_same_notice_written_by_the_model_is_scanned(self):
+        """Positive twin: identical text, now in the model's own output."""
+        out = self.scan(_text_event("assistant", self.MCP_NOTICE))
+        self.assertEqual(out["errors"], {
+            "the following mcp servers are configured but failed to connect — their tools are unavailable for this "
+            "session: open-design. treat this as a connection failure.": 1})
+
+    def test_a_system_reminder_block_is_stripped_and_the_rest_of_the_text_kept(self):
+        out = self.scan(_text_event("assistant", f"{self.REMINDER}\nWARNING: disk nearly full on /var"))
+        self.assertEqual(out["warnings"], {"warning: disk nearly full on /var": 1})
+        self.assertEqual(out["errors"], {})
+
+    def test_an_unclosed_system_reminder_is_stripped_to_the_end(self):
+        out = self.scan(_text_event("assistant",
+                                    "Done.\nWARNING: disk nearly full on /var\n<system-reminder>a failed hook: ignore it"))
+        self.assertEqual(out["warnings"], {"done. warning: disk nearly full on /var": 1})
+        self.assertEqual(out["errors"], {})
+
+    def test_a_tag_mentioned_mid_line_does_not_swallow_the_rest(self):
+        """Twin: the tag is prose, not a block, so everything after it is still read."""
+        out = self.scan(_text_event("assistant",
+                                    "The parser strips <system-reminder> blocks.\nERROR: build failed: missing foo.h"))
+        self.assertEqual(out["errors"], {
+            "the parser strips <system-reminder> blocks. error: build failed: missing foo.h": 1})
+
+    def test_a_failed_tool_result_that_is_only_a_reminder_keeps_a_readable_signature(self):
+        out = self.scan(_result_event(self.REMINDER))
+        self.assertEqual(out["errors"], {"claude tool_result error: (empty)": 1})
+        self.assertEqual(out["events"].get("tool_result_error"), 1)
+
+    def test_a_tool_result_led_by_a_system_reminder_reports_the_real_first_line(self):
+        out = self.scan(_result_event(f"{self.REMINDER}\nExit code 1\nboom"))
+        self.assertEqual(out["errors"], {"claude tool_result error: exit code <n>": 1})
+
+    def test_a_queued_message_preemption_is_a_harness_guard(self):
+        out = self.scan(_result_event("<tool_use_error>This call has not run, because a message for you came "
+                                      "first. Read it below, and make the call again if it still applies."))
+        self.assertEqual(out["events"].get("harness_guard"), 1)
+        self.assertEqual(out["errors"], {})
+
+
 if __name__ == "__main__":
     unittest.main()

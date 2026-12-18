@@ -903,25 +903,8 @@ def _entity_lookup_cascade(
 # None = use the shipped verify.py default; tests set a stub.
 _verify_gen_fn = None
 
-# Closed extension set, not "letters after a dot": keeps prose like "e.g." from parsing as a file.
-_CODE_REF_EXTS = (
-    "pyi|pyx|py|ipynb|"
-    "tsx|ts|jsx|js|mjs|cjs|vue|svelte|"
-    "kts|kt|java|scala|sc|groovy|gradle|"
-    "cpp|cxx|cc|hpp|hxx|hh|c|h|"
-    "rs|go|rb|php|swift|mm|m|cs|dart|lua|"
-    "sh|bash|zsh|fish|ps1|"
-    "sql|proto|graphql|"
-    "html|htm|css|scss|sass|less|"
-    "json|jsonl|yaml|yml|toml|ini|cfg|conf|xml|"
-    "md|rst|txt|"
-    "tf|hcl|dockerfile|mk|cmake|bzl"
-)
-# Trailing lookahead stops "file.pyc" from matching on the "py" prefix.
-_FILE_REF_RE = re.compile(
-    r"\b((?:[\w.\-]+/)*[\w.\-]+\.(?:" + _CODE_REF_EXTS + r"))(?![\w.\-])(?::(\d+))?",
-    re.IGNORECASE,
-)
+# The path grammar lives in code_ref_paths so scripts (merge_reverify) read citations the same way.
+from code_ref_paths import CODE_REF_EXTS as _CODE_REF_EXTS, FILE_REF_RE as _FILE_REF_RE  # noqa: E402,F401
 
 
 
@@ -1313,17 +1296,28 @@ def _read_tail_lines(path: Path, *, max_lines: int, max_bytes: int) -> list[str]
     return text.splitlines()[-max_lines:]
 
 
-def _prune_signature_observations(observations: dict) -> dict:
+def _prune_signature_observations(observations: dict, protect: Optional[set] = None) -> dict:
+    """Bound a signature-observation map to ``REFLECTION_SIGNATURE_MAP_LIMIT`` entries.
+
+    Dict order is recency (``_reflection_filter_signatures`` moves every sighting to the end). Over the bound, the
+    least valuable entries go: lowest observation count first, oldest first among equals. Signatures in
+    ``protect`` (the ones seen this tick) go last, so a new pattern is kept even when every older entry has been
+    seen more often. Keeping the top-N by count instead (before 2026-12) dropped every new pattern once the map
+    filled, because a new pattern always has the lowest count.
+    """
     if not isinstance(observations, dict):
         return {}
-    if len(observations) <= REFLECTION_SIGNATURE_MAP_LIMIT:
-        return {str(k): int(v) for k, v in observations.items()}
+    clean = {str(k): int(v) for k, v in observations.items()}
+    excess = len(clean) - REFLECTION_SIGNATURE_MAP_LIMIT
+    if excess <= 0:
+        return clean
+    protect = protect or set()
     ranked = sorted(
-        ((str(k), int(v)) for k, v in observations.items()),
-        key=lambda item: item[1],
-        reverse=True,
-    )[:REFLECTION_SIGNATURE_MAP_LIMIT]
-    return dict(ranked)
+        enumerate(clean.items()),
+        key=lambda item: (item[1][0] in protect, item[1][1], item[0]),
+    )
+    evict = {key for _, (key, _count) in ranked[:excess]}
+    return {k: v for k, v in clean.items() if k not in evict}
 
 
 def _ensure_investigation_exists(investigation_id: str, *, title: str, context: str) -> None:
@@ -1349,6 +1343,24 @@ def _ensure_investigation_exists(investigation_id: str, *, title: str, context: 
         _save_manifest(manifest)
 
 
+# Harness context injected into a transcript (CLAUDE.md, tool and MCP notices, task reminders) arrives wrapped in
+# <system-reminder>; it is the harness talking, never a failure. A closed block goes wherever it is; an unclosed
+# one runs to the end of the text only when the tag opens a line (a block the transcript cut short). A tag named
+# mid-line is prose ("the parser strips <system-reminder> blocks") and the rest of the text is kept.
+_REFLECTION_SYSTEM_REMINDER_RE = re.compile(r"<system-reminder\b[^>]*>.*?</system-reminder>", re.S | re.I)
+_REFLECTION_SYSTEM_REMINDER_UNCLOSED_RE = re.compile(r"(?:^|\n)[ \t]*<system-reminder\b[^>]*>.*\Z", re.S | re.I)
+
+
+def _reflection_strip_harness_context(text: str) -> str:
+    out = _REFLECTION_SYSTEM_REMINDER_RE.sub(" ", str(text or ""))
+    return _REFLECTION_SYSTEM_REMINDER_UNCLOSED_RE.sub("\n", out)
+
+
+# "tool": "Bash" (JSON), tool=Bash, toolName: Bash. The name must start with a word character: the old pattern
+# matched the ':' of '"tool": "Bash"' and reported the tool ":".
+_REFLECTION_TOOL_FIELD_RE = re.compile(r"\btool(?:Name|_name)?\"?\s*[=:]\s*\"?([A-Za-z0-9_][A-Za-z0-9_.:-]*)")
+
+
 @dataclass
 class _ReflectionScan:
     event_counts: Counter = field(default_factory=Counter)
@@ -1360,6 +1372,9 @@ class _ReflectionScan:
     sampling_mode: str = "full"
 
     def scan_line(self, line: str, severity: str | None = None) -> None:
+        line = _reflection_strip_harness_context(line)
+        if not line.strip():
+            return
         line = _reflection_scrub(line)
         canon = _canonicalize_reflection_signature(line)
         severity = severity or _reflection_line_severity(line)
@@ -1383,7 +1398,37 @@ def _scan_temp_ingest(file_path: Path, scan: "_ReflectionScan") -> None:
         scan.scan_line(content[:20000])
 
 
+def _scan_copilot_session_event(event_type: str, data: dict, scan: "_ReflectionScan",
+                                call_tools: dict) -> None:
+    """Copilot CLI session-state events ({"type": "tool.execution_start", "data": {...}}).
+
+    Only the model's own text and real failures are scanned; user, system and hook events are the harness.
+    """
+    if event_type == "tool.execution_start":
+        name = str(data.get("toolName") or "")
+        if name:
+            scan.tool_counts[name] += 1
+            call_tools[str(data.get("toolCallId") or "")] = name
+    elif event_type == "tool.execution_complete":
+        if data.get("success") is False:
+            err = data.get("error")
+            msg = err.get("message") if isinstance(err, dict) else err
+            first = next((ln for ln in _reflection_text_of(msg or "").splitlines() if ln.strip()), "")
+            name = call_tools.get(str(data.get("toolCallId") or ""), "unknown")
+            scan.event_counts["tool_result_error"] += 1
+            scan.scan_line(f"copilot tool error: {name}: {first[:160]}", severity="error")
+    elif event_type == "session.error":
+        scan.scan_line(
+            f"copilot session error: {data.get('errorType') or 'unknown'}: "
+            f"{_reflection_text_of(data.get('message') or '')[:160]}",
+            severity="error",
+        )
+    elif event_type == "assistant.message":
+        scan.scan_line(_reflection_text_of(data.get("content") or ""))
+
+
 def _scan_session_event(file_path: Path, scan: "_ReflectionScan", max_lines: int) -> None:
+    call_tools: dict[str, str] = {}
     with file_path.open("r", encoding="utf-8", errors="ignore") as fh:
         for raw in fh:
             if scan.lines_scanned >= max_lines:
@@ -1400,6 +1445,9 @@ def _scan_session_event(file_path: Path, scan: "_ReflectionScan", max_lines: int
                 continue
             event_type = str(event.get("type") or event.get("event") or "unknown")
             scan.event_counts[event_type] += 1
+            if isinstance(event.get("data"), dict):
+                _scan_copilot_session_event(event_type, event["data"], scan, call_tools)
+                continue
             tool_name = event.get("tool_start_name") or event.get("tool_complete_name") or event.get("tool_name")
             if tool_name:
                 scan.tool_counts[str(tool_name)] += 1
@@ -1437,7 +1485,8 @@ _CLAUDE_HARNESS_GUARD_RE = re.compile(
     r"remove-item on system path .{0,200}? is blocked|"
     r"refusing to (?:read|write) |"
     r"the server-side auto mode classifier gave no verdict|"
-    r"output does not match required schema)",
+    r"output does not match required schema|"
+    r"this call has not run, because a message for you came first)",
     re.I,
 )
 
@@ -1456,7 +1505,7 @@ def _scan_claude_blocks(blocks: list, scan: "_ReflectionScan") -> None:
     for block in blocks:
         if not isinstance(block, dict) or block.get("type") != "tool_result":
             continue
-        text = _reflection_text_of(block.get("content"))[:600]
+        text = _reflection_strip_harness_context(_reflection_text_of(block.get("content"))).strip()[:600]
         if _CLAUDE_PERMISSION_DENIED_RE.search(text):
             scan.event_counts["permission_denied"] += 1
             scan.scan_line("claude tool permission denied", severity="warning")
@@ -1466,12 +1515,64 @@ def _scan_claude_blocks(blocks: list, scan: "_ReflectionScan") -> None:
                 scan.event_counts["harness_guard"] += 1
                 continue
             scan.event_counts["tool_result_error"] += 1
-            scan.scan_line(f"claude tool_result error: {first[:160]}", severity="error")
+            # A failed result whose only content was harness context still failed; say so readably.
+            scan.scan_line(f"claude tool_result error: {first[:160] or '(empty)'}", severity="error")
+
+
+_HERMES_AUDIT_FLAGGED = ("WARN", "DENY", "BLOCK", "INJECTION")
+
+
+def _hermes_audit_verdict(decision: str) -> str:
+    """``WARN(dangerous:rm -rf (recursive)) paths=[...]`` -> ``WARN(dangerous:rm -rf (recursive))``.
+
+    The label and its balanced parenthesised reason; trailing per-call detail (matched paths) is dropped.
+    """
+    start = decision.find("(")
+    if start < 0:
+        return decision.split()[0] if decision.split() else ""
+    depth = 0
+    for i in range(start, len(decision)):
+        if decision[i] == "(":
+            depth += 1
+        elif decision[i] == ")":
+            depth -= 1
+            if depth == 0:
+                return decision[:i + 1]
+    return decision  # unbalanced: keep it all
+
+
+def _scan_hermes_audit_record(raw: str, scan: "_ReflectionScan") -> bool:
+    """tool-audit.log record: {"ts", "session", "tool", "decision", "input_preview"}. True when it was one.
+
+    A JSON line without a ``decision`` (an errors.log or agent.log entry that names a tool) is not an audit
+    record: it falls through to the levelled scan so a real error is still an error.
+
+    The input preview is the command the agent asked for, not output, so it is never scanned; a call the guard
+    flagged is one warning keyed by decision and tool.
+    """
+    if not raw.lstrip().startswith("{"):
+        return False
+    try:
+        record = json.loads(raw)
+    except ValueError:
+        return False
+    if not isinstance(record, dict) or not record.get("tool") or "decision" not in record:
+        return False
+    tool = str(record["tool"])
+    scan.tool_counts[tool] += 1
+    decision = str(record.get("decision") or "")
+    if decision.upper().startswith(_HERMES_AUDIT_FLAGGED):
+        # The verdict and its reason only; trailing detail (matched paths, previews) varies per call.
+        verdict = _hermes_audit_verdict(decision.strip())
+        scan.scan_line(f"hermes tool-audit {verdict[:80]}: {tool}", severity="warning")
+    return True
 
 
 def _scan_hermes_log_line(raw: str, scan: "_ReflectionScan") -> None:
     scan.lines_scanned += 1
     scan.bytes_scanned += len(raw.encode("utf-8", errors="ignore"))
+    if _scan_hermes_audit_record(raw, scan):
+        return
     level = _HERMES_LEVEL_RE.search(raw[:80])
     if level:
         lv = level.group(1).upper()
@@ -1484,7 +1585,7 @@ def _scan_hermes_log_line(raw: str, scan: "_ReflectionScan") -> None:
         scan.scan_line(raw, severity="error")
     else:
         scan.scan_line(raw)
-    m = re.search(r"\btool(?:Name|_name)?[=:\"]+\s*([a-zA-Z0-9_.:-]+)", raw)
+    m = _REFLECTION_TOOL_FIELD_RE.search(raw)
     if m:
         scan.tool_counts[m.group(1)] += 1
 
@@ -1521,7 +1622,10 @@ def _scan_claude_code_event(file_path: Path, scan: "_ReflectionScan", max_lines:
             # Claude Code event schema: {"type": "...", "message": {...}, "attachments": [...]}
             event_type = str(event.get("type") or "unknown")
             scan.event_counts[event_type] += 1
-            # Tool names appear in attachments list as {"toolName": "..."} entries
+            # "api-request-blob" is the request Claude Code sent: a replay of earlier turns plus the system and
+            # user context the harness injected (tool and MCP notices, reminders). Nothing in it is new.
+            if event_type == "api-request-blob":
+                continue
             for attachment in (event.get("attachments") or []):
                 if isinstance(attachment, dict):
                     tool_name = attachment.get("toolName") or attachment.get("tool_name")
@@ -1529,8 +1633,14 @@ def _scan_claude_code_event(file_path: Path, scan: "_ReflectionScan", max_lines:
                         scan.tool_counts[str(tool_name)] += 1
             # Message content is nested under "message" with role/content structure
             message = event.get("message") or {}
+            role = message.get("role") if isinstance(message, dict) else None
             if isinstance(message, dict):
                 content = message.get("content") or ""
+                if isinstance(content, list) and event_type == "assistant":
+                    # Tool calls are tool_use blocks in the model's own messages.
+                    for block in content:
+                        if isinstance(block, dict) and block.get("type") == "tool_use" and block.get("name"):
+                            scan.tool_counts[str(block["name"])] += 1
                 if isinstance(content, list):
                     # content may be a list of blocks: [{"type": "text", "text": "..."}]
                     _scan_claude_blocks(content, scan)
@@ -1547,7 +1657,7 @@ def _scan_claude_code_event(file_path: Path, scan: "_ReflectionScan", max_lines:
             # A user-role message is a prompt, a pasted report or a harness notice (workflow task text, teammate
             # messages, system notifications), never a runtime failure. Failed tool results arrive in user-role
             # events too, but as blocks, and _scan_claude_blocks has already read those.
-            if event_type != "user":
+            if event_type != "user" and role not in ("user", "system"):
                 scan.scan_line(joined)
             # API error entries: assistant message flagged isApiErrorMessage, or a system api_error.
             if event.get("isApiErrorMessage") or event.get("subtype") == "api_error" or event.get("error"):
@@ -1568,7 +1678,7 @@ def _scan_process_log(file_path: Path, scan: "_ReflectionScan", max_lines: int) 
             scan.lines_scanned += 1
             scan.bytes_scanned += len(raw.encode("utf-8", errors="ignore"))
             scan.scan_line(raw)
-            m = re.search(r"\btool(?:Name)?[=:\"]+([a-zA-Z0-9_.:-]+)", raw)
+            m = _REFLECTION_TOOL_FIELD_RE.search(raw)
             if m:
                 scan.tool_counts[m.group(1)] += 1
     else:
@@ -1579,7 +1689,7 @@ def _scan_process_log(file_path: Path, scan: "_ReflectionScan", max_lines: int) 
                 scan.lines_scanned += 1
                 scan.bytes_scanned += len(raw.encode("utf-8", errors="ignore"))
                 scan.scan_line(raw)
-                m = re.search(r"\btool(?:Name)?[=:\"]+([a-zA-Z0-9_.:-]+)", raw)
+                m = _REFLECTION_TOOL_FIELD_RE.search(raw)
                 if m:
                     scan.tool_counts[m.group(1)] += 1
 
@@ -2111,7 +2221,8 @@ def _cited_global_receipts(findings: list[dict]) -> list[dict]:
     return out
 
 
-def _compute_self_check(investigation_id: str, llm_verify: bool = False) -> dict:
+def _compute_self_check(investigation_id: str, llm_verify: bool = False, *,
+                        deadline=None, cache=None) -> dict:
     """Run provenance + contradiction inline over an investigation's JSONL.
 
     Pure over the JSONL — does NOT require qdrant. Returns the raw verdict lists
@@ -2127,6 +2238,23 @@ def _compute_self_check(investigation_id: str, llm_verify: bool = False) -> dict
     false positives and adds the semantic negations token overlap misses. Stays
     fail-open — if embeddings/LLM are unreachable the lexical verdicts pass
     through unchanged.
+
+    ``deadline``/``cache`` go to the LLM pass (see memory_self_check). A deadline that
+    passes mid-pass raises ``memcheck.budget.BudgetExhausted``.
+    """
+    computed = _self_check_base(investigation_id)
+    if llm_verify:
+        _self_check_llm(computed, deadline=deadline, cache=cache)
+    computed.pop("_findings", None)
+    computed.pop("_audit_entries", None)
+    return computed
+
+
+def _self_check_base(investigation_id: str) -> dict:
+    """The offline part of _compute_self_check: everything but the LLM pass.
+
+    Fast (pure JSONL, no network). Carries ``_findings``/``_audit_entries`` so
+    ``_self_check_llm`` can run later without re-reading the store.
     """
     raw_findings = _read_jsonl(_inv_dir(investigation_id) / "findings.jsonl")
     retracted = _load_retracted_ids(investigation_id)
@@ -2174,36 +2302,65 @@ def _compute_self_check(investigation_id: str, llm_verify: bool = False) -> dict
         superseded = []
         check_status["supersession"] = f"failed: {exc!r}"
 
-    if llm_verify:
-        try:
-            from memcheck.checks.contradiction_llm import verify_and_merge
+    computed = {
+        "unsupported_observed": unsupported,
+        "contradictions": contradictions,
+        "superseded": superseded,
+        "hallucination_candidates": [],
+        "audit_lane": audit_lane,
+        "check_status": check_status,
+        "_findings": findings,
+        "_audit_entries": audit_entries,
+    }
+    _self_check_candidates(computed)
+    return computed
 
-            contradictions = verify_and_merge(findings, contradictions)
-            check_status["llm_verify"] = "applied"
-        except Exception as exc:  # fail-open — keep lexical verdicts on any error
-            logger.warning("llm contradiction verify failed, keeping lexical: %r", exc)
-            check_status["llm_verify"] = f"fallback_lexical: {exc!r}"
 
+def _self_check_candidates(computed: dict) -> None:
+    """(Re)derive hallucination candidates from the current verdict lists, in place."""
+    check_status = computed["check_status"]
     try:
-        candidates = _hallucination_candidates(
-            findings, audit_entries, unsupported, contradictions
+        computed["hallucination_candidates"] = _hallucination_candidates(
+            computed["_findings"], computed["_audit_entries"],
+            computed["unsupported_observed"], computed["contradictions"],
         )
         # Candidates need both inputs; a failed input makes an empty list meaningless.
         inputs_ok = check_status["provenance"] == "ok" and check_status["contradiction"] == "ok"
         check_status["hallucination_candidates"] = "ok" if inputs_ok else "incomplete"
     except Exception as exc:  # fail-open
         logger.warning("hallucination-candidate surfacing failed, degrading: %r", exc)
-        candidates = []
+        computed["hallucination_candidates"] = []
         check_status["hallucination_candidates"] = f"failed: {exc!r}"
 
-    return {
-        "unsupported_observed": unsupported,
-        "contradictions": contradictions,
-        "superseded": superseded,
-        "hallucination_candidates": candidates,
-        "audit_lane": audit_lane,
-        "check_status": check_status,
-    }
+
+def _self_check_llm(computed: dict, *, deadline=None, cache=None) -> None:
+    """The LLM contradiction pass over a ``_self_check_base`` result, in place.
+
+    Replaces the lexical contradictions with the LLM-verified set and re-derives the
+    candidates. Fail-open to the lexical verdicts on any backend error, but
+    ``BudgetExhausted`` propagates and leaves ``computed`` untouched.
+    """
+    from memcheck.budget import BudgetExhausted
+    check_status = computed["check_status"]
+    try:
+        from memcheck.checks.contradiction_llm import verify_and_merge
+
+        judge_stats: dict = {}
+        contradictions = verify_and_merge(computed["_findings"], computed["contradictions"],
+                                          cache=cache, deadline=deadline, stats=judge_stats)
+        failed = judge_stats.get("failed", 0)
+        # A pair the judge never answered is unchecked, not "no contradiction".
+        check_status["llm_verify"] = (
+            f"incomplete: judge failed on {failed} of {judge_stats.get('pairs', 0)} pairs"
+            if failed else "applied"
+        )
+        computed["contradictions"] = contradictions
+    except BudgetExhausted:
+        raise
+    except Exception as exc:  # fail-open — keep lexical verdicts on any error
+        logger.warning("llm contradiction verify failed, keeping lexical: %r", exc)
+        check_status["llm_verify"] = f"fallback_lexical: {exc!r}"
+    _self_check_candidates(computed)
 
 
 def _audit_lane_status(findings: list[dict], audit_entries: list[dict]) -> dict:
@@ -4643,8 +4800,10 @@ def _reflection_filter_signatures(
     suppressed_hits = 0
     suppressed_signatures = 0
     for sig, count in raw.items():
-        observed_count = int(observations.get(sig) or 0)
+        # pop + re-insert: dict order is recency, which _prune_signature_observations evicts by.
+        observed_count = int(observations.pop(sig, 0) or 0)
         if observed_count >= REFLECTION_SIGNATURE_OBSERVE_LIMIT:
+            observations[sig] = observed_count
             suppressed_hits += count
             suppressed_signatures += 1
             continue
@@ -5039,8 +5198,10 @@ def reflection_loop_tick(
         {"signature": sig, "count": count}
         for sig, count in batch_warning_signatures.most_common(5)
     ]
-    stats["error_signature_observations"] = _prune_signature_observations(error_observations)
-    stats["warning_signature_observations"] = _prune_signature_observations(warning_observations)
+    stats["error_signature_observations"] = _prune_signature_observations(
+        error_observations, protect=set(batch_error_signatures))
+    stats["warning_signature_observations"] = _prune_signature_observations(
+        warning_observations, protect=set(batch_warning_signatures))
 
     findings_written += _reflection_requeue_dropped(
         queue, dropped_items, investigation_id, store_item_findings
@@ -6413,12 +6574,78 @@ def _record_verdicts(verdicts: list) -> bool:
         return False
 
 
+# Default wall-clock budget for memory_self_check. The MCP client gives up at 240 s;
+# this leaves room for recording and the reply. Override: LOCI_SELF_CHECK_BUDGET_S.
+_SELF_CHECK_DEFAULT_BUDGET_S = 150.0
+# The budget's clock; tests replace it with a deterministic one.
+_self_check_clock = time.monotonic
+
+
+def _self_check_budget(budget_s: Optional[float], notes: Optional[list] = None) -> Optional[float]:
+    """Seconds of budget, or None for no budget. Raises ValueError on a negative or
+    non-finite ``budget_s`` argument.
+
+    A LOCI_SELF_CHECK_BUDGET_S that is not a number, or is nan, inf or negative, falls
+    back to the default and appends a degraded note to ``notes``: a typo in the env must
+    not disable the tool (nan meant no budget, -1 an error on every call).
+    """
+    if budget_s is None:
+        raw = os.environ.get("LOCI_SELF_CHECK_BUDGET_S", "").strip()
+        budget_s = _SELF_CHECK_DEFAULT_BUDGET_S
+        if raw:
+            why = None
+            try:
+                value = float(raw)
+            except ValueError:
+                why = "is not a number"
+            else:
+                if math.isfinite(value) and value >= 0:
+                    budget_s = value
+                else:
+                    why = "is not a finite number >= 0"
+            if why and notes is not None:
+                notes.append(f"budget: LOCI_SELF_CHECK_BUDGET_S={raw!r} {why}; "
+                             f"used the default {_SELF_CHECK_DEFAULT_BUDGET_S:g} s")
+    budget_s = float(budget_s)
+    if budget_s < 0:
+        raise ValueError(f"budget_s must be >= 0 (0 = no budget), got {budget_s:g}")
+    if not math.isfinite(budget_s):
+        raise ValueError(f"budget_s must be a finite number >= 0 (0 = no budget), got {budget_s:g}")
+    return budget_s or None
+
+
+def _memcheck_cache():
+    """The LLM pass's embedding/judge cache, or None when LOCI_MEMCHECK_CACHE=off.
+
+    Default file: ``MEMORY_DIR/_memcheck_cache.sqlite`` (a file, so investigation
+    listings, which take directories, never see it).
+    """
+    raw = os.environ.get("LOCI_MEMCHECK_CACHE", "").strip()
+    if raw.lower() in ("off", "0", "false", "no", "none"):
+        return None
+    try:
+        from memcheck import llm as _mc_llm
+        from memcheck.cache import MemcheckCache
+
+        path = Path(raw) if raw else MEMORY_DIR / "_memcheck_cache.sqlite"
+        retry_raw = os.environ.get("LOCI_MEMCHECK_JUDGE_RETRY_S", "").strip()
+        return MemcheckCache(path, embed_model=_mc_llm._embed_model(),
+                             # Every provider/model that could answer, in order: a reply
+                             # from a fallback is not served once the chain changes.
+                             judge_model=json.dumps(_mc_llm.judge_chain()),
+                             **({"judge_retry_s": float(retry_raw)} if retry_raw else {}))
+    except Exception as exc:  # fail-open: no cache only costs time
+        logger.warning("memcheck cache unavailable, running uncached: %r", exc)
+        return None
+
+
 @mcp.tool()
 def memory_self_check(
     investigation_id: Optional[str] = None,
     checks: str = "provenance,contradiction",
     record: bool = True,
     llm_verify: bool = False,
+    budget_s: Optional[float] = None,
 ) -> str:
     """
     Run the server's advisory memory self-check over stored findings.
@@ -6448,7 +6675,20 @@ def memory_self_check(
             catching semantic negations it misses. Default ``False`` keeps the
             check pure/offline. Also enabled by env
             ``MEMCHECK_LLM_CONTRADICTION=1``. Fail-open: lexical verdicts pass
-            through if embeddings or the LLM are unavailable.
+            through if embeddings or the LLM are unavailable. Embeddings and
+            judge replies are cached (``MEMORY_DIR/_memcheck_cache.sqlite``,
+            ``LOCI_MEMCHECK_CACHE`` = path or ``off``), so a re-run pays only for
+            new findings. A pair the judge could not answer is reported in
+            ``degraded_checks`` ("judge failed on N of M pairs") and not retried
+            for ``LOCI_MEMCHECK_JUDGE_RETRY_S`` seconds (default 6 h).
+        budget_s: Wall-clock budget in seconds; 0 = none. Default
+            ``LOCI_SELF_CHECK_BUDGET_S`` or 150. The offline checks always cover
+            every investigation; the budget bounds the LLM pass, which runs
+            smallest investigation first. When it runs out the tool returns with
+            ``partial: true`` and lists in ``unchecked_investigations`` (with the
+            reason) each investigation whose contradiction check did not finish:
+            it reports and records no contradiction verdicts or candidates. The
+            cache keeps the work done, so a re-run continues where this one stopped.
 
     Returns:
         JSON with advisory verdicts and per-investigation counts. ``degraded`` is
@@ -6459,6 +6699,11 @@ def memory_self_check(
     llm_verify = llm_verify or os.environ.get(
         "MEMCHECK_LLM_CONTRADICTION", ""
     ).strip().lower() in ("1", "true", "yes", "on")
+    budget_notes: list[str] = []
+    try:
+        budget = _self_check_budget(budget_s, notes=budget_notes)
+    except ValueError as exc:
+        return json.dumps({"error": str(exc)})
     requested = {c.strip().lower() for c in (checks or "").split(",") if c.strip()}
     if not requested:
         requested = {"provenance", "contradiction"}
@@ -6469,114 +6714,184 @@ def memory_self_check(
         })
 
     if investigation_id is not None:
-        if not (MEMORY_DIR / investigation_id).exists():
+        # A directory: MEMORY_DIR also holds files (the memcheck cache), which are not investigations.
+        if not (MEMORY_DIR / investigation_id).is_dir():
             return json.dumps({"error": f"Investigation '{investigation_id}' not found."})
         targets = [investigation_id]
     elif MEMORY_DIR.exists():
-        targets = [p.name for p in MEMORY_DIR.iterdir() if p.is_dir()]
+        targets = sorted(p.name for p in MEMORY_DIR.iterdir() if p.is_dir())
     else:
         targets = []
 
-    qdrant_available = _get_qdrant()[0] is not None
-    all_verdicts: list = []
-    all_candidates: list[dict] = []
-    per_investigation: list[dict] = []
-    skipped_investigations: list[dict] = []
-    degraded_checks: list[str] = []
+    from memcheck.budget import BudgetExhausted, Deadline
 
-    for inv_id in targets:
-        try:
-            computed = _compute_self_check(inv_id, llm_verify=llm_verify)
-        except Exception as exc:
-            if investigation_id is not None:
-                raise
-            # Per-dir: a malformed dir (e.g. a legacy 'undefined') is reported, not fatal.
-            skipped_investigations.append({"investigation_id": inv_id, "reason": str(exc)})
-            continue
-        status_map = computed.get("check_status") or {}
-        relevant = set(requested)
-        if {"provenance", "contradiction"} <= requested:
-            relevant.add("hallucination_candidates")
-        if llm_verify and "contradiction" in requested:
-            relevant.add("llm_verify")
-        for name in sorted(relevant):
-            state = status_map.get(name, "ok")
-            if state not in ("ok", "applied"):
-                degraded_checks.append(f"{inv_id}:{name}: {state}")
-        inv_verdicts: list = []
-        if "provenance" in requested:
-            inv_verdicts.extend(computed["unsupported_observed"])
-        if "contradiction" in requested:
-            inv_verdicts.extend(computed["contradictions"])
-            inv_verdicts.extend(computed.get("superseded", []))
-        all_verdicts.extend(inv_verdicts)
-        # Only surface when both the provenance and contradiction checks ran.
-        inv_candidates = (
-            computed.get("hallucination_candidates", [])
-            if {"provenance", "contradiction"} <= requested
-            else []
-        )
-        all_candidates.extend(inv_candidates)
-        entry = {
-            "investigation_id": inv_id,
+    deadline = Deadline(budget, clock=_self_check_clock) if budget else None
+    started = _self_check_clock()
+    use_llm = llm_verify and "contradiction" in requested
+    cache = _memcheck_cache() if use_llm else None
+    try:
+        qdrant_available = _get_qdrant()[0] is not None
+        all_verdicts: list = []
+        all_candidates: list[dict] = []
+        per_investigation: list[dict] = []
+        skipped_investigations: list[dict] = []
+        unchecked_investigations: list[dict] = []
+        degraded_checks: list[str] = list(budget_notes)
+
+        # Phase 1, offline and fast (~3 s over the live corpus): provenance, lexical
+        # contradiction, supersession for every investigation. Always completes.
+        base: dict = {}
+        for inv_id in targets:
+            try:
+                base[inv_id] = _self_check_base(inv_id)
+            except Exception as exc:
+                if investigation_id is not None:
+                    raise
+                # Per-dir: a malformed dir (e.g. a legacy 'undefined') is reported, not fatal.
+                skipped_investigations.append({"investigation_id": inv_id, "reason": str(exc)})
+
+        # Phase 2, the LLM contradiction pass, inside the budget. Smallest investigations
+        # first, so one large cold investigation cannot starve the rest; the cache makes
+        # finished ones free on the next run, which moves the budget on to larger ones.
+        llm_unchecked: dict = {}
+        if use_llm:
+            order = sorted(base, key=lambda i: (len(base[i]["_findings"]), i))
+            for inv_id in order:
+                if deadline is not None and deadline.expired():
+                    llm_unchecked[inv_id] = "budget exhausted before the llm pass started"
+                    continue
+                try:
+                    _self_check_llm(base[inv_id], deadline=deadline, cache=cache)
+                except BudgetExhausted as exc:
+                    what = ("judged {} of {} pairs" if exc.stage == "judge"
+                            else "embedded {} of {} findings").format(exc.done, exc.total)
+                    llm_unchecked[inv_id] = f"budget exhausted during llm_verify: {what}"
+            unchecked_investigations = [
+                {"investigation_id": i, "reason": llm_unchecked[i]} for i in order if i in llm_unchecked
+            ]
+
+        for inv_id in targets:
+            if inv_id not in base:
+                continue
+            computed = base[inv_id]
+            # An investigation the budget cut has no contradiction result: its lexical
+            # verdicts were never meant to stand alone once llm_verify is on, and the LLM
+            # ones are incomplete. It reports and records provenance/supersession only.
+            contradiction_done = inv_id not in llm_unchecked
+            status_map = computed.get("check_status") or {}
+            relevant = set(requested)
+            if {"provenance", "contradiction"} <= requested and contradiction_done:
+                relevant.add("hallucination_candidates")
+            if use_llm and contradiction_done:
+                relevant.add("llm_verify")
+            for name in sorted(relevant):
+                state = status_map.get(name, "ok")
+                if state not in ("ok", "applied"):
+                    degraded_checks.append(f"{inv_id}:{name}: {state}")
+            inv_verdicts: list = []
+            if "provenance" in requested:
+                inv_verdicts.extend(computed["unsupported_observed"])
+            if "contradiction" in requested:
+                if contradiction_done:
+                    inv_verdicts.extend(computed["contradictions"])
+                inv_verdicts.extend(computed.get("superseded", []))
+            all_verdicts.extend(inv_verdicts)
+            # Only surface when both the provenance and contradiction checks ran.
+            inv_candidates = (
+                computed.get("hallucination_candidates", [])
+                if {"provenance", "contradiction"} <= requested and contradiction_done
+                else []
+            )
+            all_candidates.extend(inv_candidates)
+            entry = {
+                "investigation_id": inv_id,
+                "counts": {
+                    "unsupported_observed": sum(
+                        1 for v in inv_verdicts if v.verdict_type == "unsupported_observed"
+                    ),
+                    "contradiction": sum(
+                        1 for v in inv_verdicts if v.verdict_type == "contradiction"
+                    ),
+                    "hallucination_candidates": len(inv_candidates),
+                    "superseded": sum(1 for v in inv_verdicts if v.verdict_type == "superseded"),
+                },
+                "verdicts": [_verdict_view(v) for v in inv_verdicts],
+                "hallucination_candidates": inv_candidates,
+            }
+            if not contradiction_done:
+                entry["unchecked"] = {"checks": ["contradiction", "hallucination_candidates"],
+                                      "reason": llm_unchecked[inv_id]}
+            # Carry the lane's state next to the count: an unsupported count computed against zero receipts is not evidence.
+            lane = computed.get("audit_lane") or {}
+            if "provenance" in requested and lane.get("status") == "empty":
+                entry["audit_lane"] = lane
+            per_investigation.append(entry)
+
+        elapsed = _self_check_clock() - started
+        recorded = False
+        if record and qdrant_available and all_verdicts:
+            # Verdicts of checks the budget cut short were never added, so they are not recorded.
+            recorded = _record_verdicts(all_verdicts)
+
+        result = {
+            "checked_at": _now(),
+            "advisory": (
+                "Verdicts annotate and surface only — no finding is hidden, "
+                "deleted, or modified."
+            ),
+            "checks": sorted(requested),
             "counts": {
                 "unsupported_observed": sum(
-                    1 for v in inv_verdicts if v.verdict_type == "unsupported_observed"
+                    1 for v in all_verdicts if v.verdict_type == "unsupported_observed"
                 ),
                 "contradiction": sum(
-                    1 for v in inv_verdicts if v.verdict_type == "contradiction"
+                    1 for v in all_verdicts if v.verdict_type == "contradiction"
                 ),
-                "hallucination_candidates": len(inv_candidates),
-                "superseded": sum(1 for v in inv_verdicts if v.verdict_type == "superseded"),
+                "hallucination_candidates": len(all_candidates),
+                "superseded": sum(1 for v in all_verdicts if v.verdict_type == "superseded"),
             },
-            "verdicts": [_verdict_view(v) for v in inv_verdicts],
-            "hallucination_candidates": inv_candidates,
+            "hallucination_candidates": all_candidates,
+            "recorded": recorded,
+            "qdrant": "ok" if qdrant_available else "unavailable",
+            # A crashed check reports zero verdicts; degraded says those zeros are not clean.
+            "degraded": bool(degraded_checks),
+            "degraded_checks": degraded_checks,
+            # partial: the budget ran out; counts cover the checked investigations only.
+            "partial": bool(unchecked_investigations),
+            "budget": {
+                "budget_s": budget,
+                "elapsed_s": round(elapsed, 1),
+                "investigations_total": len(per_investigation),
+                "investigations_checked": len(per_investigation) - len(unchecked_investigations),
+                "investigations_unchecked": len(unchecked_investigations),
+            },
+            # Unchecked = the contradiction check (llm_verify) and hallucination candidates
+            # did not finish for these; their provenance and supersession results are complete.
+            "unchecked_investigations": unchecked_investigations,
         }
-        # Carry the lane's state next to the count: an unsupported count computed against zero receipts is not evidence.
-        lane = computed.get("audit_lane") or {}
-        if "provenance" in requested and lane.get("status") == "empty":
-            entry["audit_lane"] = lane
-        per_investigation.append(entry)
+        if unchecked_investigations:
+            result["advisory"] += (
+                f" PARTIAL: the {budget:g} s budget ran out before the LLM contradiction "
+                f"pass finished {len(unchecked_investigations)} investigation(s); they report "
+                "no contradictions or hallucination candidates, which is not a clean result. "
+                "Provenance and supersession cover every investigation. Re-run to continue: "
+                "cached embeddings and judge replies carry the finished work forward."
+            )
+        if llm_verify:
+            result["llm_verify_applied"] = not any(":llm_verify:" in d for d in degraded_checks)
+        if investigation_id is not None:
+            result["investigation_id"] = investigation_id
+            result["verdicts"] = per_investigation[0]["verdicts"] if per_investigation else []
+        else:
+            result["investigation_ids"] = [e["investigation_id"] for e in per_investigation]
+            result["investigations"] = per_investigation
+            result["skipped_investigations"] = skipped_investigations
 
-    recorded = False
-    if record and qdrant_available:
-        recorded = _record_verdicts(all_verdicts)
-
-    result = {
-        "checked_at": _now(),
-        "advisory": (
-            "Verdicts annotate and surface only — no finding is hidden, "
-            "deleted, or modified."
-        ),
-        "checks": sorted(requested),
-        "counts": {
-            "unsupported_observed": sum(
-                1 for v in all_verdicts if v.verdict_type == "unsupported_observed"
-            ),
-            "contradiction": sum(
-                1 for v in all_verdicts if v.verdict_type == "contradiction"
-            ),
-            "hallucination_candidates": len(all_candidates),
-            "superseded": sum(1 for v in all_verdicts if v.verdict_type == "superseded"),
-        },
-        "hallucination_candidates": all_candidates,
-        "recorded": recorded,
-        "qdrant": "ok" if qdrant_available else "unavailable",
-        # A crashed check reports zero verdicts; degraded says those zeros are not clean.
-        "degraded": bool(degraded_checks),
-        "degraded_checks": degraded_checks,
-    }
-    if llm_verify:
-        result["llm_verify_applied"] = not any(":llm_verify:" in d for d in degraded_checks)
-    if investigation_id is not None:
-        result["investigation_id"] = investigation_id
-        result["verdicts"] = per_investigation[0]["verdicts"] if per_investigation else []
-    else:
-        result["investigation_ids"] = [e["investigation_id"] for e in per_investigation]
-        result["investigations"] = per_investigation
-        result["skipped_investigations"] = skipped_investigations
-
-    return json.dumps(result, indent=2)
+        return json.dumps(result, indent=2)
+    finally:
+        # Closed on every exit, an exception in any phase included.
+        if cache is not None:
+            cache.close()
 
 
 # ---- Tool: code_memory_correlate (code -> memory loop) ----
@@ -13624,6 +13939,12 @@ def _apply_tool_allowlist() -> None:
 
 # Applied at import, after the last registration, so launchers that skip main() (server.mcp.run(), `fastmcp run`) are limited too.
 _apply_tool_allowlist()
+
+# The server's cwd is its deploy checkout, not the work of whoever called it: its LiteLLM calls must not claim that
+# checkout's branch as their x-loci-session (the proxy's merge labeller would credit it). An explicit session
+# (litellm_call's `session`, LOCI_SESSION) still goes out. Applied at import, like the allowlist above.
+from loci import litellm_client as _loci_litellm_client  # noqa: E402
+_loci_litellm_client.SESSION_FROM_CWD = False
 
 
 def main() -> None:
