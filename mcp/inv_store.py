@@ -114,7 +114,26 @@ _STRICT_DECODER = json.JSONDecoder(parse_constant=_reject_constant, parse_float=
                                    parse_int=_finite_int)
 
 
+def _finite_or_none(obj):
+    """A copy of *obj* with every NaN/Infinity float replaced by None, as orjson
+    writes them (null). Dicts, lists and tuples are walked; the input is untouched."""
+    if isinstance(obj, float):
+        return None if math.isinf(obj) or math.isnan(obj) else obj
+    if isinstance(obj, dict):
+        return {k: _finite_or_none(v) for k, v in obj.items()}
+    if isinstance(obj, (list, tuple)):
+        return [_finite_or_none(v) for v in obj]
+    return obj
+
+
 def _strict_json_loads(text):
+    """Stdlib parse with orjson's accept/reject set, used when orjson is absent.
+
+    One known difference stays: an integer literal past 64 bits is kept exact
+    here, where orjson returns a float (e.g. 18446744073709551616 ->
+    1.8446744073709552e19). Only past DBL_MAX do both reject it. No count or
+    filter in this store depends on the type of such a value.
+    """
     if isinstance(text, (bytes, bytearray, memoryview)):
         text = bytes(text).decode("utf-8")
     obj = _STRICT_DECODER.decode(text)
@@ -136,7 +155,10 @@ except ImportError:
     _json_loads = _strict_json_loads  # type: ignore[assignment]
 
     def _json_dumps(obj) -> str:  # type: ignore[misc]
-        return _escape_splitlines(json.dumps(obj, ensure_ascii=False))
+        # orjson writes non-finite floats as null; json.dumps would write NaN,
+        # which _strict_json_loads (and orjson) then reject as a corrupt row.
+        return _escape_splitlines(json.dumps(_finite_or_none(obj), ensure_ascii=False,
+                                             allow_nan=False))
 
 import caller_identity
 
@@ -310,6 +332,18 @@ def _manifest_cache_key(investigation_id: str) -> str:
     return str(_root() / investigation_id / "manifest.json")
 
 
+def _manifest_loads(raw: str) -> dict:
+    """Parse a manifest. A legacy manifest written by the stdlib fallback before
+    it nulled non-finite floats can hold NaN/Infinity, which the strict parser
+    (and orjson) reject; parse that one leniently and null those values rather
+    than fail every read of the investigation. Broken JSON still raises.
+    Finding rows keep the strict parse (parity with the session-end hook)."""
+    try:
+        return _json_loads(raw)
+    except ValueError:
+        return _finite_or_none(json.loads(raw))
+
+
 def _load_manifest(investigation_id: str) -> dict | None:
     investigation_id = _validated_investigation_id(investigation_id)
     key = _manifest_cache_key(investigation_id)
@@ -322,7 +356,7 @@ def _load_manifest(investigation_id: str) -> dict | None:
         if len(_manifest_cache) >= _MANIFEST_CACHE_MAXSIZE:
             _manifest_cache.pop(next(iter(_manifest_cache)))
         _manifest_cache[key] = raw
-    manifest = _json_loads(raw)
+    manifest = _manifest_loads(raw)
     # Backward compat: initialize ACL fields if missing (old investigations)
     if "owner" not in manifest:
         manifest["owner"] = ""
@@ -338,7 +372,7 @@ def _load_manifest_fresh(investigation_id: str) -> dict | None:
     if not p.exists():
         return None
     raw = p.read_text(encoding="utf-8")
-    manifest = _json_loads(raw)
+    manifest = _manifest_loads(raw)
     if "owner" not in manifest:
         manifest["owner"] = ""
     if "acl" not in manifest:
