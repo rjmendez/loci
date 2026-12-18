@@ -246,7 +246,7 @@ def test_memory_consolidate_reports_busy_instead_of_waiting(wired, monkeypatch):
         t.join(10)
     assert out == {"status": "busy",
                    "error": "another consolidation run holds the lock (waited 0.05 s)",
-                   "causal_edges_inferred": 0}
+                   "dry_run": False, "causal_edges_inferred": 0}
     assert written == []
 
 
@@ -286,3 +286,33 @@ def test_good_lock_timeout_env_loads_and_runs(wired, monkeypatch):
     out = json.loads(server.memory_consolidate(dry_run=False))
     assert out["status"] == "ok"
     assert loads == [1]
+
+
+def test_memory_consolidate_reports_a_failed_cap_import_as_an_error(wired, monkeypatch):
+    """consolidation_cap failing to import is a status:error payload, not an
+    exception out of the tool, and nothing is loaded or written."""
+    beam, written = wired
+    loads = []
+    real_load = server._load_mnemosyne_class
+    monkeypatch.setattr(server, "_load_mnemosyne_class",
+                        lambda: loads.append(1) or real_load())
+    monkeypatch.setitem(sys.modules, "consolidation_cap", None)   # import -> ModuleNotFoundError
+    out = json.loads(server.memory_consolidate(dry_run=True))
+    assert out == {"status": "error", "error": "internal error", "type": "ModuleNotFoundError",
+                   "causal_edges_inferred": 0}
+    assert (written, loads) == ([], [])
+
+
+def test_memory_consolidate_dry_run_busy_says_dry_run(wired, monkeypatch):
+    """The busy payload names the mode the caller asked for."""
+    beam, written = wired
+    monkeypatch.setenv("LOCI_CONSOLIDATE_LOCK_TIMEOUT_S", "0.05")
+    t, release = _hold_run_lock()
+    try:
+        out = json.loads(server.memory_consolidate(dry_run=True))
+    finally:
+        release.set()
+        t.join(10)
+    assert out == {"status": "busy",
+                   "error": "another consolidation run holds the lock (waited 0.05 s)",
+                   "dry_run": True, "causal_edges_inferred": 0}

@@ -464,6 +464,23 @@ def _replace_onto_dir_error(tmp_path) -> str:
     raise AssertionError("os.replace onto a directory succeeded")
 
 
+def _write_onto_dir_error(tmp_path) -> str:
+    """The OSError class this platform raises for writing a file onto a directory."""
+    d = tmp_path / "probe-dir2"
+    d.mkdir()
+    try:
+        d.write_text("x")
+    except OSError as exc:
+        return type(exc).__name__
+    raise AssertionError("writing onto a directory succeeded")
+
+
+def unwritable(detail: str) -> str:
+    """The gate's line for state it could not write: its own line, not a read failure."""
+    return (f"WARNING: gate state could not be written for {detail}. Its growth is "
+            "reported again once the state is writable.\n")
+
+
 def _tmp_files(state):
     return sorted(p.name for p in state.rglob("*.tmp"))
 
@@ -479,9 +496,7 @@ def test_an_unwritable_state_file_blinds_only_that_bank(env, tmp_path):
     fired.mkdir(parents=True)
     assert run_gate(JOB_A) == (
         grew("dama-gotchi: 0->3 (+3)", "dama-gotchi")
-        + f"WARNING: working_memory could not be read for default (gate state not writable: "
-          f"{fired} ({exc_name})). This is NOT idle -- that bank is unmonitored until the "
-          "probe is fixed.\n")
+        + unwritable(f"default ({fired} ({exc_name}))"))
     assert _tmp_files(state) == []
     assert not (state / JOB_A / "default.count").exists()
     fired.rmdir()
@@ -504,10 +519,7 @@ def test_an_unwritable_watermark_blinds_the_summarizer_bank(env, tmp_path):
     _add(data, "default", 4)
     mark = state / JOB_B / "default.rowid"
     mark.mkdir(parents=True)
-    assert run_gate(JOB_B) == (
-        f"WARNING: working_memory could not be read for default (gate state not writable: "
-        f"{mark} ({exc_name})). This is NOT idle -- that bank is unmonitored until the "
-        "probe is fixed.\n")
+    assert run_gate(JOB_B) == unwritable(f"default ({mark} ({exc_name}))")
     mark.rmdir()
     assert run_gate(JOB_B) == new_rows("default: +4 (rowid 0->4)", "default")
 
@@ -519,6 +531,8 @@ def test_an_unwritable_watermark_blinds_the_summarizer_bank(env, tmp_path):
                     "note: MNEMOSYNE_GATE_REFIRE_HOURS='-2' is not a number > 0; using 6"]),
     ("1.5", "nan", ["note: MNEMOSYNE_GATE_REFIRE_MIN='1.5' is not an integer >= 1; using 1",
                     "note: MNEMOSYNE_GATE_REFIRE_HOURS='nan' is not a number > 0; using 6"]),
+    ("-1", "inf", ["note: MNEMOSYNE_GATE_REFIRE_MIN='-1' is not an integer >= 1; using 1",
+                   "note: MNEMOSYNE_GATE_REFIRE_HOURS='inf' is not a number > 0; using 6"]),
 ])
 def test_bad_refire_settings_fall_back_to_the_defaults_with_a_note(env, monkeypatch,
                                                                     raw_min, raw_hours, notes):
@@ -616,6 +630,112 @@ def test_a_fresh_install_fires_on_every_existing_row(env):
     data, state = env
     _add(data, "default", 8)
     assert run_gate(JOB_B) == new_rows("default: +8 (rowid 0->8)", "default")
+
+
+# ── review fixes 3: reused rowid, refire write order, legacy + missing bank ───
+
+def _rowid_of(data, bank, row_id) -> int:
+    conn = sqlite3.connect(_db(data, bank))
+    try:
+        return conn.execute("SELECT rowid FROM working_memory WHERE id = ?", (row_id,)).fetchone()[0]
+    finally:
+        conn.close()
+
+
+@pytest.mark.parametrize("inserted,expected", [
+    (1, new_rows("default: +1 (rowid 6->6)", "default")),
+    (2, new_rows("default: +2 (rowid 6->7)", "default")),
+])
+def test_new_rows_on_a_reused_top_rowid_are_reported(env, inserted, expected):
+    """Watermark 6, the row at rowid 6 is deleted and new rows are written:
+    SQLite hands rowid 6 out again, so rowid > 6 missed the first new row."""
+    data, state = env
+    _add(data, "default", 6)
+    assert run_gate(JOB_B) == new_rows("default: +6 (rowid 0->6)", "default")
+    assert (state / JOB_B / "default.topid").read_text() == "r5"
+    _sql(data, "default", "DELETE FROM working_memory WHERE rowid = 6")
+    _add(data, "default", inserted, prefix="new")
+    assert _rowid_of(data, "default", "new5") == 6           # the premise: rowid reused
+    assert run_gate(JOB_B) == expected
+    assert (state / JOB_B / "default.topid").read_text() == f"new{4 + inserted}"
+
+
+def test_an_unchanged_top_row_is_silent(env):
+    """Twin: same fixture, the row at the watermark is untouched (an update to it
+    keeps its id) and nothing is written: silent, watermark and id unchanged."""
+    data, state = env
+    _add(data, "default", 6)
+    run_gate(JOB_B)
+    _sql(data, "default", "UPDATE working_memory SET content = 'edited' WHERE rowid = 6")
+    assert run_gate(JOB_B) == ""
+    assert (state / JOB_B / "default.rowid").read_text() == "6"
+    assert (state / JOB_B / "default.topid").read_text() == "r5"
+
+
+def test_a_torn_watermark_write_does_not_double_count(env, tmp_path):
+    """.topid is written, .rowid is not: the stored id (r7, the new top) still
+    exists, so the row at the old watermark is not taken for a reused rowid and
+    the retry reports the same 2 rows, not 3."""
+    data, state = env
+    exc_name = _write_onto_dir_error(tmp_path)
+    _add(data, "default", 6)
+    run_gate(JOB_B)
+    _add(data, "default", 2, prefix="r")
+    blocker = state / JOB_B / "default.rowid.tmp"
+    blocker.mkdir()
+    assert run_gate(JOB_B) == unwritable(f"default ({state / JOB_B / 'default.rowid'} ({exc_name}))")
+    assert (state / JOB_B / "default.topid").read_text() == "r7"
+    assert (state / JOB_B / "default.rowid").read_text() == "6"
+    blocker.rmdir()
+    assert run_gate(JOB_B) == new_rows("default: +2 (rowid 6->8)", "default")
+
+
+def test_an_unwritable_count_on_a_refire_keeps_the_fire_time(env, tmp_path):
+    """Pending re-fire with default.count unwritable: blind, .fired unchanged, so
+    the next run asks again instead of waiting out a cooldown it never used."""
+    data, state = env
+    exc_name = _write_onto_dir_error(tmp_path)
+    _add(data, "default", 4)
+    assert gate.check(JOB_A, T0) == grew("default: 0->4 (+4)", "default")
+    blocker = state / JOB_A / "default.count.tmp"
+    blocker.mkdir()
+    assert gate.check(JOB_A, T0 + timedelta(hours=6)) == unwritable(
+        f"default ({state / JOB_A / 'default.count'} ({exc_name}))")
+    assert (state / JOB_A / "default.fired").read_text() == "2026-12-17 12:00:00"
+    blocker.rmdir()
+    assert gate.check(JOB_A, T0 + timedelta(hours=6, minutes=20)) == pending(
+        "default: 4 eligible", "2026-12-17 12:00:00", "default")
+
+
+def test_a_writable_refire_restarts_the_cooldown(env):
+    """Twin: same fixture, writable state: the re-fire records its time."""
+    data, state = env
+    _add(data, "default", 4)
+    assert gate.check(JOB_A, T0) == grew("default: 0->4 (+4)", "default")
+    assert gate.check(JOB_A, T0 + timedelta(hours=6)) == pending(
+        "default: 4 eligible", "2026-12-17 12:00:00", "default")
+    assert (state / JOB_A / "default.fired").read_text() == "2026-12-17 18:00:00"
+    assert gate.check(JOB_A, T0 + timedelta(hours=6, minutes=20)) == ""
+
+
+def test_legacy_count_for_a_missing_optional_bank_warns(env):
+    """The count-based gate saw dama-gotchi (a .count, no .rowid); its DB is gone
+    now: the bank moved, it is not empty."""
+    data, state = env
+    _add(data, "default", 0)
+    (state / JOB_B).mkdir(parents=True)
+    (state / JOB_B / "dama-gotchi.count").write_text("3")
+    assert run_gate(JOB_B) == (
+        "WARNING: working_memory could not be read for dama-gotchi "
+        f"(bank DB not found: {data / 'banks' / 'dama-gotchi' / 'mnemosyne.db'}). "
+        "This is NOT idle -- that bank is unmonitored until the probe is fixed.\n")
+
+
+def test_missing_optional_bank_without_legacy_state_is_silent(env):
+    """Twin: same fixture without the legacy .count: never seen, silent."""
+    data, state = env
+    _add(data, "default", 0)
+    assert run_gate(JOB_B) == ""
 
 
 # ── wrappers and the jobs file ───────────────────────────────────────────────
