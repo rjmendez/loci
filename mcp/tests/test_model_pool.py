@@ -380,12 +380,12 @@ def test_rendered_toml_keeps_role_rank():
 def _fake_http(monkeypatch, responses):
     calls = []
 
-    def fake(url):
+    def fake(url, body=None, timeout=None):
         calls.append(url)
         item = responses.pop(0) if responses else None
         return item
 
-    monkeypatch.setattr(M, "_get_json", fake)
+    monkeypatch.setattr(M.ollama_admin, "http_json", fake)
     return calls
 
 

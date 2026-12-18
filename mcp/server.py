@@ -172,8 +172,12 @@ def _extract_entities(text: str) -> dict:
     out["urls"] = [u for u in _URL_RE.findall(text)]
     return out
 
+# The tool allowlist restricts a remote client, so a value the launcher exported must not be replaced by a .env file.
+_exported_tool_allowlist = os.environ.get("LOCI_MCP_TOOL_ALLOWLIST", "")
 load_dotenv(Path(__file__).resolve().parent.parent / ".env")
 load_dotenv(Path(__file__).resolve().parent / ".env", override=True)
+if _exported_tool_allowlist.strip():
+    os.environ["LOCI_MCP_TOOL_ALLOWLIST"] = _exported_tool_allowlist
 
 # The .env files above are two of the three places a backend endpoint lives; the third
 # is ~/.loci/backends.toml, kept outside the tree so the Qdrant key is not committable.
@@ -8772,6 +8776,7 @@ def loci_health() -> str:
                          counts when it answers that GET with a 4xx
       ollama_gen_reachable: the generation endpoint (ollama_gen_url), same rule
       ollama_gen_model_present: (optional) the configured gen model is listed there
+      llm_proxy:         (only with [llm].url / LOCI_LITELLM_PROXY_URL) the LiteLLM proxy's status
       qdrant_reachable:  the resolved Qdrant endpoint answers GET /readyz
                          (each is a short TCP gate followed by a bounded HTTP request)
       embed_model:       configured embedding model
@@ -8871,6 +8876,18 @@ def loci_health() -> str:
                 out["model_pool"] = model_pool.summary()
         except Exception as exc:
             logger.debug("loci_health: model pool probe failed: %r", exc)
+        # With a proxy, generation goes there: probe it, and do not expect its group names among Ollama's tags.
+        try:
+            import llm_gateway
+            _proxy = llm_gateway.proxy_url()
+            if _proxy:
+                from loci.litellm_client import check_proxy_health
+                out["llm_proxy"] = check_proxy_health(_proxy, llm_gateway.proxy_key(), timeout=_HTTP_T)
+                explicit_backend["llm_proxy"] = True
+                if _gen_model in llm_gateway.local_models():
+                    _gen_model = ""
+        except Exception as exc:
+            logger.debug("loci_health: proxy probe failed: %r", exc)
         _tags = http_answers.get("ollama_gen_reachable")
         if (out.get("ollama_gen_reachable") and _gen_model and isinstance(_tags, dict)
                 and isinstance(_tags.get("models"), list)):
@@ -8900,6 +8917,8 @@ def loci_health() -> str:
                 failures.append(f"{label}: configured/enabled but unreachable")
             else:
                 optional_down.append(label)
+        if out.get("llm_proxy") and out["llm_proxy"].get("status") != "ok":
+            failures.append(f"llm_proxy: {out['llm_proxy'].get('status')}")
         if out.get("ladybug") == "latched":
             failures.append(
                 "ladybug: graph store latched (permanent init failure"
@@ -8944,9 +8963,9 @@ def loci_health() -> str:
         if main_state is not None:
             out["main_collection"] = main_state
         gen = None
-        if out.get("ollama_gen_reachable"):
+        if out.get("ollama_gen_reachable") and not (out.get("llm_proxy") or {}).get("reachable"):
             import backends
-            gen = _gen_residency(backends.ollama_gen_url(0.5), backends.ollama_gen_model())
+            gen = _gen_residency(backends.ollama_gen_url(0.5), backends.ollama_gen_tag())
             if gen is not None:
                 out["gen_residency"] = gen
         d10_errors = 0
@@ -11245,12 +11264,13 @@ def _change_finding_tier(investigation_id: str, finding_id: str, new_tier: str) 
                     logger.warning("Qdrant delete failed (demote to cold) — JSONL updated: %s", exc)
                     result.update(ok=False, qdrant_removed=False, degraded=True,
                                   error=f"tier recorded as cold but the Qdrant point was not removed: {exc}")
-        elif old_tier == "hot":
-            # hot -> hot/warm: the point is already indexed; nothing to re-assert.
+        elif old_tier == "hot" and new_tier != "hot":
+            # hot -> warm: the point is already indexed; nothing to re-assert.
             pass
         else:
-            # cold -> warm/hot re-indexes; warm -> hot and a same-tier retry
-            # re-assert the point (upsert is idempotent).
+            # cold -> warm/hot re-indexes; warm -> hot and any same-tier retry
+            # (including hot -> hot after a failed promote) re-assert the point
+            # (upsert is idempotent).
             indexed = bool(_qdrant_upsert(finding_id, text, target))
             result["qdrant_indexed"] = indexed
             if not indexed:
@@ -11596,7 +11616,7 @@ def investigation_reason(
     if not (question or "").strip():
         return json.dumps({"error": "question is required."})
     if not _llm.llm_available():
-        return json.dumps({"error": "No LLM endpoint available. Set OLLAMA_BASE_URL "
+        return json.dumps({"error": "No LLM endpoint available. Set [llm].url, OLLAMA_BASE_URL "
                                     "or a provider key (ANTHROPIC_API_KEY / GITHUB_COPILOT_OAUTH_TOKEN)."})
 
     n = max(1, min(int(perspectives or 3), len(_REASON_MANDATES)))
@@ -11960,6 +11980,9 @@ def memory_hints_resource(investigation_id: str) -> str:
     Fail-open: returns a JSON error payload on any exception rather than
     raising, so resource reads never crash the server.
     """
+    # The resource returns the same data as the memory_hints tool, so the tool allowlist covers it too.
+    if _tool_allowlist is not None and "memory_hints" not in _tool_allowlist:
+        return json.dumps({"error": "memory_hints is not in LOCI_MCP_TOOL_ALLOWLIST"})
     try:
         manifest = _load_manifest(investigation_id)
         if not manifest:
@@ -13502,6 +13525,45 @@ def policy_adherence_report(
         return json.dumps(report)
     except Exception as exc:
         return json.dumps({"error": str(exc)})
+
+
+# The allowlist in force, or None when every tool is served. Set once by main().
+_tool_allowlist: Optional[frozenset] = None
+
+
+def _apply_tool_allowlist() -> None:
+    """Serve only the tools named in ``LOCI_MCP_TOOL_ALLOWLIST`` (comma-separated), on every transport.
+
+    Unlisted tools are removed from the server, so they are neither listed nor callable. Unset or
+    empty serves everything. A value that names no tool, or names one that does not exist, stops
+    startup: an operator who asked for a restriction must not get the full surface, or a silently
+    smaller one, because of a typo.
+    """
+    global _tool_allowlist
+    raw = os.environ.get("LOCI_MCP_TOOL_ALLOWLIST", "")
+    if not raw.strip():
+        _tool_allowlist = None
+        return
+    allowed = frozenset(name.strip() for name in raw.split(",") if name.strip())
+    if not allowed:
+        raise SystemExit("refusing to start: LOCI_MCP_TOOL_ALLOWLIST is set but names no tool")
+    registered = {tool.name for tool in mcp._tool_manager.list_tools()}
+    unknown = sorted(allowed - registered)
+    if unknown:
+        raise SystemExit(f"refusing to start: LOCI_MCP_TOOL_ALLOWLIST names unknown tools: {', '.join(unknown)}")
+    if not hasattr(mcp, "remove_tool"):
+        raise SystemExit("refusing to start: this mcp SDK cannot remove tools; upgrade it or unset "
+                         "LOCI_MCP_TOOL_ALLOWLIST")
+    for name in sorted(registered - allowed):
+        mcp.remove_tool(name)
+    # offload_tool_loop calls tools itself, so it gets only the allowed ones too.
+    offload_loop.bind_tools({n: f for n, f in offload_loop._TOOLS.items() if n in allowed}, lambda: MEMORY_DIR)
+    _tool_allowlist = allowed
+    logger.info("LOCI_MCP_TOOL_ALLOWLIST: serving %d of %d tools", len(allowed), len(registered))
+
+
+# Applied at import, after the last registration, so launchers that skip main() (server.mcp.run(), `fastmcp run`) are limited too.
+_apply_tool_allowlist()
 
 
 def main() -> None:

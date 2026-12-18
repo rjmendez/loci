@@ -2,7 +2,7 @@
 
 Rendering and answering are ported from ollama/ollama v0.35.1 ``decision/systemone.go`` and its test file, because the
 OpenThai-SystemOne GGUF was fine-tuned on exactly that prompt: a different one still answers, but badly. The
-answer-letter probabilities come from /api/chat logprobs on servers older than 0.35, so what to do with a letter that
+answer-letter probabilities come from /v1/chat/completions logprobs on servers older than 0.35, so what to do with a letter that
 is missing from the top 20 is this module's own decision, and is pinned here.
 """
 import json
@@ -200,10 +200,10 @@ class TestLetterLogprobs:
 
 
 def _resp(letters: dict, filler=20):
-    """An /api/chat response whose first token's top logprobs hold ``letters`` plus junk up to ``filler`` entries."""
+    """An /v1/chat/completions response whose first token's top logprobs hold ``letters`` plus junk up to ``filler`` entries."""
     top = [{"token": k, "logprob": v} for k, v in letters.items()]
     top += [{"token": f"junk{i}", "logprob": -9.0 - i * 0.01} for i in range(max(0, filler - len(top)))]
-    return {"message": {"content": ""}, "logprobs": [{"token": " ", "logprob": -3.0, "top_logprobs": top}]}
+    return {"choices": [{"logprobs": {"content": [{"token": " ", "logprob": -3.0, "top_logprobs": top}]}}]}
 
 
 class FakeServer:
@@ -250,10 +250,10 @@ class TestDecide:
     def test_the_request_is_a_user_only_chat_with_thinking_off_and_logprobs(self, monkeypatch):
         res, server = self._go(monkeypatch, lambda b: YES, limits=D.Limits(clock=lambda: 100.0))
         url, body, timeout = server.calls[0]
-        assert url == "http://ollama/api/chat" and timeout == 5.0
-        assert body["model"] == "m:1" and body["stream"] is False and body["think"] is False
+        assert url == "http://ollama/v1/chat/completions" and timeout == 5.0
+        assert body["model"] == "m:1" and body["stream"] is False and body["reasoning_effort"] == "none"
         assert body["logprobs"] is True and body["top_logprobs"] == 20 and body["keep_alive"] == "30m"
-        assert body["options"] == {"temperature": 0, "num_predict": 1}
+        assert body["temperature"] == 0 and body["max_tokens"] == 1
         assert [m["role"] for m in body["messages"]] == ["user"]                 # the model's own system prompt is left alone
         assert body["messages"][0]["content"] == D.compile_request(STATE, {"q": {"type": "noul", "instructions": "ok?"}})["prompts"]["q"]
         assert res["ok"] is True and res["degraded"] is False and res["error"] is None and res["model"] == "m:1"
@@ -282,14 +282,6 @@ class TestDecide:
                           {"q": {"type": "choice", "instructions": "q", "criteria": {"a": None, "b": None, "c": None}}})
         assert res["answers"]["q"]["probabilities"] == {"a": 1.0, "b": 0.0, "c": 0.0}
 
-    def test_the_card_comes_from_the_pool(self, monkeypatch):
-        _pool(monkeypatch, [{"name": "m:1", "roles": ["decide"], "gpu": 1}])
-        _, server = self._go(monkeypatch, lambda b: YES)
-        assert server.calls[0][1]["options"] == {"temperature": 0, "num_predict": 1, "main_gpu": 1}
-        _pool(monkeypatch, [{"name": "m:1", "roles": ["decide"]}])
-        _, server = self._go(monkeypatch, lambda b: YES)
-        assert "main_gpu" not in server.calls[0][1]["options"]
-
     def test_the_model_comes_from_the_pool_role_and_the_environment_overrides_it(self, monkeypatch):
         _pool(monkeypatch, [{"name": "pooled:1", "roles": ["decide"]}, {"name": "env:1", "roles": ["gen"]}])
         server = FakeServer(lambda b: YES)
@@ -309,7 +301,7 @@ class TestDecide:
     def test_no_server_url_is_a_degraded_answer(self, monkeypatch):
         monkeypatch.setattr("backends.ollama_gen_url", lambda *a, **k: "")
         res = D.decide(STATE, {"q": {"type": "noul", "instructions": "q"}}, model="m:1", post=FakeServer(lambda b: YES))
-        assert res["ok"] is False and res["error"] == "no Ollama URL configured"
+        assert res["ok"] is False and res["error"] == "no LLM endpoint configured"
 
     def test_a_bad_request_is_a_degraded_answer_naming_the_problem(self, monkeypatch):
         res, server = self._go(monkeypatch, lambda b: YES, {"q": {"type": "other", "instructions": "q"}})
@@ -326,7 +318,7 @@ class TestDecide:
         assert res["error"].startswith("urgency: connection reset")
 
     def test_a_response_with_no_logprobs_or_no_letters_is_a_per_question_error(self, monkeypatch):
-        for bad in ({}, {"logprobs": []}, {"logprobs": [{"top_logprobs": []}]}, _resp({"Z": -1.0})):
+        for bad in ({}, {"choices": [{}]}, {"choices": [{"logprobs": {"content": [{"top_logprobs": []}]}}]}, _resp({"Z": -1.0})):
             res, _ = self._go(monkeypatch, lambda b, bad=bad: bad, limits=D.Limits())     # each bad reply starts a fresh breaker
             assert res["ok"] is False and "none of the answer letters" in res["answers"]["q"]["error"]
 

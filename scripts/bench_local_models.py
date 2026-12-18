@@ -169,7 +169,7 @@ def _default_model() -> str:
         return os.environ["LOCI_OLLAMA_GEN_MODEL"]
     if backends is not None:
         try:
-            return backends.ollama_gen_model()
+            return backends.ollama_gen_tag()
         except Exception:
             pass
     return "qwen2.5:3b"

@@ -363,6 +363,16 @@ def _pool_pick(role: str) -> str:
         return ""
 
 
+def _proxy_model(role: str) -> str:
+    """The LiteLLM proxy model for ``role``, or "" when no proxy is configured or the role stays on Ollama."""
+    try:
+        import llm_gateway
+        return llm_gateway.role_model(role)
+    except Exception as exc:
+        logger.warning("backends: proxy model for %r unavailable: %r", role, exc)
+        return ""
+
+
 def ollama_gen_model() -> str:
     """Generation model tag. Env LOCI_OLLAMA_GEN_MODEL (a per-process override, never config) -> the model pool
     ('gen') -> an installed local non-embedding model under the one-GPU cap -> a last-resort default."""
@@ -370,13 +380,19 @@ def ollama_gen_model() -> str:
     env = os.environ.get("LOCI_OLLAMA_GEN_MODEL")
     if env:
         return env
-    return _pool_pick("gen") or _first_non_embedding_local() or ONE_GPU_FALLBACK_MODEL
+    return _proxy_model("gen") or ollama_gen_tag()
+
+
+def ollama_gen_tag() -> str:
+    """``ollama_gen_model()`` without the proxy: a tag Ollama itself serves, for callers that speak to Ollama."""
+    return (os.environ.get("LOCI_OLLAMA_GEN_MODEL") or _pool_pick("gen") or _first_non_embedding_local()
+            or ONE_GPU_FALLBACK_MODEL)
 
 
 def ollama_verify_model() -> str:
     """Model for verify_finding's adversarial reasoning. Env -> the model pool ('verify') -> ollama_gen_model()."""
     env = os.environ.get("LOCI_OLLAMA_VERIFY_MODEL")
-    return env or _pool_pick("verify") or ollama_gen_model()
+    return env or _proxy_model("verify") or _pool_pick("verify") or ollama_gen_model()
 
 
 def swarm_escalate_model() -> str:
@@ -401,7 +417,7 @@ def ollama_guardian_model() -> str:
     env = os.environ.get("LOCI_OLLAMA_GUARDIAN_MODEL")
     if env:
         return env
-    return _pool_pick("guardian") or _first_matching_local(("guard",)) or "granite3-guardian:2b"
+    return _proxy_model("guardian") or _pool_pick("guardian") or _first_matching_local(("guard",)) or "granite3-guardian:2b"
 
 
 def ollama_redteam_model() -> str:
@@ -412,7 +428,7 @@ def ollama_redteam_model() -> str:
     env = os.environ.get("LOCI_OLLAMA_REDTEAM_MODEL")
     if env:
         return env
-    return _pool_pick("redteam") or _first_matching_local(("heretic", "abliterated")) or ONE_GPU_REDTEAM_FALLBACK_MODEL
+    return _proxy_model("redteam") or _pool_pick("redteam") or _first_matching_local(("heretic", "abliterated")) or ONE_GPU_REDTEAM_FALLBACK_MODEL
 
 
 def _role_env(prefix: str, role: str) -> str:
