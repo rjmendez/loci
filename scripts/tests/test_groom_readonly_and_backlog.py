@@ -59,9 +59,11 @@ class _RecordingClient:
         self._rec("get_collections")
         return types.SimpleNamespace(collections=[types.SimpleNamespace(name="loci_memory")])
 
-    def get_aliases(self):
+    def get_aliases(self):  # called by qdrant_ops through the patched QdrantClient
         self._rec("get_aliases")
         return types.SimpleNamespace(aliases=[])
+
+    _ = get_aliases  # vulture: reached only via qdrant_ops, which it does not trace into tests
 
     def scroll(self, offset=None, limit=1024, **_kw):
         self._rec("scroll")
@@ -104,7 +106,7 @@ def _writes(client):
 @pytest.fixture
 def live_like(monkeypatch, tmp_path):
     """The real qdrant_ops with a recording client, a fresh connection cache and a corpus."""
-    import qdrant_client
+    qdrant_client = pytest.importorskip("qdrant_client")
     _RecordingClient.instances = []
     _RecordingClient.seed_points = []
     _RecordingClient.neighbours = []
@@ -113,7 +115,7 @@ def live_like(monkeypatch, tmp_path):
     monkeypatch.setenv("LOCI_QDRANT_RETENTION_DAYS", "0")
     monkeypatch.setattr(qdrant_ops, "_qdrant_client", None)
     monkeypatch.setattr(qdrant_ops, "_qdrant_failed_at", None)
-    monkeypatch.setattr(qdrant_ops, "_embed", lambda text, use_cache=True: [0.25] * 4)
+    monkeypatch.setattr(qdrant_ops, "_embed", lambda text, **_kw: [0.25] * 4)
     monkeypatch.setattr(qdrant_ops, "_embed_sparse", lambda text: None)
     monkeypatch.setattr(qdrant_ops, "_endpoint_ready", lambda url: True)
     monkeypatch.setitem(sys.modules, "qdrant_ops", qdrant_ops)
@@ -201,7 +203,7 @@ def test_recall_searches_through_the_readonly_connection(live_like, tmp_path, mo
 
 # --- problem 2: the backlog drains in bounded runs ---------------------------
 
-def _rows(n, newest_last=True):
+def _rows(n):
     # created_at_ts rises with i, so input order is oldest first
     return [{"id": _uid(i), "text": f"finding {i}", "created_at_ts": 1_700_000_000 + i}
             for i in range(n)]
