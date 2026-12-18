@@ -145,3 +145,82 @@ def test_health_reports_model_and_device_and_unknown_routes_404(served):
     with pytest.raises(urllib.error.HTTPError, match="404") as info:
         urllib.request.urlopen(base + "/nope", timeout=5)
     assert json.load(info.value) == {"error": "no route /nope"}
+
+
+class _RecordingModel:
+    """Stands in for the CrossEncoder: records every predict call into a shared event log."""
+
+    def __init__(self, events, scores=None, fail=None):
+        self.events, self.scores, self.fail = events, scores, fail
+
+    def predict(self, pairs):
+        self.events.append(("predict", [tuple(p) for p in pairs]))
+        if self.fail:
+            raise self.fail
+        return self.scores
+
+
+def test_cached_gpu_memory_is_released_after_every_scoring_call():
+    events = []
+    predict = rerank_server.make_predict(
+        _RecordingModel(events, scores=[0.25, -1.5]), release=lambda: events.append(("release",)))
+    assert predict([("q", "a"), ("q", "b")]) == [0.25, -1.5]
+    assert predict([("q", "c")]) == [0.25, -1.5]
+    assert events == [("predict", [("q", "a"), ("q", "b")]), ("release",),
+                      ("predict", [("q", "c")]), ("release",)]
+
+
+def test_cached_gpu_memory_is_released_even_when_scoring_fails():
+    events = []
+    predict = rerank_server.make_predict(
+        _RecordingModel(events, fail=RuntimeError("CUDA out of memory")), release=lambda: events.append(("release",)))
+    with pytest.raises(RuntimeError, match="CUDA out of memory"):
+        predict([("q", "a")])
+    assert events == [("predict", [("q", "a")]), ("release",)]
+
+
+def test_scores_come_back_as_plain_floats_in_document_order():
+    events = []
+    predict = rerank_server.make_predict(_RecordingModel(events, scores=[3, 0.5]), release=lambda: None)
+    out = predict([("q", "a"), ("q", "b")])
+    assert out == [3.0, 0.5]
+    assert [type(s) for s in out] == [float, float]
+
+
+def _fake_stack(monkeypatch, events):
+    """Recording stand-ins for torch and sentence_transformers.CrossEncoder in sys.modules."""
+    import types
+
+    class _Net:
+        def half(self):
+            events.append(("half",))
+            return self
+
+    class CrossEncoder:
+        def __init__(self, name, device, max_length):
+            events.append(("load", name, device, max_length))
+            self.model = _Net()
+
+        def predict(self, pairs):
+            events.append(("predict", len(pairs)))
+            return [0.5] * len(pairs)
+
+    torch = types.SimpleNamespace(cuda=types.SimpleNamespace(empty_cache=lambda: events.append(("empty_cache",))))
+    monkeypatch.setitem(sys.modules, "torch", torch)
+    monkeypatch.setitem(sys.modules, "sentence_transformers", types.SimpleNamespace(CrossEncoder=CrossEncoder))
+
+
+def test_cuda_load_caps_length_halves_the_model_and_empties_the_cache_after_scoring(monkeypatch):
+    events = []
+    _fake_stack(monkeypatch, events)
+    predict = rerank_server.load_predict("bge-test", "cuda:1")
+    assert predict([("q", "a")]) == [0.5]
+    assert events == [("load", "bge-test", "cuda:1", 512), ("half",), ("predict", 1), ("empty_cache",)]
+
+
+def test_cpu_load_caps_length_but_keeps_fp32_and_never_touches_the_cuda_cache(monkeypatch):
+    events = []
+    _fake_stack(monkeypatch, events)
+    predict = rerank_server.load_predict("bge-test", "cpu")
+    assert predict([("q", "a"), ("q", "b")]) == [0.5, 0.5]
+    assert events == [("load", "bge-test", "cpu", 512), ("predict", 2)]

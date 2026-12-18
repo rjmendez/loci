@@ -70,9 +70,11 @@ class TestDowngradeWithoutThePool:
 class _Recorder:
     def __init__(self):
         self.models = []
+        self.routing = []
 
-    def __call__(self, model, messages, max_tokens, temperature):
+    def __call__(self, model, messages, max_tokens, temperature, task_class=None, session=None, client=None):
         self.models.append(model)
+        self.routing.append((task_class, session, client))
 
         class Resp:
             def to_dict(self_inner):
