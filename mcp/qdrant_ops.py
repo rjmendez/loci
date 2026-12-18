@@ -56,6 +56,9 @@ def _float_env(name: str, default: float) -> float:
 
 # Transport hardening (retry + bounded backoff + brownout circuit breaker).
 _EMBED_RETRY_ATTEMPTS = max(1, _int_env("LOCI_EMBED_RETRY_ATTEMPTS", 2))
+# Per-request embed timeout. 10 s was shorter than a cold nomic-embed-text load (~12 s on this host),
+# so each cold call timed out and tripped the brownout breaker. 60 s covers a cold load; warm calls are ~25 ms.
+_EMBED_TIMEOUT_S = max(1.0, _float_env("LOCI_EMBED_TIMEOUT_S", 60.0))
 _QDRANT_QUERY_RETRY_ATTEMPTS = max(1, _int_env("LOCI_QDRANT_QUERY_RETRY_ATTEMPTS", 3))
 _TRANSPORT_BACKOFF_BASE_S = max(0.01, _float_env("LOCI_TRANSPORT_BACKOFF_BASE_S", 0.2))
 _TRANSPORT_BACKOFF_CAP_S = max(_TRANSPORT_BACKOFF_BASE_S, _float_env("LOCI_TRANSPORT_BACKOFF_CAP_S", 1.5))
@@ -653,7 +656,7 @@ def _embed(text: str, use_cache: bool = True) -> list[float] | None:
             f"{_OLLAMA_BASE.rstrip('/')}/v1/embeddings",
             json={"model": _EMBED_MODEL, "input": [text]},
             headers=_embed_auth_headers(),
-            timeout=10,
+            timeout=_EMBED_TIMEOUT_S,
         )
         r.raise_for_status()
         data = r.json().get("data", [])
