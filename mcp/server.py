@@ -903,25 +903,8 @@ def _entity_lookup_cascade(
 # None = use the shipped verify.py default; tests set a stub.
 _verify_gen_fn = None
 
-# Closed extension set, not "letters after a dot": keeps prose like "e.g." from parsing as a file.
-_CODE_REF_EXTS = (
-    "pyi|pyx|py|ipynb|"
-    "tsx|ts|jsx|js|mjs|cjs|vue|svelte|"
-    "kts|kt|java|scala|sc|groovy|gradle|"
-    "cpp|cxx|cc|hpp|hxx|hh|c|h|"
-    "rs|go|rb|php|swift|mm|m|cs|dart|lua|"
-    "sh|bash|zsh|fish|ps1|"
-    "sql|proto|graphql|"
-    "html|htm|css|scss|sass|less|"
-    "json|jsonl|yaml|yml|toml|ini|cfg|conf|xml|"
-    "md|rst|txt|"
-    "tf|hcl|dockerfile|mk|cmake|bzl"
-)
-# Trailing lookahead stops "file.pyc" from matching on the "py" prefix.
-_FILE_REF_RE = re.compile(
-    r"\b((?:[\w.\-]+/)*[\w.\-]+\.(?:" + _CODE_REF_EXTS + r"))(?![\w.\-])(?::(\d+))?",
-    re.IGNORECASE,
-)
+# The path grammar lives in code_ref_paths so scripts (merge_reverify) read citations the same way.
+from code_ref_paths import CODE_REF_EXTS as _CODE_REF_EXTS, FILE_REF_RE as _FILE_REF_RE  # noqa: E402,F401
 
 
 
