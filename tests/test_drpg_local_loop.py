@@ -11,6 +11,7 @@ import importlib.util
 import json
 import re
 import sys
+import urllib.error
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -933,6 +934,7 @@ class TestF4ReadsRetryTheRenameWindow:
 # ---------------------------------------------------------------------------
 
 from loci.adherence import GRADED_MAX_TOKENS_FLOOR, UNGRADED_OUTCOMES, UNKNOWN_CALLER  # noqa: E402
+from loci.litellm_client import LLMHTTPError  # noqa: E402
 
 
 class TestUnknownCallerOwnsNothing:
@@ -999,6 +1001,36 @@ class TestCallerFailuresDoNotDecide:
             ("keep", 0, 0, 5)
         assert PolicyBackend(home / "policies").load("pol-e").metadata.status == "active"
 
+    _WINDOW = ('{"error": {"message": "litellm.ContextWindowExceededError: This model\'s maximum context length '
+               'is 8192 tokens. However, your messages resulted in 9100 tokens.", "code": "400"}}')
+
+    @pytest.mark.parametrize("exc", [
+        LLMHTTPError(400, _WINDOW),
+        LLMHTTPError(413, "Request Entity Too Large"),
+    ], ids=["window-400", "payload-413"])
+    def test_a_provider_rejecting_the_policys_context_demotes(self, home, call, exc):
+        # The policy let this context through (its max_context_chars) and chose the model: the rejection is its
+        # failure, graded 0.0, so a policy whose limit exceeds the model window can be demoted.
+        _policy(home, "pol-w")
+        for _ in range(5):
+            call(rec=_Recorder(exc=exc), model="medium-tier", policy_id="pol-w")
+        assert self._outcomes(home, "pol-w") == [(0.0, "context_window_exceeded")] * 5
+        out = self._evolve(home, "pol-w")
+        assert (out["action"], out["steps_analyzed"], out["ungraded_calls"]) == ("demote", 5, 0)
+
+    @pytest.mark.parametrize("exc", [
+        LLMHTTPError(400, '{"error": {"message": "temperature must be <= 2"}}'),
+        LLMHTTPError(503, "upstream connect error"),
+        urllib.error.URLError(ConnectionRefusedError(10061, "refused")),
+    ], ids=["caller-param-400", "proxy-503", "unreachable"])
+    def test_a_caller_parameter_or_unreachable_proxy_does_not_demote(self, home, call, exc):
+        _policy(home, "pol-w")
+        for _ in range(5):
+            call(rec=_Recorder(exc=exc), model="medium-tier", policy_id="pol-w")
+        assert self._outcomes(home, "pol-w") == [(0.0, "error")] * 5
+        out = self._evolve(home, "pol-w")
+        assert (out["action"], out["steps_analyzed"], out["ungraded_calls"]) == ("keep", 0, 5)
+
     def test_a_max_tokens_below_the_floor_does_not_demote(self, home, call):
         _policy(home, "pol-m")
         for content in ("h", "", "{"):
@@ -1059,6 +1091,7 @@ class TestStoreRefusesWhatItCannotCompare:
         ("[1, 2]", "is not a policy object"),
         ('{"metadata": []}', "is not a policy object"),
         ('{"metadata": {"version": "two"}}', "has an unreadable version 'two'"),
+        ('{"metadata": {"version": 1.5}}', "has an unreadable version 1.5"),   # int(1.5) == 1 would match
         ("{", "is not readable JSON"),
     ])
     def test_an_unreadable_stored_policy_is_a_conflict(self, home, text, why):
@@ -1070,6 +1103,14 @@ class TestStoreRefusesWhatItCannotCompare:
 
     def test_a_readable_stored_policy_at_that_version_stores(self, home):
         pol = _policy(home, "pol-o")
+        pol.metadata.version = 2
+        PolicyBackend(home / "policies").store(pol, expected_version=1)
+        assert json.loads(self._file(home).read_text())["metadata"]["version"] == 2
+
+    def test_an_integral_float_version_compares_as_that_integer(self, home):
+        pol = _policy(home, "pol-o")
+        self._file(home).write_text(json.dumps({**pol.to_dict(), "metadata": {**pol.to_dict()["metadata"],
+                                                                                "version": 1.0}}))
         pol.metadata.version = 2
         PolicyBackend(home / "policies").store(pol, expected_version=1)
         assert json.loads(self._file(home).read_text())["metadata"]["version"] == 2
@@ -1107,10 +1148,44 @@ class TestAPlainMissIsImmediate:
         monkeypatch.setattr(policy_mod, "_RETRY_SLEEP_S", 0.0)
         return stats
 
-    def test_a_policy_that_does_not_exist_is_none_at_once(self, home, monkeypatch):
+    def test_a_policy_that_does_not_exist_is_none_after_one_recheck(self, home, monkeypatch):
+        # Two stats, not one: a miss with no temp file in flight is re-stated once, because the first stat can land
+        # inside another process's rename that finishes before the temp-file glob runs (see the test below).
         stats = self._stats(monkeypatch)
         assert PolicyBackend(home / "policies").load("no-such") is None
-        assert stats == ["no-such.json"]
+        assert stats == ["no-such.json", "no-such.json"]
+
+    def test_a_rename_that_completes_before_the_glob_still_loads(self, home, monkeypatch):
+        # Interleave: the first stat sees the file missing (inside another process's os.replace); the replace then
+        # finishes, so the temp-file glob finds nothing.  The file exists and must be returned, not None.
+        _policy(home, "pol-r")
+        target = home / "policies" / "pol-r.json"
+        tmp = home / "policies" / "pol-r.json.k3j9.tmp"
+        target.replace(tmp)
+        policy_mod._POLICY_CACHE.invalidate("pol-r")
+        stats = []
+        real = policy_mod._STAT
+
+        def stat(path):
+            stats.append(Path(path).name)
+            if len(stats) == 1:
+                tmp.replace(target)          # the other process's rename completes ...
+                raise FileNotFoundError(path)  # ... after this stat already saw the file missing
+            return real(path)
+        monkeypatch.setattr(policy_mod, "_STAT", stat)
+        monkeypatch.setattr(policy_mod, "_RETRY_SLEEP_S", 0.0)
+        got = PolicyBackend(home / "policies").load("pol-r")
+        assert (got.policy_id, got.metadata.version) == ("pol-r", 1)
+        assert stats == ["pol-r.json", "pol-r.json"]
+        assert sorted(p.name for p in (home / "policies").iterdir()) == ["pol-r.json"]
+
+    def test_a_present_policy_loads_with_one_stat(self, home, monkeypatch):
+        _policy(home, "pol-r")
+        policy_mod._POLICY_CACHE.invalidate("pol-r")
+        stats = self._stats(monkeypatch)
+        got = PolicyBackend(home / "policies").load("pol-r")
+        assert (got.policy_id, got.metadata.version) == ("pol-r", 1)
+        assert stats == ["pol-r.json"]
 
     def test_a_miss_while_a_rename_is_in_flight_is_retried(self, home, monkeypatch):
         backend = PolicyBackend(home / "policies")
@@ -1124,7 +1199,7 @@ class TestAPlainMissIsImmediate:
         (home / "policies" / "pol-xy.json.k3j9.tmp").write_text("{}")
         stats = self._stats(monkeypatch)
         assert backend.load("pol-x") is None
-        assert stats == ["pol-x.json"]
+        assert stats == ["pol-x.json", "pol-x.json"]
 
 
 class TestStoredPolicyIsWorldReadable:
@@ -1153,3 +1228,52 @@ class TestStoredPolicyIsWorldReadable:
         finally:
             os.umask(old)
         assert (home / "policies" / "pol-c.json").stat().st_mode & 0o777 == 0o644
+
+
+# ---------------------------------------------------------------------------
+# rotated_out_call reads each rotated file once per (path, mtime, size), not once per label
+# ---------------------------------------------------------------------------
+from loci import adherence as adherence_mod  # noqa: E402
+
+
+class TestRotatedOutCallCache:
+    def _rotated(self, home, pid="pol-k", start=0, n=3, suffix="1"):
+        _adh(home, pid, n, 1.0, start=start)
+        base = home / "adherence"
+        (base / f"{pid}.jsonl").rename(base / f"{pid}.jsonl.{suffix}")
+        return base / f"{pid}.jsonl.{suffix}"
+
+    def _reads(self, monkeypatch):
+        reads = []
+        real = adherence_mod._READ_TEXT
+
+        def read(path):
+            reads.append(Path(path).name)
+            return real(path)
+        monkeypatch.setattr(adherence_mod, "_READ_TEXT", read)
+        monkeypatch.setattr(adherence_mod, "_ROTATED_CALLS", {})
+        return reads
+
+    def test_unknown_call_ids_read_each_rotated_file_once(self, home, monkeypatch):
+        self._rotated(home)
+        reads = self._reads(monkeypatch)
+        base = home / "adherence"
+        assert [adherence_mod.rotated_out_call(base, "pol-k", f"nope{i}") for i in range(3)] == [False] * 3
+        assert reads == ["pol-k.jsonl.1"]
+
+    def test_a_rotated_call_is_still_found_from_the_cache(self, home, monkeypatch):
+        self._rotated(home)
+        reads = self._reads(monkeypatch)
+        base = home / "adherence"
+        assert [adherence_mod.rotated_out_call(base, "pol-k", c) for c in ("nope", "c2", "c0")] == [False, True, True]
+        assert reads == ["pol-k.jsonl.1"]
+
+    def test_a_rewritten_rotated_file_is_read_again(self, home, monkeypatch):
+        rotated = self._rotated(home)
+        reads = self._reads(monkeypatch)
+        base = home / "adherence"
+        assert adherence_mod.rotated_out_call(base, "pol-k", "c7") is False
+        rotated.unlink()
+        self._rotated(home, start=5, n=4)          # same path, new size: c5..c8
+        assert adherence_mod.rotated_out_call(base, "pol-k", "c7") is True
+        assert reads == ["pol-k.jsonl.1", "pol-k.jsonl.1"]

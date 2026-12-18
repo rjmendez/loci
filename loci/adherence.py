@@ -35,7 +35,8 @@ REFUSAL_OUTCOMES = frozenset({"context_over_limit", "tier_forbids_model"})
 
 #: Outcomes of a call that ran but whose failure says nothing about the policy, so they are counted apart and never
 #: graded: "error" (the proxy raised: a bad caller parameter, or the proxy/provider down; neither is the policy's
-#: choice, and an outage would otherwise demote every policy at once) and "caller_max_tokens" (the call failed
+#: choice, and an outage would otherwise demote every policy at once; a provider rejecting the context as too long
+#: is not "error" but "context_window_exceeded", graded 0.0) and "caller_max_tokens" (the call failed
 #: while the caller capped max_tokens below GRADED_MAX_TOKENS_FLOOR, so the caller chose the truncation).
 UNGRADED_OUTCOMES = frozenset({"error", "caller_max_tokens"})
 GRADED_MAX_TOKENS_FLOOR = 256
@@ -125,22 +126,45 @@ def read_labels(adherence_dir: Path, policy_id: str, limit: int = MAX_FILE_ROWS)
     return out
 
 
+_READ_TEXT = lambda path: Path(path).read_text(encoding="utf-8")   # noqa: E731 -- seam for tests
+_ROTATED_CALLS: Dict[tuple, frozenset] = {}     # (path, mtime_ns, size) -> governed call_ids in that rotated file
+_ROTATED_CALLS_MAX = 256
+
+
+def _rotated_governed_calls(rotated: Path) -> Optional[frozenset]:
+    """The governed call_ids in the rotated file, read once per (path, mtime_ns, size); None when unreadable."""
+    try:
+        st = rotated.stat()
+        key = (str(rotated), st.st_mtime_ns, st.st_size)
+        hit = _ROTATED_CALLS.get(key)
+        if hit is not None:
+            return hit
+        lines = _READ_TEXT(rotated).splitlines()
+    except OSError:
+        return None
+    calls = set()
+    for raw in lines:
+        try:
+            rec = PolicyAdherenceRecord.from_dict(json.loads(raw))
+        except (json.JSONDecodeError, TypeError, AttributeError):
+            continue
+        if is_governed(rec):
+            calls.add(rec.call_id)
+    if len(_ROTATED_CALLS) >= _ROTATED_CALLS_MAX:
+        _ROTATED_CALLS.clear()
+    _ROTATED_CALLS[key] = frozenset(calls)
+    return _ROTATED_CALLS[key]
+
+
 def rotated_out_call(adherence_dir: Path, policy_id: str, call_id: str) -> bool:
     """Is *call_id* a governed call of *policy_id* that is only in a rotated file (``<id>.jsonl.<k>``)?  Evolution
-    reads the live file only, so a label for such a call would never apply."""
+    reads the live file only, so a label for such a call would never apply.  A rotated file is parsed once per
+    (path, mtime, size): repeated labels for unknown call_ids do not re-read every rotation."""
     path = Path(adherence_dir) / f"{validate_policy_id(policy_id)}.jsonl"
     for _, rotated in _rotations(path):
-        try:
-            lines = rotated.read_text(encoding="utf-8").splitlines()
-        except OSError:
-            continue
-        for raw in lines:
-            try:
-                rec = PolicyAdherenceRecord.from_dict(json.loads(raw))
-            except (json.JSONDecodeError, TypeError, AttributeError):
-                continue
-            if rec.call_id == call_id and is_governed(rec):
-                return True
+        calls = _rotated_governed_calls(rotated)
+        if calls is not None and call_id in calls:
+            return True
     return False
 
 

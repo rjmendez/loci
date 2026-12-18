@@ -843,7 +843,7 @@ class PolicyBackend:
     @staticmethod
     def _stored_version(policy_file: Path, policy_id: str, expected: int) -> int:
         """The version in the file now (read fresh, not from the cache).  A file that is gone, unparseable, not a
-        policy object or without a readable version cannot be compared, so it is a PolicyConflictError too: the
+        policy object or without a readable integral version cannot be compared, so it is a PolicyConflictError too: the
         caller's copy is not written over (or in place of) something it did not load."""
         for attempt in range(_REPLACE_RETRIES):          # "missing" may be another process's rename window
             try:
@@ -862,6 +862,8 @@ class PolicyBackend:
         try:
             if isinstance(version, bool):
                 raise TypeError
+            if isinstance(version, float) and not version.is_integer():
+                raise ValueError        # int(2.7) == 2 would compare a version that is not stored
             return int(version)
         except (ValueError, TypeError):
             raise PolicyConflictError(
@@ -878,9 +880,12 @@ class PolicyBackend:
         policy_file = self._policy_file(policy_id)
         # On Windows a read during another process's rename-over can see the file missing for a moment (observed:
         # FileNotFoundError on ~1 in 9 reads during back-to-back stores), so "missing" is retried before it is
-        # believed -- but only when the file was there at the first stat or a temp file of this policy is in the
-        # directory (a store in flight).  A plain miss returns at once.
+        # believed -- with the full retry budget when the file was there at the first stat or a temp file of this
+        # policy is in the directory (a store in flight).  With neither, the file is stat'ed once more before None:
+        # the first stat can land inside a rename that completes before the temp-file glob runs, so the glob sees
+        # no temp file although the policy now exists.  A plain miss therefore costs two stats.
         seen = False
+        rechecked = False
         for attempt in range(_REPLACE_RETRIES):
             try:
                 mtime = _STAT(policy_file).st_mtime
@@ -890,8 +895,13 @@ class PolicyBackend:
                     return cached
                 policy = Policy.from_dict(_read_json(policy_file))
             except FileNotFoundError:
-                if attempt == _REPLACE_RETRIES - 1 or not (seen or _store_in_flight(policy_file)):
+                if attempt == _REPLACE_RETRIES - 1:
                     return None
+                if not (seen or _store_in_flight(policy_file)):
+                    if rechecked:
+                        return None
+                    rechecked = True       # re-stat at once: a rename that just finished needs no sleep
+                    continue
                 time.sleep(_RETRY_SLEEP_S)
                 continue
             _POLICY_CACHE.set(policy_id, policy, mtime)

@@ -7,7 +7,7 @@ from typing import Any, Dict, List, Optional
 
 import caller_identity
 from loci.adherence import GRADED_MAX_TOKENS_FLOOR, PRODUCTION_SOURCE, AdherenceStore, PolicyAdherenceRecord
-from loci.litellm_client import call_litellm_proxy, check_proxy_health
+from loci.litellm_client import LLMHTTPError, call_litellm_proxy, check_proxy_health
 from loci.policy import (
     PolicyBackend, PolicyTier, downgrade_model_to_tier, effective_constraints_for, probation_selected,
     probation_share,
@@ -54,6 +54,24 @@ def _grade(response: Any, content: Any, response_format: Optional[Dict[str, Any]
     return "ok"
 
 
+#: Phrases a provider (or LiteLLM's ContextWindowExceededError) uses when the prompt does not fit the model.
+_CONTEXT_WINDOW_MARKERS = ("contextwindowexceeded", "context_length_exceeded", "maximum context length",
+                           "context window", "context length", "prompt is too long", "input is too long",
+                           "too many tokens", "reduce the length")
+
+
+def _failure_outcome(exc: BaseException) -> str:
+    """The outcome of a call that raised.  "context_window_exceeded" (graded 0.0) when the provider rejected the
+    context: the policy let it through (its max_context_chars) and chose the model, so it is the policy's failure.
+    Everything else is the ungraded "error": the proxy unreachable or down (connection errors, 5xx, auth) or a
+    caller parameter the provider refused (other 4xx, or a request that could not be built)."""
+    if isinstance(exc, LLMHTTPError):
+        detail = str(exc).lower()
+        if exc.status_code == 413 or any(m in detail for m in _CONTEXT_WINDOW_MARKERS):
+            return "context_window_exceeded"
+    return "error"
+
+
 def _record(policy_id: str, call_id: str, tier: str, requested: str, used: str, downgraded: bool, applied: bool,
             probation: bool, outcome: str) -> bool:
     """One adherence row for a governed call, with the caller (only it may label the call later).  r_cor is 1.0
@@ -93,8 +111,9 @@ def register(mcp_server):
         nightly policy evolution reads. An unknown policy_id is refused without calling the model.
         A demoted policy is still applied to a small share of calls (probation, LOCI_POLICY_PROBATION_SHARE,
         default 0.1) so it can earn its way back. The row's r_cor is 1.0 only when the call returned complete text
-        (and valid JSON when ``response_format`` asks for JSON); a proxy error, or a failure with ``max_tokens`` below
-        256, is recorded but not graded. ``policy.call_id`` in the result names the row;
+        (and valid JSON when ``response_format`` asks for JSON); a provider rejecting the context as too long for the
+        model is graded 0.0 (the policy's limit let it through); an unreachable or failing proxy, a caller parameter
+        the provider refused, or a failure with ``max_tokens`` below 256, is recorded but not graded. ``policy.call_id`` in the result names the row;
         ``policy_adherence_record`` with that call_id relabels its r_cor.
         """
         policy_info: Optional[Dict[str, Any]] = None
@@ -163,7 +182,7 @@ def register(mcp_server):
                 outcome = "caller_max_tokens"   # the caller capped the answer; not the policy's failure
             return finish(result, resolved_model, outcome)
         except Exception as exc:
-            return finish({"error": str(exc), "model": resolved_model}, resolved_model, "error")
+            return finish({"error": str(exc), "model": resolved_model}, resolved_model, _failure_outcome(exc))
     @mcp_server.tool()
     def litellm_health() -> str:
         """Check LiteLLM proxy health: status ok / auth_required / error / unreachable, and whether it answered."""
