@@ -64,6 +64,11 @@ _ = conflict_list
 
 # ── spreading activation public interface
 
+# ── Module flags read outside the scanned tree
+# mcp/server.py sets loci.litellm_client.SESSION_FROM_CWD = False; the flag is read in
+# loci/litellm_client.py (send_headers), which this vulture run does not scan.
+_.SESSION_FROM_CWD
+
 # ── Signal handler parameters (received by OS convention, not read in body)
 _ = signum   # signal number param in _sigterm(signum, frame)
 _ = frame    # stack frame param in _sigterm(signum, frame)
