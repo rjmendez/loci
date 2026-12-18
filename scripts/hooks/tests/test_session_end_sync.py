@@ -1666,3 +1666,79 @@ def test_main_exits_zero_when_neither_state_db_nor_transcript_has_the_session(wi
                             "transcript_path": str(tmp_path / "missing.jsonl")}) == 0
     assert wired._rec["embed"] == [] and wired._rec["upsert"] == []
     assert wired._rec["ensure"] == 0
+
+
+# ---------------------------------------------------------------------------
+# review 3: decode rows the way the deployed server does (orjson)
+# ---------------------------------------------------------------------------
+
+# Rows orjson rejects and stdlib json.loads accepts. The server parses with
+# orjson, so none of them is an obligation; the hook must agree with or
+# without orjson installed (WSL's python3 has none).
+ORJSON_REJECTS = {
+    "nan": '{"id": "x", "text": "nan", "record_type": "gap", "tags": ["wiring_obligation"], "v": NaN}',
+    "infinity": '{"id": "x", "text": "inf", "record_type": "gap", "tags": ["wiring_obligation"], "v": Infinity}',
+    "minus_infinity": '{"id": "x", "text": "-inf", "record_type": "gap", "tags": ["wiring_obligation"], "v": -Infinity}',
+    "float_overflow": '{"id": "x", "text": "big", "record_type": "gap", "tags": ["wiring_obligation"], "v": 1e400}',
+    "lone_surrogate_value": '{"id": "x", "text": "lone \\ud800", "record_type": "gap", "tags": ["wiring_obligation"]}',
+    "lone_surrogate_key": '{"id": "x", "text": "key", "record_type": "gap", "tags": ["wiring_obligation"], "\\udc00": 1}',
+    "lone_surrogate_in_list": '{"id": "x", "text": "tag", "record_type": "gap", "tags": ["wiring_obligation", "\\ud83d"]}',
+}
+
+
+@pytest.mark.parametrize("name", sorted(ORJSON_REJECTS))
+def test_strict_json_loads_rejects_what_orjson_rejects(hook, name):
+    why = "lone surrogate" if "surrogate" in name else "non-finite number"
+    with pytest.raises(ValueError, match=why):
+        hook._strict_json_loads(ORJSON_REJECTS[name])
+
+
+@pytest.mark.parametrize("text, expected", [
+    ('{"v": 1.5e300}', {"v": 1.5e300}),
+    ('{"v": -0.0, "n": 0}', {"v": -0.0, "n": 0}),
+    ('{"t": "pair \\ud83d\\ude00"}', {"t": "pair \U0001F600"}),
+    ('{"\\u00e9": ["\\u2028", "ok"]}', {"\u00e9": ["\u2028", "ok"]}),
+    ('[1, "two", null]', [1, "two", None]),
+])
+def test_strict_json_loads_accepts_finite_numbers_and_paired_surrogates(hook, text, expected):
+    """Twin: finite floats, a valid surrogate pair and nested strings parse."""
+    assert hook._strict_json_loads(text) == expected
+
+
+@pytest.mark.parametrize("loader", ["default", "stdlib"])
+@pytest.mark.parametrize("name", sorted(ORJSON_REJECTS))
+def test_wiring_skips_a_row_orjson_cannot_parse(inv_env, monkeypatch, name, loader):
+    if loader == "stdlib":
+        monkeypatch.setattr(inv_env, "_findings_loads", inv_env._strict_json_loads)
+    d = pathlib.Path(inv_env.os.environ["LOCI_MEMORY_DIR"]) / "inv1"
+    d.mkdir(parents=True)
+    rows = [json.dumps(gap("ok", "kept")), ORJSON_REJECTS[name]]
+    (d / "findings.jsonl").write_bytes(("\n".join(rows) + "\n").encode("utf-8"))
+    payload = {}
+    assert inv_env._check_wiring_obligations("inv1", payload) == " | \u26a0 UNRESOLVED WIRING OBLIGATIONS: 1"
+    assert payload["unresolved_wiring_obligation_samples"] == ["kept"]
+
+
+@pytest.mark.parametrize("loader", ["default", "stdlib"])
+def test_wiring_counts_a_row_with_finite_numbers_and_a_surrogate_pair(inv_env, monkeypatch, loader):
+    """Twin: the same rows made valid are both counted."""
+    if loader == "stdlib":
+        monkeypatch.setattr(inv_env, "_findings_loads", inv_env._strict_json_loads)
+    d = pathlib.Path(inv_env.os.environ["LOCI_MEMORY_DIR"]) / "inv1"
+    d.mkdir(parents=True)
+    rows = [json.dumps(gap("ok", "kept")),
+            '{"id": "y", "text": "pair \\ud83d\\ude00", "record_type": "gap", '
+            '"tags": ["wiring_obligation"], "v": 1e300}']
+    (d / "findings.jsonl").write_bytes(("\n".join(rows) + "\n").encode("utf-8"))
+    payload = {}
+    assert inv_env._check_wiring_obligations("inv1", payload) == " | \u26a0 UNRESOLVED WIRING OBLIGATIONS: 2"
+    assert payload["unresolved_wiring_obligation_samples"] == ["pair \U0001F600", "kept"]
+
+
+def test_findings_loads_is_orjson_when_importable(hook):
+    try:
+        import orjson
+    except ImportError:
+        assert hook._findings_loads is hook._strict_json_loads
+    else:
+        assert hook._findings_loads is orjson.loads

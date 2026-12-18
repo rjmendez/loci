@@ -12,7 +12,7 @@ via a lightweight mtime file), exit 0 immediately.
 
 Target latency budget: <500ms (Ollama ~70ms warm + Qdrant ~15ms + overhead).
 """
-import json, sys, os, sqlite3, hashlib, datetime, time
+import json, sys, os, re, sqlite3, hashlib, datetime, time
 import urllib.request, urllib.error
 
 # Accept the legacy HERMES_* spelling. Deployed copies sit in ~/.claude/hooks
@@ -27,6 +27,55 @@ try:
     from legacy_env import memory_dir as _legacy_memory_dir
 except Exception:
     _legacy_memory_dir = None
+
+
+_SURROGATE = re.compile("[\ud800-\udfff]")
+
+
+def _reject_constant(name):
+    raise ValueError(f"non-finite number {name}")
+
+
+def _finite_float(text):
+    value = float(text)
+    if value in (float("inf"), float("-inf")):
+        raise ValueError(f"non-finite number {text}")
+    return value
+
+
+def _has_lone_surrogate(obj) -> bool:
+    stack = [obj]
+    while stack:
+        item = stack.pop()
+        if isinstance(item, str):
+            if _SURROGATE.search(item):
+                return True
+        elif isinstance(item, dict):
+            stack.extend(item.keys())
+            stack.extend(item.values())
+        elif isinstance(item, list):
+            stack.extend(item)
+    return False
+
+
+def _strict_json_loads(text):
+    """json.loads that rejects what orjson rejects and stdlib accepts: NaN,
+    Infinity, -Infinity, floats that overflow to inf, and lone surrogates
+    (a valid escaped pair decodes to one character and is kept)."""
+    obj = json.loads(text, parse_constant=_reject_constant, parse_float=_finite_float)
+    if _has_lone_surrogate(obj):
+        raise ValueError("lone surrogate in string")
+    return obj
+
+
+# The server parses findings.jsonl with orjson (mcp/inv_store.py); use it here
+# too when importable, else the strict stdlib parser, so a row counts on both
+# sides or on neither.
+try:
+    import orjson as _orjson
+    _findings_loads = _orjson.loads
+except ImportError:
+    _findings_loads = _strict_json_loads
 
 # ── Config ─────────────────────────────────────────────────────────────────
 STATE_DB    = os.path.expanduser(os.environ.get("LOCI_STATE_DB", "~/.hermes/state.db"))
@@ -390,6 +439,9 @@ def _investigations_dir() -> str:
     dirs. The server also loads the repo .env and mcp/.env (override) before
     resolving; the deployed hook does not see those files, so a LOCI_MEMORY_DIR
     set only there must also be in the hook's environment (run_hook.py).
+    On Windows, run_hook.py also remaps USERPROFILE to the WSL home, so "~"
+    here is not the server's home: there run_hook.py must set LOCI_MEMORY_DIR
+    to the Windows memory-sessions dir, or the hook reads the WSL one.
     """
     if _legacy_memory_dir is not None:
         return str(_legacy_memory_dir())
@@ -440,7 +492,7 @@ def _check_wiring_obligations(investigation_id: str, payload: dict) -> "str | No
             if not line:
                 continue
             try:
-                rec = json.loads(line)
+                rec = _findings_loads(line)
             except Exception:
                 continue
             if not isinstance(rec, dict):

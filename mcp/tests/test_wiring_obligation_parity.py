@@ -56,6 +56,18 @@ FIXTURES = {
          "tags": ["wiring_obligation", "wiring_obligation_resolved"]}]) + "\n", 1),
     "undecodable_bytes": (b'{"id": "a", "text": "bad \xff", "record_type": "gap", '
                           b'"tags": ["wiring_obligation"]}\n', 1),
+    # The server parses with orjson, which rejects these rows; stdlib json does not.
+    "nan_row": (_dumps(_gap("a", "kept")) + "\n"
+                + '{"id": "b", "text": "nan", "record_type": "gap", "tags": ["wiring_obligation"], "v": NaN}\n', 1),
+    "lone_surrogate_row": (_dumps(_gap("a", "kept")) + "\n"
+                           + '{"id": "b", "text": "lone \\ud800", "record_type": "gap", '
+                             '"tags": ["wiring_obligation"]}\n', 1),
+    "float_overflow_row": (_dumps(_gap("a", "kept")) + "\n"
+                           + '{"id": "b", "text": "big", "record_type": "gap", '
+                             '"tags": ["wiring_obligation"], "v": 1e400}\n', 1),
+    "surrogate_pair_row": (_dumps(_gap("a", "kept")) + "\n"
+                           + '{"id": "b", "text": "pair \\ud83d\\ude00", "record_type": "gap", '
+                             '"tags": ["wiring_obligation"], "v": 1e300}\n', 2),
 }
 
 
@@ -67,9 +79,14 @@ def _hook_count(hook, inv) -> "int | None":
     return payload.get("unresolved_wiring_obligations", 0)
 
 
+@pytest.mark.parametrize("loader", ["default", "stdlib"])
 @pytest.mark.parametrize("name", sorted(FIXTURES))
-def test_hook_and_list_tool_count_the_same(hook, tmp_path, monkeypatch, name):
+def test_hook_and_list_tool_count_the_same(hook, tmp_path, monkeypatch, name, loader):
+    """`stdlib` forces the hook's fallback parser, the one a python without
+    orjson (WSL's python3) runs; it must count what orjson counts."""
     content, expected = FIXTURES[name]
+    if loader == "stdlib":
+        monkeypatch.setattr(hook, "_findings_loads", hook._strict_json_loads)
     monkeypatch.delenv("LOCI_INVESTIGATIONS_DIR", raising=False)
     monkeypatch.setenv("LOCI_MEMORY_DIR", str(tmp_path))
     monkeypatch.setattr(server, "MEMORY_DIR", Path(legacy_env.memory_dir()))
