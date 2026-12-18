@@ -297,26 +297,37 @@ def _file_key(path: Path):
     return (st.st_ino, st.st_mtime_ns, st.st_size)
 
 
+# A file whose mtime is this close to the moment it was stat'ed is "racy" (as in
+# git's racily-clean index): a same-size write in the same timestamp tick would
+# leave (inode, mtime_ns, size) unchanged, so such an entry is never reused.
+# 2 s covers the coarsest common filesystem clocks.
+_RACY_WINDOW_NS = 2_000_000_000
+
+
 class _StateCache:
     """Parsed findings/retraction logs per investigation, re-parsed only on change.
 
-    A large investigation's findings.jsonl takes ~0.5 s to parse. `refresh` does
-    that outside the investigation lock; `state` runs under it and costs two
-    stats when nothing changed since the refresh.
+    A large investigation's findings.jsonl takes ~0.5 s to parse. The pass
+    refreshes outside the investigation lock; `state` runs under it and costs
+    two stats when nothing changed since the refresh. A log written within
+    `_RACY_WINDOW_NS` of its parse is re-parsed on every lookup, under the lock
+    too, until it settles: its key cannot prove it unchanged.
     """
 
     def __init__(self):
         self._files: dict = {}
 
     def _get(self, path: Path, parse):
+        now_ns = time.time_ns()
         key = _file_key(path)
         hit = self._files.get(path)
-        if hit is not None and hit[0] == key:
+        if hit is not None and hit[0] == key and not hit[2]:
             return hit[1]
         # Stat before parse: the content is at least as new as the key, so a
         # change in between only costs one more parse later.
         value = parse(path) if key is not None else {}
-        self._files[path] = (key, value)
+        racy = key is not None and key[1] >= now_ns - _RACY_WINDOW_NS
+        self._files[path] = (key, value, racy)
         return value
 
     def findings(self, inv_dir: Path) -> dict:
@@ -517,8 +528,8 @@ def pass_index(apply: bool = False, limit: Optional[int] = None, **_) -> dict:
                     report["flagged_now_retracted"] += 1
                     continue
                 if state != "indexable":
-                    from qdrant_client.models import PointIdsList
-                    client.delete(col, points_selector=PointIdsList(points=[fid]))
+                    # A plain id list: no qdrant_client import needed here.
+                    client.delete(collection_name=col, points_selector=[fid], wait=True)
                     report[f"rolled_back_now_{state}"] += 1
                     continue
         except Exception as exc:

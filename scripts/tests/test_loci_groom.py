@@ -842,7 +842,9 @@ class _Index:
         return [_Point(i) for i in sorted(self.points)], None
 
     def delete(self, collection_name, points_selector, **_kw):
-        ids = [str(p) for p in points_selector.points]
+        # A plain id list, which QdrantClient.delete accepts as points_selector.
+        assert isinstance(points_selector, list), points_selector
+        ids = [str(p) for p in points_selector]
         self.deletes.append((collection_name, ids))
         self.points.difference_update(ids)
 
@@ -854,6 +856,18 @@ def _index_ops(monkeypatch, index, upsert):
     fake_ops._qdrant_client_readonly.return_value = fake_ops._get_qdrant.return_value
     fake_ops._qdrant_upsert.side_effect = upsert
     monkeypatch.setitem(sys.modules, "qdrant_ops", fake_ops)
+    # CI's script-test job has no qdrant_client: the pass must not need it.
+    monkeypatch.setitem(sys.modules, "qdrant_client", None)
+    monkeypatch.setitem(sys.modules, "qdrant_client.models", None)
+
+
+def _backdate(inv_dir, seconds=60):
+    """Make the investigation's logs look settled: written a minute ago."""
+    import time as _time
+    old = _time.time_ns() - seconds * 1_000_000_000
+    for name in ("findings.jsonl", "retractions.jsonl"):
+        if (inv_dir / name).exists():
+            os.utime(inv_dir / name, ns=(old, old))
 
 
 def test_index_skips_a_finding_demoted_after_the_snapshot(monkeypatch, tmp_path):
@@ -1089,6 +1103,7 @@ def test_index_parses_an_unchanged_investigation_once_and_never_under_the_lock(m
     root = _corpus(tmp_path, {"inv": [
         {"id": f"w{i}", "text": f"warm finding {i}", "tier": "warm"} for i in range(4)]})
     _retract(root / "inv", "unrelated-id")
+    _backdate(root / "inv")
     monkeypatch.setattr(groom, "MEMORY_DIR", root)
     f_calls = _parse_recorder(monkeypatch, "_parse_findings_file", root / "inv")
     r_calls = _parse_recorder(monkeypatch, "_parse_retractions_file", root / "inv")
@@ -1109,6 +1124,9 @@ def test_index_reparses_an_investigation_that_changed_during_the_pass(monkeypatc
         {"id": "w0", "text": "first", "tier": "warm"},
         {"id": "w1", "text": "second", "tier": "warm"},
     ]})
+    _backdate(root / "inv")
+    # The append grows the file, so the key changes; no racy-window re-parse needed.
+    monkeypatch.setattr(groom, "_RACY_WINDOW_NS", 0)
     monkeypatch.setattr(groom, "MEMORY_DIR", root)
     f_calls = _parse_recorder(monkeypatch, "_parse_findings_file", root / "inv")
     index = _Index([])
@@ -1225,3 +1243,36 @@ def test_index_failed_upsert_is_not_rolled_back(monkeypatch, tmp_path):
     assert index.deletes == [("loci_memory", ["ok-then-demoted"])]
     assert index.points == set()
     assert (report["applied"], report["failed"], report["rolled_back_now_cold"]) == (0, 1, 1)
+
+
+def test_index_sees_a_same_size_rewrite_within_one_timestamp_tick(monkeypatch, tmp_path):
+    # warm -> cold keeps the size; rewritten in place the inode stays, and on a
+    # coarse clock the mtime can too. A log written moments before it was parsed
+    # is not trusted from the cache.
+    root = _corpus(tmp_path, {"inv": [
+        {"id": "demoted", "text": "demoted in place", "tier": "warm"},
+        {"id": "stays-warm", "text": "warm twin", "tier": "warm"},
+    ]})
+    monkeypatch.setattr(groom, "MEMORY_DIR", root)
+    path = root / "inv" / "findings.jsonl"
+    index = _Index([])
+    keys = []
+
+    def upsert(pid, text, payload):
+        if pid == "demoted":
+            before = os.stat(path)
+            path.write_text(path.read_text().replace('"tier": "warm"}', '"tier": "cold"}', 1))
+            os.utime(path, ns=(before.st_atime_ns, before.st_mtime_ns))
+            after = os.stat(path)
+            keys.append(((before.st_ino, before.st_mtime_ns, before.st_size),
+                         (after.st_ino, after.st_mtime_ns, after.st_size)))
+        index.points.add(pid)
+        return True
+
+    _index_ops(monkeypatch, index, upsert)
+    report = groom.pass_index(apply=True)
+
+    assert len(keys) == 1 and keys[0][0] == keys[0][1]  # the file key did not change
+    assert index.deletes == [("loci_memory", ["demoted"])]
+    assert index.points == {"stays-warm"}
+    assert (report["applied"], report["rolled_back_now_cold"], report["failed"]) == (1, 1, 0)
