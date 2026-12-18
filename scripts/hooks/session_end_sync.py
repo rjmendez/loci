@@ -52,7 +52,7 @@ MAX_CHARS   = 4000   # chars of session content to embed
 CACHE_DIR   = os.path.expanduser(os.environ.get("LOCI_SYNC_CACHE", "~/.hermes/.session_sync_cache"))
 AGENT_ID    = os.environ.get("HERMES_AGENT_ID", "")
 PROFILE     = os.environ.get("HERMES_PROFILE", "")
-ACTIVE_INV  = os.environ.get("LOCI_ACTIVE_INVESTIGATION", "")
+ACTIVE_INV  = os.environ.get("LOCI_ACTIVE_INVESTIGATION", "").strip()
 # ───────────────────────────────────────────────────────────────────────────
 
 def ensure_collection():
@@ -363,6 +363,23 @@ def qdrant_upsert(point_id: int, vector: list, payload: dict):
         result = json.loads(resp.read())
     return result.get("status") == "ok"
 
+_INVALID_ID_SENTINELS = frozenset({"undefined", "null", "none"})
+
+
+def _valid_investigation_id(investigation_id) -> "str | None":
+    """The stripped id, or None if inv_store._validated_investigation_id would reject it."""
+    import re
+
+    if not isinstance(investigation_id, str):
+        return None
+    trimmed = investigation_id.strip()
+    if (not trimmed or trimmed.lower() in _INVALID_ID_SENTINELS
+            or not re.match(r"^[A-Za-z0-9_\-]+$", trimmed)
+            or len(os.fsencode(trimmed)) > 255):
+        return None
+    return trimmed
+
+
 def _investigations_dir() -> str:
     """Where the Loci server keeps investigations, resolved per call.
 
@@ -391,12 +408,22 @@ def _check_wiring_obligations(investigation_id: str, payload: dict) -> "str | No
 
     Uses the MCP HTTP API if QDRANT-side Loci is available; otherwise reads
     the investigation findings.jsonl directly for the wiring_obligation tag.
-    Non-fatal. Returns "" when the check ran and found nothing outstanding, and
-    None when the check could not run (including a missing findings file) — a
+    Non-fatal. Returns "" when the check ran and found nothing outstanding
+    (including a started investigation with no findings yet), and None when the
+    check could not run (invalid id, no such investigation) — a
     health report whose failure mode is a clean line is worse than no report.
     """
-    findings_file = os.path.join(_investigations_dir(), investigation_id, "findings.jsonl")
+    inv = _valid_investigation_id(investigation_id)
+    if inv is None:
+        print(f"[session_end_sync] wiring-obligation check: invalid investigation id "
+              f"{investigation_id!r}", file=sys.stderr)
+        return None
+    inv_dir = os.path.join(_investigations_dir(), inv)
+    findings_file = os.path.join(inv_dir, "findings.jsonl")
     if not os.path.exists(findings_file):
+        # investigation_start writes only manifest.json: started, nothing stored yet.
+        if os.path.isfile(os.path.join(inv_dir, "manifest.json")):
+            return ""
         print(f"[session_end_sync] wiring-obligation check: no findings file at {findings_file}",
               file=sys.stderr)
         return None
@@ -420,8 +447,9 @@ def _check_wiring_obligations(investigation_id: str, payload: dict) -> "str | No
                 if fid in seen_ids:
                     continue
                 seen_ids.add(fid)
-            # Same reading as the wiring_obligation_list tool: comma-string tags
-            # split into whole tags, record_type falling back to type.
+            # Same reading as the wiring_obligation_list tool: access rows skipped,
+            # id-less records each counted, comma-string tags split into whole
+            # tags, record_type falling back to type.
             tags = rec.get("tags") or []
             if isinstance(tags, str):
                 tags = [t.strip() for t in tags.split(",")]

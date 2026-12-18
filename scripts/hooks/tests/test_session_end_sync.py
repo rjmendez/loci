@@ -813,6 +813,48 @@ def test_wiring_missing_findings_file_is_reported_not_read_as_clean(inv_env, cap
     assert f"wiring-obligation check: no findings file at {expected}" in err
 
 
+def test_wiring_started_investigation_without_findings_is_clean(inv_env, capsys):
+    """investigation_start writes only manifest.json; until the first finding
+    there is no findings.jsonl. That is checked-and-empty, not a failure."""
+    d = pathlib.Path(inv_env.os.environ["LOCI_INVESTIGATIONS_DIR"]) / "newinv"
+    d.mkdir(parents=True)
+    (d / "manifest.json").write_text(json.dumps({"investigation_id": "newinv"}))
+    payload = {"a": 1}
+    assert inv_env._check_wiring_obligations("newinv", payload) == ""
+    assert payload == {"a": 1}
+    assert capsys.readouterr().err == ""
+
+
+def test_wiring_dir_without_manifest_or_findings_cannot_run(inv_env, capsys):
+    """Twin of the manifest-only case: an empty dir is not a started investigation."""
+    d = pathlib.Path(inv_env.os.environ["LOCI_INVESTIGATIONS_DIR"]) / "newinv"
+    d.mkdir(parents=True)
+    assert inv_env._check_wiring_obligations("newinv", {}) is None
+    expected = os.path.join(inv_env.os.environ["LOCI_INVESTIGATIONS_DIR"], "newinv", "findings.jsonl")
+    assert f"wiring-obligation check: no findings file at {expected}" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("bad", ["", "   ", "undefined", "Null", "../escape", "a/b", "x" * 256])
+def test_wiring_invalid_investigation_id_cannot_run(inv_env, capsys, bad):
+    """Validated like inv_store._validated_investigation_id; a bad id is reported,
+    never joined into a path."""
+    assert inv_env._check_wiring_obligations(bad, {}) is None
+    assert "wiring-obligation check: invalid investigation id" in capsys.readouterr().err
+
+
+def test_wiring_investigation_id_is_stripped(inv_env):
+    """Twin: a padded valid id is stripped and checked like the server would."""
+    write_findings(inv_env, "inv1", [gap("f1", "padded")])
+    payload = {}
+    assert inv_env._check_wiring_obligations("  inv1\n", payload) == " | ⚠ UNRESOLVED WIRING OBLIGATIONS: 1"
+    assert payload["unresolved_wiring_obligation_samples"] == ["padded"]
+
+
+def test_active_investigation_env_is_stripped(paths):
+    h = load_hook({"LOCI_ACTIVE_INVESTIGATION": "  inv1 \n"})
+    assert h.ACTIVE_INV == "inv1"
+
+
 def test_wiring_present_findings_file_without_obligations_is_clean(inv_env, capsys):
     """Positive twin of the missing-file test: same call, file present, "" not None."""
     write_findings(inv_env, "nope", [gap("f1", tags=["other"])])
