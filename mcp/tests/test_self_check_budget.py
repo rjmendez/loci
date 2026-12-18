@@ -84,12 +84,17 @@ class Rig:
         return json.loads(server.memory_self_check(llm_verify=True, **kw))
 
 
-def _recorded_invs(rig):
-    return sorted({ref.rsplit("-f", 1)[0] for batch in rig.recorded for v in batch for ref in v.refs})
+def _recorded(rig):
+    """Sorted (investigation, verdict_type) of every verdict handed to the recorder."""
+    return sorted((v.refs[0].rsplit("-f", 1)[0], v.verdict_type) for b in rig.recorded for v in b)
 
 
 def _unchecked(out):
     return [(u["investigation_id"], u["reason"]) for u in out["unchecked_investigations"]]
+
+
+UNSUP = "unsupported_observed"
+CONTRA = "contradiction"
 
 
 # --------------------------------------------------------------------------- #
@@ -99,7 +104,7 @@ def test_budget_exhausted_returns_labelled_partial(monkeypatch, tmp_path):
     rig = Rig(monkeypatch, tmp_path)
     out = rig.run(budget_s=100)
 
-    # inv-a: 3 judge calls, t 0 -> 90. inv-b: starts at 90, one call to 120, then out of time.
+    # LLM pass: inv-a 3 judge calls, t 0 -> 90; inv-b one call to 120, then out of time.
     assert len(rig.judge_prompts) == 4
     assert out["partial"] is True
     assert out["budget"] == {
@@ -109,16 +114,25 @@ def test_budget_exhausted_returns_labelled_partial(monkeypatch, tmp_path):
         "investigations_checked": 1,
         "investigations_unchecked": 2,
     }
-    assert out["investigation_ids"] == ["inv-a"]
+    # The offline checks still cover every investigation.
+    assert out["investigation_ids"] == ["inv-a", "inv-b", "inv-c"]
     assert _unchecked(out) == [
         ("inv-b", "budget exhausted during llm_verify: judged 1 of 3 pairs"),
-        ("inv-c", "budget exhausted before the check started"),
+        ("inv-c", "budget exhausted before the llm pass started"),
     ]
-    assert out["counts"] == {"unsupported_observed": 3, "contradiction": 3,
+    assert out["counts"] == {"unsupported_observed": 9, "contradiction": 3,
                              "hallucination_candidates": 3, "superseded": 0}
-    # Recorded verdicts come from the checked investigation only.
-    assert _recorded_invs(rig) == ["inv-a"]
-    assert sum(len(b) for b in rig.recorded) == 6
+    by_inv = {e["investigation_id"]: (e["counts"]["contradiction"], e.get("unchecked")) for e in out["investigations"]}
+    assert by_inv == {
+        "inv-a": (3, None),
+        "inv-b": (0, {"checks": ["contradiction", "hallucination_candidates"],
+                      "reason": "budget exhausted during llm_verify: judged 1 of 3 pairs"}),
+        "inv-c": (0, {"checks": ["contradiction", "hallucination_candidates"],
+                      "reason": "budget exhausted before the llm pass started"}),
+    }
+    assert "PARTIAL" in out["advisory"]
+    # Contradiction verdicts are recorded for the investigation whose check finished only.
+    assert _recorded(rig) == sorted([("inv-a", CONTRA)] * 3 + [(i, UNSUP) for i in ("inv-a", "inv-b", "inv-c")] * 3)
 
 
 def test_budget_not_exhausted_checks_everything(monkeypatch, tmp_path):
@@ -137,10 +151,11 @@ def test_budget_not_exhausted_checks_everything(monkeypatch, tmp_path):
     }
     assert out["investigation_ids"] == ["inv-a", "inv-b", "inv-c"]
     assert out["unchecked_investigations"] == []
+    assert [e.get("unchecked") for e in out["investigations"]] == [None, None, None]
+    assert "PARTIAL" not in out["advisory"]
     assert out["counts"] == {"unsupported_observed": 9, "contradiction": 9,
                              "hallucination_candidates": 9, "superseded": 0}
-    assert _recorded_invs(rig) == ["inv-a", "inv-b", "inv-c"]
-    assert sum(len(b) for b in rig.recorded) == 18
+    assert _recorded(rig) == sorted([(i, t) for i in ("inv-a", "inv-b", "inv-c") for t in (CONTRA, UNSUP)] * 3)
 
 
 def test_zero_budget_means_unlimited(monkeypatch, tmp_path):
@@ -159,8 +174,12 @@ def test_budget_default_comes_from_env(monkeypatch, tmp_path):
     # 40 s: inv-a judges at t=0 and t=30, then t=60 is past the deadline.
     assert out["budget"]["budget_s"] == 40.0
     assert out["partial"] is True
-    assert _unchecked(out)[0] == ("inv-a", "budget exhausted during llm_verify: judged 2 of 3 pairs")
-    assert rig.recorded == []  # nothing fully checked, nothing recorded
+    assert _unchecked(out) == [
+        ("inv-a", "budget exhausted during llm_verify: judged 2 of 3 pairs"),
+        ("inv-b", "budget exhausted before the llm pass started"),
+        ("inv-c", "budget exhausted before the llm pass started"),
+    ]
+    assert _recorded(rig) == sorted([(i, UNSUP) for i in ("inv-a", "inv-b", "inv-c")] * 3)
 
 
 def test_budget_default_without_env_is_150(monkeypatch, tmp_path):
@@ -168,18 +187,44 @@ def test_budget_default_without_env_is_150(monkeypatch, tmp_path):
     out = rig.run()
     # 150 s: inv-a (0-90), inv-b judges at 90 and 120, out of time at 150.
     assert out["budget"]["budget_s"] == 150.0
-    assert out["investigation_ids"] == ["inv-a"]
+    assert out["budget"]["investigations_checked"] == 1
     assert _unchecked(out)[0] == ("inv-b", "budget exhausted during llm_verify: judged 2 of 3 pairs")
+
+
+def test_llm_pass_runs_smallest_investigation_first(monkeypatch, tmp_path):
+    """inv-0 sorts first by name but has more findings, so it goes last."""
+    rig = Rig(monkeypatch, tmp_path)
+    _write_inv(rig.root, "inv-0", _texts("inv-0") + ["inv-0 gateway relay alpha has a new antenna on the north mast"])
+    out = rig.run(budget_s=100, record=False)
+    assert _unchecked(out) == [
+        ("inv-b", "budget exhausted during llm_verify: judged 1 of 3 pairs"),
+        ("inv-c", "budget exhausted before the llm pass started"),
+        ("inv-0", "budget exhausted before the llm pass started"),
+    ]
+    assert out["budget"]["investigations_checked"] == 1
+    assert [e["investigation_id"] for e in out["investigations"] if "unchecked" not in e] == ["inv-a"]
+
+
+def test_llm_pass_order_twin_all_finish(monkeypatch, tmp_path):
+    """Twin: same fixture with enough budget, the larger investigation is checked too."""
+    rig = Rig(monkeypatch, tmp_path)
+    _write_inv(rig.root, "inv-0", _texts("inv-0") + ["inv-0 gateway relay alpha has a new antenna on the north mast"])
+    out = rig.run(budget_s=0, record=False)
+    assert out["unchecked_investigations"] == []
+    assert len(rig.judge_prompts) == 15
+    assert {e["investigation_id"]: e["counts"]["contradiction"] for e in out["investigations"]} == {
+        "inv-0": 6, "inv-a": 3, "inv-b": 3, "inv-c": 3}
 
 
 def test_single_investigation_budget_exhausted(monkeypatch, tmp_path):
     rig = Rig(monkeypatch, tmp_path)
     out = rig.run(investigation_id="inv-a", budget_s=50)
     assert out["partial"] is True
-    assert out["verdicts"] == []
+    assert sorted(v["verdict_type"] for v in out["verdicts"]) == [UNSUP] * 3
     assert out["counts"]["contradiction"] == 0
+    assert out["counts"]["hallucination_candidates"] == 0
     assert _unchecked(out) == [("inv-a", "budget exhausted during llm_verify: judged 2 of 3 pairs")]
-    assert rig.recorded == []
+    assert _recorded(rig) == [("inv-a", UNSUP)] * 3
 
 
 def test_single_investigation_within_budget(monkeypatch, tmp_path):
@@ -188,8 +233,8 @@ def test_single_investigation_within_budget(monkeypatch, tmp_path):
     out = rig.run(investigation_id="inv-a", budget_s=100)
     assert out["partial"] is False
     assert out["unchecked_investigations"] == []
-    assert sorted(v["verdict_type"] for v in out["verdicts"]) == ["contradiction"] * 3 + ["unsupported_observed"] * 3
-    assert _recorded_invs(rig) == ["inv-a"]
+    assert sorted(v["verdict_type"] for v in out["verdicts"]) == [CONTRA] * 3 + [UNSUP] * 3
+    assert _recorded(rig) == sorted([("inv-a", CONTRA)] * 3 + [("inv-a", UNSUP)] * 3)
 
 
 def test_hung_judge_call_is_abandoned_at_the_deadline(monkeypatch, tmp_path):
@@ -215,8 +260,7 @@ def test_hung_judge_call_is_abandoned_at_the_deadline(monkeypatch, tmp_path):
     assert took < 10.0
     assert out["partial"] is True
     assert _unchecked(out) == [("inv-a", "budget exhausted during llm_verify: judged 0 of 3 pairs")]
-    assert rig.recorded == []
-
+    assert _recorded(rig) == [("inv-a", UNSUP)] * 3
 
 # --------------------------------------------------------------------------- #
 # cache: a re-run pays only for what changed
@@ -272,11 +316,10 @@ def test_partial_runs_converge_through_the_cache(monkeypatch, tmp_path):
     first = rig.run(budget_s=100, record=False)
     second = rig.run(budget_s=100, record=False)
     third = rig.run(budget_s=100, record=False)
-    assert first["investigation_ids"] == ["inv-a"]
-    assert second["investigation_ids"] == ["inv-a", "inv-b"]
+    assert [r["budget"]["investigations_checked"] for r in (first, second, third)] == [1, 2, 3]
     assert _unchecked(second) == [("inv-c", "budget exhausted during llm_verify: judged 2 of 3 pairs")]
-    assert third["investigation_ids"] == ["inv-a", "inv-b", "inv-c"]
     assert third["partial"] is False
+    assert third["counts"]["contradiction"] == 9
     assert len(rig.judge_prompts) == 9  # every pair judged exactly once across the three runs
 
 

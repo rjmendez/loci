@@ -2130,8 +2130,21 @@ def _compute_self_check(investigation_id: str, llm_verify: bool = False, *,
     through unchanged.
 
     ``deadline``/``cache`` go to the LLM pass (see memory_self_check). A deadline that
-    passes mid-pass raises ``memcheck.budget.BudgetExhausted``: the investigation was
-    not fully checked, so no partial result is returned for it.
+    passes mid-pass raises ``memcheck.budget.BudgetExhausted``.
+    """
+    computed = _self_check_base(investigation_id)
+    if llm_verify:
+        _self_check_llm(computed, deadline=deadline, cache=cache)
+    computed.pop("_findings", None)
+    computed.pop("_audit_entries", None)
+    return computed
+
+
+def _self_check_base(investigation_id: str) -> dict:
+    """The offline part of _compute_self_check: everything but the LLM pass.
+
+    Fast (pure JSONL, no network). Carries ``_findings``/``_audit_entries`` so
+    ``_self_check_llm`` can run later without re-reading the store.
     """
     raw_findings = _read_jsonl(_inv_dir(investigation_id) / "findings.jsonl")
     retracted = _load_retracted_ids(investigation_id)
@@ -2179,46 +2192,65 @@ def _compute_self_check(investigation_id: str, llm_verify: bool = False, *,
         superseded = []
         check_status["supersession"] = f"failed: {exc!r}"
 
-    if llm_verify:
-        from memcheck.budget import BudgetExhausted
-        try:
-            from memcheck.checks.contradiction_llm import verify_and_merge
+    computed = {
+        "unsupported_observed": unsupported,
+        "contradictions": contradictions,
+        "superseded": superseded,
+        "hallucination_candidates": [],
+        "audit_lane": audit_lane,
+        "check_status": check_status,
+        "_findings": findings,
+        "_audit_entries": audit_entries,
+    }
+    _self_check_candidates(computed)
+    return computed
 
-            judge_stats: dict = {}
-            contradictions = verify_and_merge(findings, contradictions, cache=cache,
-                                              deadline=deadline, stats=judge_stats)
-            failed = judge_stats.get("failed", 0)
-            # A pair the judge never answered is unchecked, not "no contradiction".
-            check_status["llm_verify"] = (
-                f"incomplete: judge failed on {failed} of {judge_stats.get('pairs', 0)} pairs"
-                if failed else "applied"
-            )
-        except BudgetExhausted:
-            raise
-        except Exception as exc:  # fail-open — keep lexical verdicts on any error
-            logger.warning("llm contradiction verify failed, keeping lexical: %r", exc)
-            check_status["llm_verify"] = f"fallback_lexical: {exc!r}"
 
+def _self_check_candidates(computed: dict) -> None:
+    """(Re)derive hallucination candidates from the current verdict lists, in place."""
+    check_status = computed["check_status"]
     try:
-        candidates = _hallucination_candidates(
-            findings, audit_entries, unsupported, contradictions
+        computed["hallucination_candidates"] = _hallucination_candidates(
+            computed["_findings"], computed["_audit_entries"],
+            computed["unsupported_observed"], computed["contradictions"],
         )
         # Candidates need both inputs; a failed input makes an empty list meaningless.
         inputs_ok = check_status["provenance"] == "ok" and check_status["contradiction"] == "ok"
         check_status["hallucination_candidates"] = "ok" if inputs_ok else "incomplete"
     except Exception as exc:  # fail-open
         logger.warning("hallucination-candidate surfacing failed, degrading: %r", exc)
-        candidates = []
+        computed["hallucination_candidates"] = []
         check_status["hallucination_candidates"] = f"failed: {exc!r}"
 
-    return {
-        "unsupported_observed": unsupported,
-        "contradictions": contradictions,
-        "superseded": superseded,
-        "hallucination_candidates": candidates,
-        "audit_lane": audit_lane,
-        "check_status": check_status,
-    }
+
+def _self_check_llm(computed: dict, *, deadline=None, cache=None) -> None:
+    """The LLM contradiction pass over a ``_self_check_base`` result, in place.
+
+    Replaces the lexical contradictions with the LLM-verified set and re-derives the
+    candidates. Fail-open to the lexical verdicts on any backend error, but
+    ``BudgetExhausted`` propagates and leaves ``computed`` untouched.
+    """
+    from memcheck.budget import BudgetExhausted
+    check_status = computed["check_status"]
+    try:
+        from memcheck.checks.contradiction_llm import verify_and_merge
+
+        judge_stats: dict = {}
+        contradictions = verify_and_merge(computed["_findings"], computed["contradictions"],
+                                          cache=cache, deadline=deadline, stats=judge_stats)
+        failed = judge_stats.get("failed", 0)
+        # A pair the judge never answered is unchecked, not "no contradiction".
+        check_status["llm_verify"] = (
+            f"incomplete: judge failed on {failed} of {judge_stats.get('pairs', 0)} pairs"
+            if failed else "applied"
+        )
+        computed["contradictions"] = contradictions
+    except BudgetExhausted:
+        raise
+    except Exception as exc:  # fail-open — keep lexical verdicts on any error
+        logger.warning("llm contradiction verify failed, keeping lexical: %r", exc)
+        check_status["llm_verify"] = f"fallback_lexical: {exc!r}"
+    _self_check_candidates(computed)
 
 
 def _audit_lane_status(findings: list[dict], audit_entries: list[dict]) -> dict:
@@ -6512,11 +6544,13 @@ def memory_self_check(
             ``degraded_checks`` ("judge failed on N of M pairs") and not retried
             for ``LOCI_MEMCHECK_JUDGE_RETRY_S`` seconds (default 6 h).
         budget_s: Wall-clock budget in seconds; 0 = none. Default
-            ``LOCI_SELF_CHECK_BUDGET_S`` or 150. When it runs out the tool returns
-            what it has with ``partial: true``: investigations not fully checked
-            are listed in ``unchecked_investigations`` with the reason, carry no
-            verdicts and are not recorded. The cache keeps the work done, so
-            re-running continues where the last run stopped.
+            ``LOCI_SELF_CHECK_BUDGET_S`` or 150. The offline checks always cover
+            every investigation; the budget bounds the LLM pass, which runs
+            smallest investigation first. When it runs out the tool returns with
+            ``partial: true`` and lists in ``unchecked_investigations`` (with the
+            reason) each investigation whose contradiction check did not finish:
+            it reports and records no contradiction verdicts or candidates. The
+            cache keeps the work done, so a re-run continues where this one stopped.
 
     Returns:
         JSON with advisory verdicts and per-investigation counts. ``degraded`` is
@@ -6563,35 +6597,51 @@ def memory_self_check(
     unchecked_investigations: list[dict] = []
     degraded_checks: list[str] = []
 
+    # Phase 1, offline and fast (~3 s over the live corpus): provenance, lexical
+    # contradiction, supersession for every investigation. Always completes.
+    base: dict = {}
     for inv_id in targets:
-        if deadline is not None and deadline.expired():
-            unchecked_investigations.append({
-                "investigation_id": inv_id,
-                "reason": "budget exhausted before the check started",
-            })
-            continue
         try:
-            computed = _compute_self_check(inv_id, llm_verify=use_llm,
-                                           deadline=deadline, cache=cache)
-        except BudgetExhausted as exc:
-            what = ("judged {} of {} pairs" if exc.stage == "judge"
-                    else "embedded {} of {} findings").format(exc.done, exc.total)
-            unchecked_investigations.append({
-                "investigation_id": inv_id,
-                "reason": f"budget exhausted during llm_verify: {what}",
-            })
-            continue
+            base[inv_id] = _self_check_base(inv_id)
         except Exception as exc:
             if investigation_id is not None:
                 raise
             # Per-dir: a malformed dir (e.g. a legacy 'undefined') is reported, not fatal.
             skipped_investigations.append({"investigation_id": inv_id, "reason": str(exc)})
+
+    # Phase 2, the LLM contradiction pass, inside the budget. Smallest investigations
+    # first, so one large cold investigation cannot starve the rest; the cache makes
+    # finished ones free on the next run, which moves the budget on to larger ones.
+    llm_unchecked: dict = {}
+    if use_llm:
+        order = sorted(base, key=lambda i: (len(base[i]["_findings"]), i))
+        for inv_id in order:
+            if deadline is not None and deadline.expired():
+                llm_unchecked[inv_id] = "budget exhausted before the llm pass started"
+                continue
+            try:
+                _self_check_llm(base[inv_id], deadline=deadline, cache=cache)
+            except BudgetExhausted as exc:
+                what = ("judged {} of {} pairs" if exc.stage == "judge"
+                        else "embedded {} of {} findings").format(exc.done, exc.total)
+                llm_unchecked[inv_id] = f"budget exhausted during llm_verify: {what}"
+        unchecked_investigations = [
+            {"investigation_id": i, "reason": llm_unchecked[i]} for i in order if i in llm_unchecked
+        ]
+
+    for inv_id in targets:
+        if inv_id not in base:
             continue
+        computed = base[inv_id]
+        # An investigation the budget cut has no contradiction result: its lexical
+        # verdicts were never meant to stand alone once llm_verify is on, and the LLM
+        # ones are incomplete. It reports and records provenance/supersession only.
+        contradiction_done = inv_id not in llm_unchecked
         status_map = computed.get("check_status") or {}
         relevant = set(requested)
-        if {"provenance", "contradiction"} <= requested:
+        if {"provenance", "contradiction"} <= requested and contradiction_done:
             relevant.add("hallucination_candidates")
-        if llm_verify and "contradiction" in requested:
+        if use_llm and contradiction_done:
             relevant.add("llm_verify")
         for name in sorted(relevant):
             state = status_map.get(name, "ok")
@@ -6601,13 +6651,14 @@ def memory_self_check(
         if "provenance" in requested:
             inv_verdicts.extend(computed["unsupported_observed"])
         if "contradiction" in requested:
-            inv_verdicts.extend(computed["contradictions"])
+            if contradiction_done:
+                inv_verdicts.extend(computed["contradictions"])
             inv_verdicts.extend(computed.get("superseded", []))
         all_verdicts.extend(inv_verdicts)
         # Only surface when both the provenance and contradiction checks ran.
         inv_candidates = (
             computed.get("hallucination_candidates", [])
-            if {"provenance", "contradiction"} <= requested
+            if {"provenance", "contradiction"} <= requested and contradiction_done
             else []
         )
         all_candidates.extend(inv_candidates)
@@ -6626,6 +6677,9 @@ def memory_self_check(
             "verdicts": [_verdict_view(v) for v in inv_verdicts],
             "hallucination_candidates": inv_candidates,
         }
+        if not contradiction_done:
+            entry["unchecked"] = {"checks": ["contradiction", "hallucination_candidates"],
+                                  "reason": llm_unchecked[inv_id]}
         # Carry the lane's state next to the count: an unsupported count computed against zero receipts is not evidence.
         lane = computed.get("audit_lane") or {}
         if "provenance" in requested and lane.get("status") == "empty":
@@ -6637,7 +6691,7 @@ def memory_self_check(
     elapsed = _self_check_clock() - started
     recorded = False
     if record and qdrant_available and all_verdicts:
-        # Only fully checked investigations contributed verdicts; unchecked ones record nothing.
+        # Verdicts of checks the budget cut short were never added, so they are not recorded.
         recorded = _record_verdicts(all_verdicts)
 
     result = {
@@ -6668,17 +6722,20 @@ def memory_self_check(
         "budget": {
             "budget_s": budget,
             "elapsed_s": round(elapsed, 1),
-            "investigations_total": len(targets) - len(skipped_investigations),
-            "investigations_checked": len(per_investigation),
+            "investigations_total": len(per_investigation),
+            "investigations_checked": len(per_investigation) - len(unchecked_investigations),
             "investigations_unchecked": len(unchecked_investigations),
         },
+        # Unchecked = the contradiction check (llm_verify) and hallucination candidates
+        # did not finish for these; their provenance and supersession results are complete.
         "unchecked_investigations": unchecked_investigations,
     }
     if unchecked_investigations:
         result["advisory"] += (
-            f" PARTIAL: the {budget:g} s budget ran out; "
-            f"{len(unchecked_investigations)} investigation(s) were not checked and "
-            "their absence from the counts is not a clean result. Re-run to continue: "
+            f" PARTIAL: the {budget:g} s budget ran out before the LLM contradiction "
+            f"pass finished {len(unchecked_investigations)} investigation(s); they report "
+            "no contradictions or hallucination candidates, which is not a clean result. "
+            "Provenance and supersession cover every investigation. Re-run to continue: "
             "cached embeddings and judge replies carry the finished work forward."
         )
     if llm_verify:
