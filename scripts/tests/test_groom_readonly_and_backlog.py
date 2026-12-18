@@ -57,7 +57,11 @@ class _RecordingClient:
 
     def get_collections(self):
         self._rec("get_collections")
-        return types.SimpleNamespace(collections=[types.SimpleNamespace(name="loci_memory")])
+        # The collection qdrant_ops is configured for already exists. Its name
+        # comes from QDRANT_COLLECTION_PREFIX, which the hermetic harness pins
+        # to a test-only name, so it is read rather than spelled here.
+        return types.SimpleNamespace(
+            collections=[types.SimpleNamespace(name=qdrant_ops.QDRANT_COLLECTION_PREFIX)])
 
     def get_aliases(self):  # called by qdrant_ops through the patched QdrantClient
         self._rec("get_aliases")

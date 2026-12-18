@@ -591,15 +591,20 @@ what a later reader acts on. Measured 22% false refutation on main.
 ## Sync utilities
 
 ### `scripts/mnemosyne_sleep_all.sh`
-Runs `mnemosyne sleep` on all banks to prune expired working memory.
+Runs `mnemosyne sleep` on every bank listed in `scripts/mnemosyne_banks.py` whose DB
+exists, to prune expired working memory.
 
 **Cron:** declared as `mnemosyne-sleep-cli` (every 30m) in `cron/jobs.json`, which
 has never run.
 
 ### `scripts/mnemosyne_activity_check.py`
-Checks if Mnemosyne is active and responding. Used as the script input for two declared
-agent jobs (`mnemosyne-consolidation` and `mnemosyne-session-summarizer`), both at
-every 20m. The agents gate on whether working_memory grew before doing further work.
+Per-job gate (`--job <name>`, `--count eligible|new`): for consolidation, prints a line
+when consolidatable working_memory (what a sleep pass would take) grew in a bank from
+`scripts/mnemosyne_banks.py`, or stayed pending past a cooldown after its last fire; for
+the summarizer, when rows of any age appear above its `MAX(rowid)` watermark. Both exclude
+`session-summary` rows. A WARNING when a bank cannot be read, another when its gate state
+cannot be written, nothing when idle. Wrapped by `mnemosyne_gate_consolidation.py` and
+`mnemosyne_gate_session_summarizer.py` for the two declared agent jobs, both every 20m.
 Neither job has run.
 
 ### `scripts/a2a_context_bridge.py`
@@ -738,8 +743,8 @@ Idempotent. It copies **only** `deep-think-loci.js` (landing as
 
 | Script | Job name | Interval | Enabled |
 |---|---|---|---|
-| `mnemosyne_activity_check.py` | `mnemosyne-consolidation` | every 20m | yes |
-| `mnemosyne_activity_check.py` | `mnemosyne-session-summarizer` | every 20m | yes |
+| `mnemosyne_gate_consolidation.py` | `mnemosyne-consolidation` | every 20m | yes |
+| `mnemosyne_gate_session_summarizer.py` | `mnemosyne-session-summarizer` | every 20m | yes |
 | `mnemosyne_sleep_all.sh` | `mnemosyne-sleep-cli` | every 30m | yes |
 | `mnemosyne_qdrant_sync.py` | `mnemosyne-qdrant-sync` | every 30m | yes |
 | `state_db_qdrant_sync.py` | `state-db-qdrant-sync` | every 5m | yes |

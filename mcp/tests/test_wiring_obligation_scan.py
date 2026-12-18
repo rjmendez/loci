@@ -5,6 +5,8 @@ import sys
 import tempfile
 from pathlib import Path
 
+import pytest
+
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
 import server  # noqa: E402
@@ -158,6 +160,76 @@ def test_declare_is_visible_to_the_list_used_above(tmp_path, monkeypatch):
         investigation_id=inv_id, class_name="Toggle", method_name="enable",
         expected_effect="call disable() to clear the enabled flag",
     ))
+    listed = _json(server.wiring_obligation_list(investigation_id=inv_id))
+    assert listed["unresolved_count"] == 1
+    assert [o["id"] for o in listed["obligations"]] == [declared["finding_id"]]
+
+
+def _write_rows(inv_dir, rows):
+    with open(inv_dir / "findings.jsonl", "a", encoding="utf-8") as f:
+        for r in rows:
+            f.write(json.dumps(r) + "\n")
+
+
+def test_list_skips_access_rows_that_reuse_the_obligation_id(tmp_path, monkeypatch):
+    """A legacy access row appended after the obligation reuses its id; reading
+    newest-first it must not shadow the open obligation. _read_jsonl drops
+    findings.jsonl access rows before the list tool sees them."""
+    monkeypatch.setattr(server, "MEMORY_DIR", tmp_path)
+    inv_id = "wiring-list-access"
+    server.investigation_start(investigation_id=inv_id, title="access rows")
+    declared = _json(server.wiring_obligation_declare(
+        investigation_id=inv_id, class_name="Pub", method_name="send",
+        expected_effect="publish to the bus",
+    ))
+    _write_rows(tmp_path / inv_id, [
+        {"id": declared["finding_id"], "record_type": "access", "ts": "2026-12-18T00:00:00Z"},
+        {"id": declared["finding_id"], "type": "access", "ts": "2026-12-18T00:00:01Z"},
+    ])
+    listed = _json(server.wiring_obligation_list(investigation_id=inv_id))
+    assert listed["unresolved_count"] == 1
+    assert [o["id"] for o in listed["obligations"]] == [declared["finding_id"]]
+
+
+def test_list_counts_each_id_less_obligation(tmp_path, monkeypatch):
+    """Records without an id cannot be deduplicated; each one counts."""
+    monkeypatch.setattr(server, "MEMORY_DIR", tmp_path)
+    inv_id = "wiring-list-idless"
+    server.investigation_start(investigation_id=inv_id, title="id-less")
+    _write_rows(tmp_path / inv_id, [
+        {"text": "first", "record_type": "gap", "tags": ["wiring_obligation"]},
+        {"text": "second", "record_type": "gap", "tags": ["wiring_obligation"]},
+        {"id": "", "text": "third", "record_type": "gap", "tags": ["wiring_obligation"]},
+    ])
+    listed = _json(server.wiring_obligation_list(investigation_id=inv_id))
+    assert listed["unresolved_count"] == 3
+    assert [o["text"] for o in listed["obligations"]] == ["first", "second", "third"]
+
+
+def test_list_still_lets_a_resolution_shadow_its_obligation(tmp_path, monkeypatch):
+    """Twin: real ids still dedup newest-first, so a resolved obligation drops out."""
+    monkeypatch.setattr(server, "MEMORY_DIR", tmp_path)
+    inv_id = "wiring-list-resolved"
+    server.investigation_start(investigation_id=inv_id, title="resolved")
+    a = _json(server.wiring_obligation_declare(
+        investigation_id=inv_id, class_name="A", method_name="m", expected_effect="x"))
+    b = _json(server.wiring_obligation_declare(
+        investigation_id=inv_id, class_name="B", method_name="m", expected_effect="y"))
+    server.wiring_obligation_resolve(investigation_id=inv_id, finding_id=a["finding_id"],
+                                     evidence="a.py:1")
+    listed = _json(server.wiring_obligation_list(investigation_id=inv_id))
+    assert listed["unresolved_count"] == 1
+    assert [o["id"] for o in listed["obligations"]] == [b["finding_id"]]
+
+
+@pytest.mark.parametrize("row", [[1, 2], 3, "text", None])
+def test_list_skips_a_non_dict_row(tmp_path, monkeypatch, row):
+    monkeypatch.setattr(server, "MEMORY_DIR", tmp_path)
+    inv_id = "wiring-list-nondict"
+    server.investigation_start(investigation_id=inv_id, title="non-dict")
+    declared = _json(server.wiring_obligation_declare(
+        investigation_id=inv_id, class_name="Pub", method_name="send", expected_effect="x"))
+    _write_rows(tmp_path / inv_id, [row])
     listed = _json(server.wiring_obligation_list(investigation_id=inv_id))
     assert listed["unresolved_count"] == 1
     assert [o["id"] for o in listed["obligations"]] == [declared["finding_id"]]

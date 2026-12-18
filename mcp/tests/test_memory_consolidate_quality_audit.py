@@ -172,9 +172,15 @@ def test_memory_consolidate_quality_audit_positive_control_flags_lost_merge(monk
     assert len(calls) == 1
 
 
-def test_memory_consolidate_dry_run_shape_and_behavior_are_unchanged(monkeypatch):
+def test_memory_consolidate_dry_run_shape_includes_the_cap_and_no_audit(monkeypatch):
     fake_cls = _make_fake_mnemosyne()
     monkeypatch.setattr(server, "_load_mnemosyne_class", lambda: fake_cls)
+    # The summary cap (consolidation_cap) projects the dry run against the beam
+    # module's batch size; pin it so the shape does not depend on what is installed.
+    fake_beam = type("FakeBeam", (), {"SLEEP_BATCH_SIZE": 5000})()
+    monkeypatch.setattr(server, "_load_mnemosyne_beam_module", lambda: fake_beam)
+    monkeypatch.delenv("LOCI_CONSOLIDATE_MAX_ITEMS_PER_SUMMARY", raising=False)
+    monkeypatch.setattr(server, "_load_mnemosyne_conflict_detector", lambda: None)
     monkeypatch.setattr(server, "_find_most_recent_investigation", lambda: (None, []))
     monkeypatch.setattr(
         server,
@@ -204,16 +210,26 @@ def test_memory_consolidate_dry_run_shape_and_behavior_are_unchanged(monkeypatch
             "status": "consolidated",
             "items_consolidated": 2,
             "summaries_created": 1,
+            "uncapped_summaries_created": 1,
             "llm_used": 1,
             "session_results": [{
                 "session_id": "sess-1",
                 "status": "consolidated",
                 "items_consolidated": 2,
                 "summaries_created": 1,
+                "uncapped_summaries_created": 1,
                 "consolidated_ids": ["wm-1", "wm-2"],
+                "planned_summaries": [
+                    {"source": "notes", "item_count": 2, "ids": ["wm-1", "wm-2"]},
+                ],
             }],
+            "summary_cap": {"max_items_per_summary": 100, "applied": True,
+                            "mode": "dry_run_projection", "max_passes": 50,
+                            "projected_backlog_remaining": 0, "preview_truncated": False},
+            "conflict_llm": {"enabled": False, "reason": "mnemosyne conflict detector unavailable"},
         },
         "causal_edges_inferred": 0,
+        "bank_db": "",
     }
 
 

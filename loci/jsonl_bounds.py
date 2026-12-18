@@ -13,7 +13,7 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 MAX_FILE_BYTES = 1024 * 1024
 MAX_FILE_ROWS = 5000
@@ -45,18 +45,44 @@ def _next_rotation_index(path: Path) -> int:
     return highest + 1
 
 
+def _rotations(path: Path) -> List[Tuple[int, Path]]:
+    prefix = path.name + "."
+    found = []
+    for other in path.parent.glob(path.name + ".*"):
+        suffix = other.name[len(prefix):]
+        if suffix.isdigit():
+            found.append((int(suffix), other))
+    return sorted(found)
+
+
+def prune_rotations(path: Path, keep: int) -> List[Path]:
+    """Delete all but the newest *keep* rotated files ``<name>.<k>`` of *path*; return the deleted paths."""
+    rotated = _rotations(Path(path))
+    doomed = [p for _, p in rotated[:max(0, len(rotated) - keep)]]
+    removed = []
+    for p in doomed:
+        try:
+            os.remove(p)
+            removed.append(p)
+        except FileNotFoundError:
+            pass
+    return removed
+
+
 def append_bounded(
     path: Path,
     line: str,
     *,
     max_rows: int = MAX_FILE_ROWS,
     max_bytes: int = MAX_FILE_BYTES,
+    keep_rotated: Optional[int] = None,
 ) -> bool:
     """Append *line* (one JSON document, no newline) to *path*; return True when the file was rotated first.
 
     The current file never exceeds ``max_bytes`` bytes or ``max_rows`` rows: when appending would,
     it is renamed to ``<name>.<k>`` and the line starts a fresh file.  A single line longer than
-    ``max_bytes`` is refused (ValueError) rather than written.
+    ``max_bytes`` is refused (ValueError) rather than written.  With ``keep_rotated`` set, a rotation also deletes
+    all but the newest ``keep_rotated`` rotated files; ``None`` keeps every one.
     """
     path = Path(path)
     data = line.encode("utf-8") + b"\n"
@@ -81,6 +107,8 @@ def append_bounded(
             pass  # another writer rotated it first
         size = 0
         _ROW_CACHE.pop(str(path), None)
+        if keep_rotated is not None:
+            prune_rotations(path, keep_rotated)
     with open(path, "ab") as fh:
         fh.write(data)
     cached = _ROW_CACHE.get(str(path))

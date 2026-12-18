@@ -9,6 +9,13 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 import grounding as G  # noqa: E402
 import server  # noqa: E402
 from frame_assertions import assert_payload_framed, frame_spans, outside_frames  # noqa: E402
+import pytest  # noqa: E402
+
+
+@pytest.fixture(autouse=True)
+def _main_collection_is_loci_memory(monkeypatch):
+    # The fixtures below spell the main collection; the suite pins a test-only one.
+    monkeypatch.setattr(server, "QDRANT_COLLECTION_PREFIX", "loci_memory")
 
 
 def _row(text: str) -> dict:

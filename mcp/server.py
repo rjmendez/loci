@@ -1971,7 +1971,13 @@ def _audit_lane_state(
     }, scoped_entries, global_entries
 
 
-def _collect_recent_global_audit(limit: int = 200, days: int = 3) -> list[dict]:
+def _collect_recent_global_audit(limit: int = 200, days: int = 3,
+                                 predicate: Optional[Callable[[dict], bool]] = None) -> list[dict]:
+    """Newest global audit entries, newest first; ``predicate`` filters BEFORE ``limit``.
+
+    Every dispatched tool run now writes a receipt, so an unfiltered window of the
+    newest N entries is mostly other investigations' and other tools' receipts.
+    """
     audit_dir = MEMORY_DIR.parent / "audit"
     if not audit_dir.exists():
         return []
@@ -1979,6 +1985,8 @@ def _collect_recent_global_audit(limit: int = 200, days: int = 3) -> list[dict]:
     entries: list[dict] = []
     for path in files:
         for entry in reversed(_read_jsonl(path)):
+            if predicate is not None and not (isinstance(entry, dict) and predicate(entry)):
+                continue
             entries.append(entry)
             if len(entries) >= limit:
                 return entries
@@ -1992,8 +2000,18 @@ def build_validation_evidence(
     # Backfilled provenance tiers (provenance_updates.jsonl) overlay untagged rows.
     findings = inv_store._fold_provenance_overrides(
         _read_jsonl(_inv_dir(investigation_id) / "findings.jsonl"), investigation_id)
-    scoped_audit = _read_jsonl(_inv_dir(investigation_id) / "audit.jsonl")
-    global_recent_audit = _collect_recent_global_audit(limit=150, days=2)
+    # Only evidence receipts (tool_audit.is_evidence_receipt): a dispatch receipt
+    # for investigation_store or pre_answer_check must not support the claim it
+    # stored or checked, nor keep the lane looking fresh. A receipt written to both
+    # logs is counted once, as scoped.
+    scoped_audit = [e for e in _read_jsonl(_inv_dir(investigation_id) / "audit.jsonl")
+                    if tool_audit.is_evidence_receipt(e)]
+    _scoped_rids = {e.get("receipt_id") for e in scoped_audit if e.get("receipt_id")}
+    global_recent_audit = _collect_recent_global_audit(
+        limit=150, days=2,
+        predicate=lambda e: (str(e.get("investigation_id") or "") == investigation_id
+                             and tool_audit.is_evidence_receipt(e)
+                             and not (e.get("receipt_id") and e.get("receipt_id") in _scoped_rids)))
     audit_lane, scoped_audit, global_recent_audit = _audit_lane_state(
         investigation_id, findings, scoped_audit, global_recent_audit
     )
@@ -2261,7 +2279,8 @@ def _self_check_base(investigation_id: str) -> dict:
     if retracted:
         raw_findings = [f for f in raw_findings if str(f.get("id", "")) not in retracted]
     findings = _tag_finding_ids(raw_findings, investigation_id)
-    audit_entries = _read_jsonl(_inv_dir(investigation_id) / "audit.jsonl")
+    audit_entries = [e for e in _read_jsonl(_inv_dir(investigation_id) / "audit.jsonl")
+                     if tool_audit.is_evidence_receipt(e)]
     audit_lane = _audit_lane_status(findings, audit_entries)
 
     # Per-check outcome: a crashed check yields [] exactly like a clean store, so the
@@ -2493,8 +2512,23 @@ mcp = FastMCP("loci")
 # backend call (Ollama, Qdrant) used to freeze /health and every client's
 # handshake. Must precede the first @mcp.tool() below.
 import tool_offload  # noqa: E402
+import tool_audit  # noqa: E402
 
-tool_offload.install(mcp)
+
+def _tool_audit_inv_path(investigation_id: str) -> Optional[Path]:
+    """The investigation's audit.jsonl when that investigation exists, else None."""
+    if not _load_manifest(investigation_id):
+        return None
+    return _inv_dir(investigation_id) / "audit.jsonl"
+
+
+# Every dispatched tool run writes an audit receipt (tool_audit): what audit_log
+# was meant to collect, without an agent having to remember to call it.
+tool_offload.install(mcp, post_call=tool_audit.hook(
+    audit_dir=lambda: MEMORY_DIR.parent / "audit",
+    investigation_audit_path=lambda iid: _tool_audit_inv_path(iid),
+    provenance_fields=lambda tool: audit_provenance_fields(tool),
+))
 
 
 @mcp.custom_route("/health", methods=["GET"], include_in_schema=False)
@@ -4027,8 +4061,11 @@ _TIERS_REQUIRING_EVIDENCE = frozenset({"tool_verified", "deterministic_derived"}
 
 
 def _receipt_recorded(path, receipt_id: str) -> bool:
+    """True when ``path`` holds this receipt and it may stand as evidence: a dispatch
+    receipt only for an external-observation tool whose run succeeded."""
     try:
-        return any(isinstance(e, dict) and e.get("receipt_id") == receipt_id for e in _read_jsonl(path))
+        return any(isinstance(e, dict) and e.get("receipt_id") == receipt_id
+                   and tool_audit.is_evidence_receipt(e) for e in _read_jsonl(path))
     except OSError:
         return False
 
@@ -4036,8 +4073,9 @@ def _receipt_recorded(path, receipt_id: str) -> bool:
 def _receipt_known(investigation_id: str, receipt_id: str) -> bool:
     """True when audit_log wrote this receipt: the global daily log for the date in its id, or this
     investigation's own audit log. A receipt the model made up is in neither."""
-    m = re.match(r"^rcpt-(\d{8})-", receipt_id)
-    if m and _receipt_recorded(MEMORY_DIR.parent / "audit" / f"{m.group(1)}.jsonl", receipt_id):
+    # audit_log names the daily file YYYY-MM-DD.jsonl; the id carries YYYYMMDD.
+    m = re.match(r"^rcpt-(\d{4})(\d{2})(\d{2})-", receipt_id)
+    if m and _receipt_recorded(MEMORY_DIR.parent / "audit" / f"{'-'.join(m.groups())}.jsonl", receipt_id):
         return True
     return _receipt_recorded(_inv_dir(investigation_id) / "audit.jsonl", receipt_id)
 
@@ -6437,6 +6475,8 @@ def audit_log(
         "receipt_id": receipt_id,
         "created_at_ts": int(datetime.now(timezone.utc).timestamp()),
         "tool": tool_name,
+        # Hand receipts are the only non-dispatch source tool_audit.is_evidence_receipt admits.
+        "source": tool_audit.HAND_SOURCE,
         "investigation_id": investigation_id,
         "inputs": inputs_json,
         "output": output,
@@ -8757,10 +8797,15 @@ def wiring_obligation_list(
     unresolved = 0
     seen_ids: set = set()
     for f in reversed(findings):
-        fid = f.get("id", "")
-        if fid in seen_ids:
+        # Same reading as hooks/session_end_sync (_read_jsonl already dropped
+        # access rows): a non-dict row is skipped, and only a real id dedups.
+        if not isinstance(f, dict):
             continue
-        seen_ids.add(fid)
+        fid = f.get("id", "")
+        if fid:
+            if fid in seen_ids:
+                continue
+            seen_ids.add(fid)
         tags = f.get("tags") or []
         if isinstance(tags, str):
             tags = [t.strip() for t in tags.split(",")]
@@ -9116,6 +9161,10 @@ def loci_health() -> str:
         "rerank_model": "",
         "warm": False,
     }
+    try:
+        out["audit_writer"] = tool_audit.stats()
+    except Exception as exc:
+        logger.debug("loci_health: audit writer stats failed: %r", exc)
     try:
         out["code_version"] = _code_version()
     except Exception as exc:
@@ -10438,6 +10487,68 @@ def _load_mnemosyne_class():
     return Mnemosyne
 
 
+def _load_mnemosyne_beam_module():
+    """mnemosyne.core.beam (holds SLEEP_BATCH_SIZE), or None if unavailable."""
+    try:
+        from mnemosyne.core import beam
+    except ImportError:
+        return None
+    return beam
+
+
+def _capped_sleep_all_sessions(m, dry_run: bool):
+    """m.sleep_all_sessions with at most LOCI_CONSOLIDATE_MAX_ITEMS_PER_SUMMARY
+    items per summary (finding 09edf83a); see consolidation_cap."""
+    import consolidation_cap as _cc
+    cap = _cc.max_items_per_summary()
+    passes = _cc.max_passes()
+    budget = _cc.time_budget_s()
+    beam_module = _load_mnemosyne_beam_module()
+    chrono_sql = getattr(beam_module, "_SQL_CHRONO_TS", None) or "timestamp"
+    import conflict_llm as _cl
+    detector = _load_mnemosyne_conflict_detector()
+    conflict_cfg = _cl.config_from_env(os.environ)
+    if detector is None:
+        result = _capped_run(_cc, m, dry_run, cap, beam_module, chrono_sql, passes, budget)
+        result["conflict_llm"] = {"enabled": False, "reason": "mnemosyne conflict detector unavailable"}
+        return result
+    # conflict_validation holds consolidation_cap._LOCK (re-entrant) from
+    # patching the detector's module globals to restoring them; the capped run
+    # inside takes the same lock again.
+    with _cl.conflict_validation(conflict_cfg, detector, beam_module) as stats:
+        result = _capped_run(_cc, m, dry_run, cap, beam_module, chrono_sql, passes, budget)
+    result["conflict_llm"] = stats.as_dict()
+    return result
+
+
+def _load_mnemosyne_conflict_detector():
+    """mnemosyne.core.llm_conflict_detector, or None if unavailable."""
+    try:
+        from mnemosyne.core import llm_conflict_detector
+    except ImportError:
+        return None
+    return llm_conflict_detector
+
+
+def _capped_run(_cc, m, dry_run, cap, beam_module, chrono_sql, passes, budget):
+    return _cc.capped_sleep_all_sessions(
+        m,
+        dry_run=dry_run,
+        cap=cap,
+        beam_module=beam_module,
+        order_rows=lambda ids: _cc.sqlite_order_rows(m.beam.conn, ids, chrono_sql),
+        max_passes=passes,
+        session_sleep=_mnemosyne_session_sleeper(m),
+        time_budget_s=budget,
+    )
+
+
+def _mnemosyne_session_sleeper(m):
+    """Per-session sleep for passes 2..N (see consolidation_cap.library_session_sleeper)."""
+    import consolidation_cap as _cc
+    return _cc.library_session_sleeper(getattr(m, "beam", None))
+
+
 def _row_value(row, key: str, index: int = 0):
     if row is None:
         return None
@@ -10889,7 +11000,18 @@ def memory_consolidate(dry_run: bool = False) -> str:
     import json as _json
     causal_edges_inferred = 0
     min_findings_for_causal = 3
+    # Bound inside the try, so a failed import is a status:error payload; until
+    # then `except ()` matches nothing.
+    _busy: "type[BaseException] | tuple" = ()
     try:
+        import consolidation_cap as _cc
+        _busy = _cc.ConsolidationBusy
+        _cc.max_items_per_summary()  # a bad cap/passes/budget fails before anything runs
+        _cc.max_passes()
+        _cc.time_budget_s()
+        _cc.lock_timeout_s()
+        import conflict_llm as _cl
+        _cl.config_from_env(os.environ)  # a bad LOCI_CONFLICT_LLM_* fails before anything runs
         Mnemosyne = _load_mnemosyne_class()
         m = Mnemosyne()
         inv_id: str | None = None
@@ -10912,7 +11034,7 @@ def memory_consolidate(dry_run: bool = False) -> str:
         quality_audit: dict | None = None
         if not dry_run:
             audit_baseline_rowid = _snapshot_sleep_consolidation_rowid(m)
-        result = m.sleep_all_sessions(dry_run=dry_run)
+        result = _capped_sleep_all_sessions(m, dry_run)
         _event_log_append({"op": "consolidate", "dry_run": dry_run,
                            "result_summary": str(result)[:200] if result else ""})
 
@@ -10933,6 +11055,8 @@ def memory_consolidate(dry_run: bool = False) -> str:
             "dry_run": dry_run,
             "result": result if isinstance(result, dict) else str(result),
             "causal_edges_inferred": causal_edges_inferred,
+            # The one Mnemosyne DB this pass read; other banks are separate files.
+            "bank_db": str(getattr(getattr(m, "beam", None), "db_path", "") or ""),
             "consolidation_aggregation": {
                 "method": "deterministic_sleep_summary_plus_slow_threshold",
                 "default_min_findings_for_causal": 3,
@@ -10985,6 +11109,10 @@ def memory_consolidate(dry_run: bool = False) -> str:
                 logger.debug("memory_consolidate slow-neuromod update failed (fail-open): %r", exc)
 
         return _json.dumps(payload)
+    except _busy as e:
+        # Another run holds the lock: nothing ran, say so instead of waiting.
+        return _json.dumps({"status": "busy", "error": str(e), "dry_run": dry_run,
+                            "causal_edges_inferred": causal_edges_inferred})
     except Exception as e:
         try:
             if not dry_run:
@@ -12804,6 +12932,7 @@ def memory_route(
             metrics=metrics,
             excluded_retracted=len(_route_retracted),
             excluded_acl=_route_acl_excluded,
+            include_trace=include_trace,
         )
         try:
             route_signal = 0.0
@@ -12853,14 +12982,20 @@ def _route_trace_policy(agent_id, top_k, deduplicate, homeostasis: dict, slow_mo
 # call memory_route(include_trace=True) and audit_log by hand.
 #
 # LOCI_ROUTE_TRACE_AUDIT_RATE is the fraction of memory_route calls traced, 0..1.
-# Default 0 (off): the audit-lane readers take the newest global receipts, so
-# traces written at a high rate can push other receipts out of that window.
+# Default 1 (every call). It was 0 because the audit-lane readers took the newest
+# N global entries unfiltered, so traces could push other receipts out of that
+# window; the readers now filter before the window (_collect_recent_global_audit
+# predicate), so that reason is gone. A trace is ids, scores and overlap edges
+# (~1-2 KB). Live, the 5% sample produced 4 traces in 70 days (~80 calls), far
+# below the decisions policy-optimize needs; at 1.0 every call is replayable.
+# include_trace=True is always recorded, whatever the rate.
 #
-# A sampled trace holds ids, scores, tiers and counts only. The query is reduced
-# to its length; the candidate texts are replaced by their pairwise word-overlap
+# A sampled trace holds the query (bounded to tool_audit.MAX_QUERY_CHARS), ids,
+# scores, tiers and counts. The candidate texts are replaced by their pairwise word-overlap
 # at or above ROUTE_TRACE_OVERLAP_FLOOR, which is all dedup replay needs for any
 # threshold at or above that floor.
 ROUTE_TRACE_AUDIT_SOURCE = "route_trace_sampler"
+ROUTE_TRACE_AUDIT_RATE_DEFAULT = 1.0
 ROUTE_TRACE_VERSION = 2
 ROUTE_TRACE_OVERLAP_FLOOR = 0.5
 _route_trace_rng = random.Random()
@@ -12869,7 +13004,7 @@ _route_trace_rng = random.Random()
 def _route_trace_audit_rate() -> float:
     raw = os.environ.get("LOCI_ROUTE_TRACE_AUDIT_RATE", "")
     try:
-        rate = float(raw) if raw.strip() else 0.0
+        rate = float(raw) if raw.strip() else ROUTE_TRACE_AUDIT_RATE_DEFAULT
     except ValueError:
         return 0.0
     if not math.isfinite(rate):
@@ -12914,11 +13049,16 @@ def _audit_route_trace_sample(
     metrics: dict,
     excluded_retracted: int,
     excluded_acl: int,
+    include_trace: bool = False,
 ) -> bool:
-    """Write a sampled memory_route decision to the global audit log. Fail-open."""
+    """Write a memory_route decision to the global audit log. Fail-open.
+
+    Sampled at LOCI_ROUTE_TRACE_AUDIT_RATE; always written when the caller asked
+    for the trace (include_trace=True).
+    """
     try:
         rate = _route_trace_audit_rate()
-        if rate <= 0.0 or _route_trace_rng.random() >= rate:
+        if not include_trace and (rate <= 0.0 or _route_trace_rng.random() >= rate):
             return False
         routed_ids = [
             {
@@ -12930,9 +13070,10 @@ def _audit_route_trace_sample(
             for h in routed_hits
         ]
         output = {
-            # Never the query text. Replay derives the drives from policy.drive_state,
-            # which already includes the keyword-derived values.
-            "query": "",
+            # Replay derives the drives from policy.drive_state (which already includes
+            # the keyword-derived values); the query is kept so a replayed decision
+            # can be read and graded. Bounded like a dispatch receipt's query.
+            "query": tool_audit.query_text({"query": query}),
             "query_features": {"chars": len(query or ""), "tokens": len(str(query or "").split())},
             "routed": routed_ids,
             "count": len(routed_ids),
@@ -12950,6 +13091,7 @@ def _audit_route_trace_sample(
         }
         entry = {
             "ts": _now(),
+            "receipt_id": f"rcpt-{datetime.now(timezone.utc).strftime('%Y%m%d')}-{uuid.uuid4().hex[:12]}",
             "created_at_ts": int(datetime.now(timezone.utc).timestamp()),
             "tool": "memory_route",
             "source": ROUTE_TRACE_AUDIT_SOURCE,
@@ -12960,6 +13102,7 @@ def _audit_route_trace_sample(
                 "agent_id": agent_id,
                 "drive_state_given": bool(drive_state_given),
                 "sample_rate": rate,
+                "include_trace": bool(include_trace),
             }),
             "output": json.dumps(output),
             "evidence_provenance_tier": DETERMINISTIC_DERIVED,
@@ -13012,6 +13155,18 @@ def _route_trace_dedup_exact(decision: dict, overlap_fn, deduplicate: bool, dedu
         return True
     floor = _safe_float(decision.get("overlap_floor"), 0.0)
     return _safe_float(dedup_threshold, 0.80) >= floor
+
+
+def _is_route_replay_entry(entry: dict) -> bool:
+    """Audit entries the route replay/optimize tools read: route traces and consolidation outcomes.
+
+    A dispatch receipt for memory_route (source tool_dispatch) holds a truncated
+    output preview, not a trace, so it is not a replayable decision.
+    """
+    tool = entry.get("tool")
+    if tool == "memory_route":
+        return entry.get("source") != tool_audit.SOURCE
+    return tool == "memory_consolidate"
 
 
 def _route_counterfactual_decisions_from_audit(entries: list[dict], limit: int) -> tuple[list[dict], int]:
@@ -13081,10 +13236,12 @@ def memory_route_counterfactual_simulate(
     """
     try:
         if investigation_id:
-            entries = list(reversed(_read_jsonl(_inv_dir(investigation_id) / "audit.jsonl")))
+            entries = [e for e in reversed(_read_jsonl(_inv_dir(investigation_id) / "audit.jsonl"))
+                       if isinstance(e, dict) and _is_route_replay_entry(e)]
             source = f"investigation:{investigation_id}"
         else:
-            entries = _collect_recent_global_audit(limit=max(int(limit) * 10, 100), days=7)
+            entries = _collect_recent_global_audit(limit=max(int(limit) * 10, 100), days=7,
+                                                   predicate=_is_route_replay_entry)
             source = "global_recent_audit"
 
         decisions, skipped_missing_trace = _route_counterfactual_decisions_from_audit(entries, limit)
@@ -13518,10 +13675,12 @@ def memory_route_policy_optimize(
     """
     try:
         if investigation_id:
-            entries = list(reversed(_read_jsonl(_inv_dir(investigation_id) / "audit.jsonl")))
+            entries = [e for e in reversed(_read_jsonl(_inv_dir(investigation_id) / "audit.jsonl"))
+                       if isinstance(e, dict) and _is_route_replay_entry(e)]
             source = f"investigation:{investigation_id}"
         else:
-            entries = _collect_recent_global_audit(limit=max(int(limit) * 20, 200), days=max(1, int(days)))
+            entries = _collect_recent_global_audit(limit=max(int(limit) * 20, 200), days=max(1, int(days)),
+                                                   predicate=_is_route_replay_entry)
             source = f"global_recent_audit_{max(1, int(days))}d"
 
         decisions, skipped_missing_trace = _route_counterfactual_decisions_from_audit(entries, limit)
@@ -13807,7 +13966,15 @@ def policy_adherence_record(
     r_cor: float,
     r_step: float = -0.01,
 ) -> str:
-    """Record one call's policy adherence data (tier routing + correctness signal)."""
+    """Record one call's policy adherence data (tier routing + correctness signal).
+
+    Rows go to ``manual/<policy_id>.jsonl``: reported, never evolution steps. With the ``call_id`` of a call that
+    litellm_call(policy_id=...) governed (its result's ``policy.call_id``) and made by the same caller, this is
+    an outcome label instead (``labels/<policy_id>.jsonl``): its r_cor (0..1, latest wins) replaces that call's
+    graded r_cor in DRPG evolution. Only a transport-bound owner of the policy may label: an unbound caller gets
+    ``status: "unbound_caller"``, a caller not in the policy's owners ``status: "not_owner"``, a refused or
+    ungraded call (never graded, so a label could not apply) ``status: "not_graded"``, and nothing is written. Another caller's call, and any call whose caller was not identified, is refused. A label for a governed call that has rotated out of the evolution window returns
+    ``status: "rotated_out"`` and writes nothing."""
     if not _ADHERENCE_AVAILABLE:
         return json.dumps({"error": "adherence module unavailable"})
     try:
@@ -13821,8 +13988,30 @@ def policy_adherence_record(
             r_cor=r_cor,
             r_step=r_step,
         )
-        AdherenceStore().record(rec)
-        return json.dumps({"recorded": True, "policy_id": policy_id, "call_id": call_id})
+        store = AdherenceStore()
+        try:
+            from adherence import UNOWNED_SUBDIR, is_governed, read_records, record_label, rotated_out_call
+            names_a_call = any(is_governed(r) and r.call_id == call_id
+                               for d in (store.adherence_dir, store.adherence_dir / UNOWNED_SUBDIR)
+                               for r in read_records(d, policy_id, 5000))
+            rotated_out = not names_a_call and rotated_out_call(store.adherence_dir, policy_id, call_id)
+        except ValueError:
+            names_a_call = rotated_out = False  # not a safe policy id: record_manual below refuses it
+        if rotated_out:
+            return json.dumps({"recorded": False, "policy_id": policy_id, "call_id": call_id, "status": "rotated_out",
+                               "error": f"call {call_id} has rotated out of the evolution window; not labelled"})
+        if names_a_call:
+            from loci.policy import PolicyBackend, policy_owners
+            caller, caller_bound = caller_identity.caller_binding()
+            ok, reason = record_label(store.adherence_dir, policy_id, call_id, r_cor, caller,
+                                      caller_bound=caller_bound, owners=policy_owners(PolicyBackend().load(policy_id)))
+            out = {"recorded": ok, "policy_id": policy_id, "call_id": call_id}
+            out.update({"label": True} if ok else {"error": reason})
+            if not ok and reason.startswith(("unbound_caller:", "not_owner:", "not_graded:")):
+                out["status"] = reason.split(":", 1)[0]
+            return json.dumps(out)
+        recorded = store.record_manual(rec)
+        return json.dumps({"recorded": recorded, "policy_id": policy_id, "call_id": call_id})
     except Exception as exc:
         return json.dumps({"error": str(exc)})
 
@@ -13836,7 +14025,9 @@ def policy_adherence_report(
     if not _ADHERENCE_AVAILABLE:
         return json.dumps({"error": "adherence module unavailable"})
     try:
-        report = AdherenceStore().compute_report(policy_id, min_records)
+        from loci.policy import PolicyBackend, policy_owners
+        owners = policy_owners(PolicyBackend().load(policy_id))
+        report = AdherenceStore().compute_report(policy_id, min_records, owners=owners)
         return json.dumps(report)
     except Exception as exc:
         return json.dumps({"error": str(exc)})
