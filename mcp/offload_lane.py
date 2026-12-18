@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import subprocess
 import sys
 import threading
@@ -131,19 +132,36 @@ def last_known(name: str, lane: dict) -> Optional[bool]:
     return None
 
 
-def ask(lane: dict, prompt: str) -> dict:
-    """Run one prompt through the lane. Returns ``{'ok','text','why'}``; never raises."""
+def mark_down(name: str) -> None:
+    """Record ``name`` as unavailable now, so ``available()`` answers False for one TTL without a probe."""
+    with _lock_for(name):
+        _CACHE[name] = (_clock(), False)
+
+
+def ask(lane: dict, prompt: str, name: Optional[str] = None) -> dict:
+    """Run one prompt through the lane. Returns ``{'ok','text','why'}``; never raises.
+
+    When ``name`` is given, a lane that could not answer at all (timeout, failed to start, non-zero exit) is
+    cached as unavailable for ``cache_ttl_s``: the next calls skip it instead of each paying the same failure.
+    A reply whose content is unusable (no text, no answer) is not a down lane and is not cached.
+    """
     cmd = list(lane["command"]) + ["ask", "--prompt", "-"] + list(lane.get("ask_args", []))
     if not lane["allow_cloud"]:
         cmd.append("--local-only")
+
+    def down(why: str) -> dict:
+        if name:
+            mark_down(name)
+        return {"ok": False, "text": "", "why": why}
+
     try:
         rc, stdout = _run(cmd, prompt, float(lane["timeout_s"]), child_env(lane))
     except subprocess.TimeoutExpired:
-        return {"ok": False, "text": "", "why": f"command lane timed out after {lane['timeout_s']}s"}
+        return down(f"command lane timed out after {lane['timeout_s']}s")
     except Exception as exc:
-        return {"ok": False, "text": "", "why": f"command lane failed to run: {type(exc).__name__}: {exc}"[:200]}
+        return down(f"command lane failed to run: {type(exc).__name__}: {exc}"[:200])
     if rc != 0:
-        return {"ok": False, "text": "", "why": f"command lane exited {rc}"}
+        return down(f"command lane exited {rc}")
     text, why = _answer(stdout or "")
     if why:
         return {"ok": False, "text": "", "why": why}
@@ -164,6 +182,35 @@ def _answer(stdout: str) -> tuple:
             return "", ("command lane reply had no answer" + (f": {detail}" if detail else ""))
         return str(obj["answer"] or "").strip(), ""
     return stdout.strip(), ""
+
+
+_FENCE = re.compile(r"^\s*```[A-Za-z0-9_-]*[ \t]*\r?\n(.*?)\r?\n?```\s*$", re.DOTALL)
+
+
+def json_reply(text: str) -> Optional[str]:
+    """The JSON document in a lane reply, as text, or None when there is none.
+
+    The lane is a chat model answering through a tool, not Ollama with ``format=json``: asked for "JSON only" it
+    usually wraps the object in a Markdown fence (measured 2026-12-18: the router replied
+    ```` ```json\n{...}\n``` ````). A bare document, a document in one fence, or one object inside surrounding
+    prose is accepted; the object found in prose is re-serialised so the caller can ``json.loads`` it.
+    """
+    if not isinstance(text, str) or not text.strip():
+        return None
+    for candidate in (text, (_FENCE.match(text) or [None, None])[1]):
+        if candidate is None:
+            continue
+        try:
+            json.loads(candidate)
+        except ValueError:
+            continue
+        return candidate.strip()
+    try:
+        import model_json
+        obj = model_json.extract_json_object(text)
+    except Exception:
+        obj = None
+    return json.dumps(obj) if isinstance(obj, dict) else None
 
 
 def lane_for(name: Optional[str]) -> Optional[dict]:

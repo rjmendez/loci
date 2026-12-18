@@ -572,3 +572,109 @@ def test_real_available_true_for_exit_zero(real):
     lane2 = dict(lane, command=[sys.executable, "-c", "import sys; sys.exit(1)", "x"])
     offload_lane.reset_cache()
     assert offload_lane.available("copilot", lane2) is False
+
+
+# --- JSON replies from a chat-model lane (2026-12-18) -----------------------
+
+# Verbatim stdout of `offload.py ask --prompt - --no-loci` for a "Return strict JSON only" prompt, captured
+# 2026-12-18 (the fallback_reason detail is shortened). The router answers in a Markdown fence: before the fix
+# every such reply failed json.loads and fell back to direct Ollama (2,625 times in one server log).
+_LIVE_FENCED_STDOUT = json.dumps({
+    "answer": "```json\n{\n  \"label\": \"positive\",\n  \"confidence\": 0.0\n}\n```",
+    "model": "simple-tier", "backend": "router", "loci": False,
+    "fallback_reason": "copilot: copilot failed (exit 1); copilot-local: copilot timed out after 45s",
+    "truncated": False, "note": "non-author opinion, not the independent review",
+    "usage": {"prompt_tokens": 298, "completion_tokens": 23, "total_tokens": 321},
+}, indent=2)
+
+
+def test_json_fmt_live_fenced_reply_is_served(env, monkeypatch):
+    runner, _ = env
+    posts = _fake_ollama(monkeypatch)
+    runner.ask_out = _LIVE_FENCED_STDOUT
+    r = L.generate("p", role="triage", fmt="json")
+    assert (r["ok"], r["tier"], r["model"]) == (True, "command-lane", "command-lane:copilot")
+    assert r["text"] == '{\n  "label": "positive",\n  "confidence": 0.0\n}'
+    assert json.loads(r["text"]) == {"label": "positive", "confidence": 0.0}
+    assert posts == []
+    assert len(runner.asks()) == 1
+
+
+def test_json_fmt_malformed_fenced_reply_falls_back(env, monkeypatch):
+    """Negative twin of the live reply: the same fence, cut off mid-object, is not JSON and goes to Ollama."""
+    runner, _ = env
+    posts = []
+    FakeOpenAI(monkeypatch, lambda url, body: (posts.append(url), chat_reply('{"label": "neutral"}'))[1])
+    runner.ask_out = json.dumps({"answer": "```json\n{\n  \"label\": \"positive\",\n```", "model": "simple-tier"})
+    r = L.generate("p", role="triage", fmt="json")
+    assert (r["ok"], r["text"], r["model"]) == (True, '{"label": "neutral"}', "qwen2.5:3b")
+    assert "tier" not in r
+    assert len(posts) == 1
+    assert len(runner.asks()) == 1
+
+
+@pytest.mark.parametrize("text, expected", [
+    ('{"a": 1}', '{"a": 1}'),
+    ('  [1, 2]\n', '[1, 2]'),
+    ('```json\n{"a": 1}\n```', '{"a": 1}'),
+    ('```\n[1, 2]\n```', '[1, 2]'),
+    ('```JSON\r\n{"a": 1}\r\n```\r\n', '{"a": 1}'),
+    ('Here you go:\n{"a": {"b": 2}}\nHope that helps.', '{"a": {"b": 2}}'),
+])
+def test_json_reply_extracts_the_document(text, expected):
+    assert offload_lane.json_reply(text) == expected
+
+
+@pytest.mark.parametrize("text", ["", "   ", "not json", '```json\n{"a": 1,\n```', '{"a": 1', "```json\n```"])
+def test_json_reply_none_without_a_document(text):
+    assert offload_lane.json_reply(text) is None
+
+
+def test_down_lane_is_cached_and_skipped_until_ttl(env, monkeypatch):
+    """A lane that cannot answer (non-zero exit) is marked down: the next call inside the TTL neither probes nor
+    asks, it goes straight to Ollama; after the TTL the lane is probed and used again."""
+    runner, clock = env
+    posts = _fake_ollama(monkeypatch)
+    runner.ask_rc = 1
+    L.generate("p", role="triage")
+    assert (len(runner.healths()), len(runner.asks()), len(posts)) == (1, 1, 1)
+    clock.t += 59
+    r = L.generate("p", role="triage")
+    assert (len(runner.healths()), len(runner.asks()), len(posts)) == (1, 1, 2)
+    assert r["model"] == "qwen2.5:3b"
+    clock.t += 2   # 61 s after the failure
+    runner.ask_rc = 0
+    r = L.generate("p", role="triage")
+    assert (len(runner.healths()), len(runner.asks()), len(posts)) == (2, 2, 2)
+    assert (r["text"], r["tier"]) == ("hello", "command-lane")
+
+
+@pytest.mark.parametrize("what", ["timeout", "spawn"])
+def test_ask_with_name_marks_lane_down_on_transport_failure(env, what):
+    runner, _ = env
+    lane = backends.offload_lane("copilot")
+    assert offload_lane.available("copilot", lane) is True
+    runner.ask_exc = subprocess.TimeoutExpired(CMD, 180) if what == "timeout" else FileNotFoundError("tool-bin")
+    assert offload_lane.ask(lane, "p", name="copilot")["ok"] is False
+    assert offload_lane.available("copilot", lane) is False
+    assert len(runner.healths()) == 1
+
+
+def test_content_failure_does_not_mark_lane_down(env):
+    """Positive twin: a reply with no text is a bad answer, not a down lane; the lane stays available."""
+    runner, _ = env
+    lane = backends.offload_lane("copilot")
+    assert offload_lane.available("copilot", lane) is True
+    runner.ask_out = "  \n"
+    assert offload_lane.ask(lane, "p", name="copilot")["why"] == "command lane returned no text"
+    assert offload_lane.available("copilot", lane) is True
+    assert len(runner.healths()) == 1
+
+
+def test_ask_without_name_caches_nothing(env):
+    runner, _ = env
+    lane = backends.offload_lane("copilot")
+    assert offload_lane.available("copilot", lane) is True
+    runner.ask_rc = 1
+    assert offload_lane.ask(lane, "p")["why"] == "command lane exited 1"
+    assert offload_lane.available("copilot", lane) is True

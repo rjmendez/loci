@@ -50,7 +50,7 @@ _CONFIDENCE_LEVELS = ("low", "medium", "high")
 _ONE_GPU_FALLBACK_MODEL = "qwen2.5:3b"
 
 
-def _backends_model(resolver: str) -> str:
+def _backends_model(resolver: str, fallback: str = _ONE_GPU_FALLBACK_MODEL) -> str:
     """Resolve a default model through mcp/backends.py (env -> backends.toml -> fallback).
 
     Fail-open: this runs at import time and from cron, so any import or lookup error
@@ -62,12 +62,15 @@ def _backends_model(resolver: str) -> str:
             sys.path.insert(0, mcp_dir)
         import backends
 
-        return str(getattr(backends, resolver)() or "").strip() or _ONE_GPU_FALLBACK_MODEL
+        return str(getattr(backends, resolver)() or "").strip() or fallback
     except Exception:
-        return _ONE_GPU_FALLBACK_MODEL
+        return fallback
 
 
-_DEFAULT_CHEAP_MODEL = os.environ.get("LOCI_SWARM_CHEAP_MODEL", "qwen2.5:3b")
+# The cheap fan-out tier is the generation role: through the resident proxy when one is configured, else the
+# pool's gen pick. A literal here loaded a second model next to the resident one on every swarm call (2026-12-18:
+# qwen2.5:3b and the 8B heretic evicted each other ~200 times a day).
+_DEFAULT_CHEAP_MODEL = os.environ.get("LOCI_SWARM_CHEAP_MODEL") or _backends_model("ollama_gen_model")
 # Existing/default code path (no opt-in tier flags set). Resolved env
 # LOCI_SWARM_{ESCALATE,SYNTHESIZE}_MODEL -> [ollama].swarm_{escalate,synthesize}_model
 # -> [ollama].verify_model / gen_model -> a one-GPU fallback. These used to be a literal
@@ -87,8 +90,11 @@ _DEFAULT_STIGMERGIC_CONSENSUS = os.environ.get("LOCI_SWARM_STIGMERGIC_CONSENSUS"
 # even when it happens to equal the default (e.g. --escalate-model <default> --seeds 2).
 # Synthesis used the 27B Qwen3.8 heretic build (17.2 GB) until 2026-09-26; that does
 # not fit one GPU, so both tier lanes now use the benchmarked 8B heretic model.
-_TIER_ESCALATE_MODEL = "heretic-llama31-8b-instruct:latest"
-_TIER_SYNTHESIZE_MODEL = "heretic-llama31-8b-instruct:latest"
+# Since 2026-12-18 the tier follows the redteam role (proxy -> pool -> installed heretic/abliterated tag); the
+# benchmarked 8B heretic is only the last resort when nothing is configured.
+_ONE_GPU_REDTEAM_FALLBACK_MODEL = "heretic-llama31-8b-instruct:latest"
+_TIER_ESCALATE_MODEL = _backends_model("ollama_redteam_model", _ONE_GPU_REDTEAM_FALLBACK_MODEL)
+_TIER_SYNTHESIZE_MODEL = _TIER_ESCALATE_MODEL
 _TIER_DECOMPOSE_MAX_TOKENS = 2200
 _TIER_SYNTHESIZE_MAX_TOKENS = 2200
 _STOPWORDS = {

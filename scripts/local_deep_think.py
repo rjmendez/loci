@@ -80,9 +80,11 @@ _DEFAULT_IDEATE_MODELS = ",".join(dict.fromkeys(
 # --safety-check / LOCI_LOCAL_DEEP_THINK_SAFETY_CHECK); they must never change the
 # default code path used by every prior caller. Synthesize/reflect used the 27B Qwen3.8
 # heretic build (17.2 GB) until 2026-09-26; that does not fit one GPU.
-_TIER_VERIFY_MODEL = "heretic-llama31-8b-instruct:latest"
-_TIER_SYNTH_MODEL = "heretic-llama31-8b-instruct:latest"
-_TIER_REFLECT_MODEL = "heretic-llama31-8b-instruct:latest"
+# Since 2026-12-18 the tier follows the redteam role (proxy -> pool -> installed heretic/abliterated tag); the
+# benchmarked 8B heretic is only the last resort when nothing is configured.
+_TIER_VERIFY_MODEL = _backends_model("ollama_redteam_model", _ONE_GPU_REDTEAM_FALLBACK_MODEL)
+_TIER_SYNTH_MODEL = _TIER_VERIFY_MODEL
+_TIER_REFLECT_MODEL = _TIER_VERIFY_MODEL
 _TIER_REDTEAM_MAX_TOKENS = 1600
 _TIER_SELF_REFLECT_REVISE_MAX_TOKENS = 2200
 _TIER_SYNTHESIZE_MAX_TOKENS = 2200

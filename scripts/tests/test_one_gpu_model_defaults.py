@@ -157,3 +157,113 @@ def test_scripts_fail_open_when_backends_lookup_raises(reload_scripts, monkeypat
 
 def _boom():
     raise RuntimeError("backends unavailable")
+
+
+# The live pool shape on 2026-12-18 (~/.loci/backends.toml): gen = gemma4-e4b-hermes:16k, redteam/code =
+# gemma4-12b-heretic:Q4_K_M, guardian = llama-guard3:8b. A lower-ranked redteam entry is listed first and the old
+# literals (qwen2.5:3b, the 8B heretic) are installed, so neither input order nor "it is installed" can pick them.
+_LIVE_POOL = '''
+[models]
+max_vram_gb = 10
+
+[[models.pool]]
+name = "abliterated-qwen:7b"
+roles = ["redteam"]
+rank = 2
+vram_gb = 6.0
+
+[[models.pool]]
+name = "Qwen/Qwen3-4B-Instruct-2507:latest"
+roles = ["gen"]
+rank = 3
+vram_gb = 6.8
+
+[[models.pool]]
+name = "gemma4-e4b-hermes:16k"
+roles = ["gen", "verify"]
+rank = 1
+vram_gb = 7.0
+
+[[models.pool]]
+name = "gemma4-12b-heretic:Q4_K_M"
+roles = ["redteam", "code"]
+rank = 1
+vram_gb = 8.0
+
+[[models.pool]]
+name = "llama-guard3:8b"
+roles = ["guardian"]
+rank = 1
+vram_gb = 5.0
+'''
+_INSTALLED = ("abliterated-qwen:7b", "Qwen/Qwen3-4B-Instruct-2507:latest", "gemma4-e4b-hermes:16k",
+              "gemma4-12b-heretic:Q4_K_M", "llama-guard3:8b", "qwen2.5:3b", "heretic-llama31-8b-instruct:latest")
+
+
+@pytest.fixture
+def live_pool(reload_scripts, monkeypatch):
+    """Reload the scripts against the live pool shape, with an Ollama inventory that holds every pooled tag."""
+    import model_pool
+
+    monkeypatch.setattr(model_pool, "inventory", lambda base_url=None: {t: 4 * 10**9 for t in _INSTALLED})
+    monkeypatch.setattr(model_pool, "resident_models", lambda base_url=None: set())
+    monkeypatch.delenv("LOCI_MODEL_POOL_SHADOW", raising=False)
+    monkeypatch.delenv("LOCI_SWARM_CHEAP_MODEL", raising=False)
+    monkeypatch.delenv("LOCI_LLM_MODEL_REDTEAM", raising=False)
+    monkeypatch.delenv("LOCI_LLM_LOCAL_MODELS", raising=False)
+
+    def _load(proxy: bool):
+        if proxy:
+            monkeypatch.setenv("LOCI_LITELLM_PROXY_URL", "http://127.0.0.1:1")
+        else:
+            monkeypatch.delenv("LOCI_LITELLM_PROXY_URL", raising=False)
+        return reload_scripts(_LIVE_POOL)
+
+    return _load
+
+
+def test_fallback_models_come_from_the_pool_without_a_proxy(live_pool):
+    swarm, deep, _ = live_pool(proxy=False)
+    backends = importlib.import_module("backends")
+    assert backends.ollama_gen_model() == "gemma4-e4b-hermes:16k"
+    assert backends.ollama_gen_tag() == "gemma4-e4b-hermes:16k"
+    assert backends.ollama_redteam_model() == "gemma4-12b-heretic:Q4_K_M"
+    assert backends.ollama_guardian_model() == "llama-guard3:8b"
+    assert swarm._DEFAULT_CHEAP_MODEL == "gemma4-e4b-hermes:16k"
+    assert swarm._TIER_ESCALATE_MODEL == "gemma4-12b-heretic:Q4_K_M"
+    assert swarm._TIER_SYNTHESIZE_MODEL == "gemma4-12b-heretic:Q4_K_M"
+    assert deep._TIER_VERIFY_MODEL == "gemma4-12b-heretic:Q4_K_M"
+    assert deep._TIER_SYNTH_MODEL == "gemma4-12b-heretic:Q4_K_M"
+    assert deep._TIER_REFLECT_MODEL == "gemma4-12b-heretic:Q4_K_M"
+    tiered = swarm._resolve_config(swarm.parse_args(["topic", "--seeds", "2"]))
+    assert (tiered.cheap_model, tiered.escalate_model, tiered.synthesize_model) == (
+        "gemma4-e4b-hermes:16k", "gemma4-12b-heretic:Q4_K_M", "gemma4-12b-heretic:Q4_K_M")
+
+
+def test_gen_fallback_goes_through_the_resident_proxy_when_configured(live_pool):
+    """With the proxy configured the cheap tier is the proxy's resident gen model; redteam has no proxy group, so it
+    stays on the pool's redteam pick (never the gen model: a safety role is not answered by the generator)."""
+    swarm, deep, _ = live_pool(proxy=True)
+    backends = importlib.import_module("backends")
+    assert backends.ollama_gen_model() == "loci-local"
+    assert backends.ollama_gen_tag() == "gemma4-e4b-hermes:16k"
+    assert swarm._DEFAULT_CHEAP_MODEL == "loci-local"
+    assert swarm._TIER_ESCALATE_MODEL == "gemma4-12b-heretic:Q4_K_M"
+    assert deep._TIER_VERIFY_MODEL == "gemma4-12b-heretic:Q4_K_M"
+
+
+def test_literal_fallbacks_only_without_any_pool(reload_scripts, monkeypatch):
+    """Twin of the pool tests: no config, nothing installed -> the one-GPU literals are the last resort."""
+    monkeypatch.delenv("LOCI_LITELLM_PROXY_URL", raising=False)
+    monkeypatch.delenv("LOCI_SWARM_CHEAP_MODEL", raising=False)
+    swarm, deep, _ = reload_scripts(None)
+    assert swarm._DEFAULT_CHEAP_MODEL == "qwen2.5:3b"
+    assert swarm._TIER_ESCALATE_MODEL == "heretic-llama31-8b-instruct:latest"
+    assert deep._TIER_VERIFY_MODEL == "heretic-llama31-8b-instruct:latest"
+
+
+def test_swarm_cheap_model_env_still_wins(live_pool, monkeypatch):
+    live_pool(proxy=False)
+    monkeypatch.setenv("LOCI_SWARM_CHEAP_MODEL", "env-cheap:1b")
+    swarm = importlib.reload(importlib.import_module("swarm_escalate"))
+    assert swarm._DEFAULT_CHEAP_MODEL == "env-cheap:1b"
