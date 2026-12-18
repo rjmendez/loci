@@ -855,7 +855,10 @@ during the embedding has the point just written deleted (`rolled_back_now_cold`,
 `memory_retract` would (`flagged_now_retracted`). A failed upsert is counted as
 `failed` and not rolled back. The logs are parsed outside the lock and re-parsed
 only when their (inode, mtime_ns, size) changed, so a locked span is two `stat`
-calls; store calls give up on that lock after 1.5 s. A finding whose check failed
+calls; store calls give up on that lock after 1.5 s. A log modified within 2 s of
+its parse is not trusted from the cache (a same-size rewrite in one timestamp tick
+keeps that key) and is re-parsed on each check, under the lock too, until it
+settles. A finding whose check failed
 (busy lock, unreadable log) is counted as `failed`; one whose re-check failed is
 also listed in `unverified`. An investigation whose `retractions.jsonl` cannot be
 read is listed in `retractions_unreadable`.
