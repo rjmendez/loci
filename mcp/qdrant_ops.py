@@ -674,6 +674,27 @@ def _embed_uncached(text: str) -> list[float] | None:
     return _embed(text, use_cache=False)
 
 
+def _valid_point_id(point_id) -> bool:
+    """True if Qdrant can take ``point_id`` as a point id: an unsigned int or a UUID.
+
+    Anything else is rejected by the server on upsert, so a finding carrying such an
+    id can never be indexed under it.
+    """
+    import uuid
+    if isinstance(point_id, bool):
+        return False
+    if isinstance(point_id, int):
+        return point_id >= 0
+    text = str(point_id)
+    if text.isdigit():
+        return True
+    try:
+        uuid.UUID(text)
+    except ValueError:
+        return False
+    return True
+
+
 def _qdrant_upsert(point_id: str, text: str, payload: dict) -> bool:
     """Store a point with dense + sparse vectors. Fails silently.
 

@@ -185,6 +185,7 @@ def test_index_excludes_cold_and_counts_only_successful_writes(monkeypatch, tmp_
         "indexed": 2, "missing": 4, "applied": 0, "failed": 0,
         "status": "ok", "coverage": 0.2,
         "indexed_eligible": 1, "foreign_points": 0, "cap": 2000, "would_apply": 4,
+        "unindexable": 0, "unindexable_ids": [],
         "sample_missing": ["warm", "legacy", "hot", "empty"],
     }
     assert calls == []
@@ -197,6 +198,7 @@ def test_index_excludes_cold_and_counts_only_successful_writes(monkeypatch, tmp_
         "rolled_back_now_cold": 0, "rolled_back_now_retracted": 0, "rolled_back_now_gone": 0,
         "status": "degraded", "coverage": 0.2,
         "indexed_eligible": 1, "foreign_points": 0, "cap": 2000, "backlog": 0,
+        "unindexable": 0, "unindexable_ids": [],
         "detail": "Some missing findings could not be indexed.",
     }
     assert calls == [("warm", "warm", "warm"), ("legacy", "legacy", "legacy"),
@@ -226,6 +228,7 @@ def test_index_all_cold_is_fully_covered_without_writes(monkeypatch, tmp_path):
         "rolled_back_now_cold": 0, "rolled_back_now_retracted": 0, "rolled_back_now_gone": 0,
         "status": "ok", "coverage": 1.0,
         "indexed_eligible": 0, "foreign_points": 0, "cap": 2000, "backlog": 0,
+        "unindexable": 0, "unindexable_ids": [],
     }
     assert calls == []
 
@@ -879,6 +882,7 @@ def test_index_skips_a_finding_demoted_after_the_snapshot(monkeypatch, tmp_path)
         "rolled_back_now_cold": 0, "rolled_back_now_retracted": 0, "rolled_back_now_gone": 0,
         "status": "ok", "coverage": 0.0,
         "indexed_eligible": 0, "foreign_points": 0, "cap": 2000, "backlog": 0,
+        "unindexable": 0, "unindexable_ids": [],
     }
 
 
@@ -925,6 +929,7 @@ def test_index_removes_its_own_upsert_when_a_demotion_lands_during_it(monkeypatc
         "rolled_back_now_cold": 1, "rolled_back_now_retracted": 0, "rolled_back_now_gone": 0,
         "status": "ok", "coverage": 0.0,
         "indexed_eligible": 0, "foreign_points": 0, "cap": 2000, "backlog": 0,
+        "unindexable": 0, "unindexable_ids": [],
     }
 
 

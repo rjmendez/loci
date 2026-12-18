@@ -87,6 +87,14 @@ class _RecordingClient:
         return _call
 
 
+def _uid(n):
+    """Qdrant takes only UUIDs and unsigned ints as point ids, so indexable fixtures use UUIDs."""
+    return f"00000000-0000-4000-8000-{n:012d}"
+
+
+A, B, X1, X2 = _uid(901), _uid(902), _uid(903), _uid(904)
+
+
 def _writes(client):
     return [c for c in client.calls if c not in _READS]
 
@@ -122,8 +130,8 @@ def live_like(monkeypatch, tmp_path):
 # --- problem 1: a dry run is read-only ---------------------------------------
 
 def test_index_dry_run_makes_no_mutating_call(live_like):
-    live_like([{"id": "a", "text": "alpha"}, {"id": "b", "text": "beta"}])
-    _RecordingClient.seed_points = ["a"]
+    live_like([{"id": A, "text": "alpha"}, {"id": B, "text": "beta"}])
+    _RecordingClient.seed_points = [A]
     report = groom.pass_index()
     assert (report["status"], report["indexed"], report["missing"]) == ("ok", 1, 1)
     [client] = _RecordingClient.instances
@@ -132,8 +140,8 @@ def test_index_dry_run_makes_no_mutating_call(live_like):
 
 
 def test_index_apply_twin_makes_the_setup_and_upsert_writes(live_like):
-    live_like([{"id": "a", "text": "alpha"}, {"id": "b", "text": "beta"}])
-    _RecordingClient.seed_points = ["a"]
+    live_like([{"id": A, "text": "alpha"}, {"id": B, "text": "beta"}])
+    _RecordingClient.seed_points = [A]
     report = groom.pass_index(apply=True)
     assert (report["status"], report["applied"], report["failed"]) == ("ok", 1, 0)
     [client] = _RecordingClient.instances
@@ -144,7 +152,7 @@ def test_index_apply_twin_makes_the_setup_and_upsert_writes(live_like):
 def test_dry_run_never_purges_even_with_a_retention_window(live_like, monkeypatch):
     # Read-only cannot purge, so a non-zero window is no reason to refuse a report.
     monkeypatch.setenv("LOCI_QDRANT_RETENTION_DAYS", "30")
-    live_like([{"id": "a", "text": "alpha"}])
+    live_like([{"id": A, "text": "alpha"}])
     report = groom.pass_index()
     assert (report["status"], report["missing"]) == ("ok", 1)
     [client] = _RecordingClient.instances
@@ -154,7 +162,7 @@ def test_dry_run_never_purges_even_with_a_retention_window(live_like, monkeypatc
 
 def test_apply_with_a_retention_window_still_refuses_before_connecting(live_like, monkeypatch):
     monkeypatch.setenv("LOCI_QDRANT_RETENTION_DAYS", "30")
-    live_like([{"id": "a", "text": "alpha"}])
+    live_like([{"id": A, "text": "alpha"}])
     report = groom.pass_index(apply=True)
     assert report["status"] == "refused"
     assert _RecordingClient.instances == []
@@ -191,7 +199,7 @@ def test_recall_searches_through_the_readonly_connection(live_like, tmp_path, mo
 
 def _rows(n, newest_last=True):
     # created_at_ts rises with i, so input order is oldest first
-    return [{"id": f"f{i:03d}", "text": f"finding {i}", "created_at_ts": 1_700_000_000 + i}
+    return [{"id": _uid(i), "text": f"finding {i}", "created_at_ts": 1_700_000_000 + i}
             for i in range(n)]
 
 
@@ -219,7 +227,7 @@ def test_capped_apply_restores_the_newest_findings_first(live_like, monkeypatch)
     monkeypatch.setattr(qdrant_ops, "_qdrant_upsert",
                         lambda pid, text, payload: upserted.append(pid) or real(pid, text, payload))
     groom.pass_index(apply=True)
-    assert upserted == ["f004", "f003"]
+    assert upserted == [_uid(4), _uid(3)]
 
 
 def test_an_explicit_limit_overrides_the_cap(live_like, monkeypatch):
@@ -258,15 +266,55 @@ def test_nothing_is_logged_when_the_cap_holds_nothing_back(live_like, monkeypatc
 def test_index_counts_points_that_belong_to_no_local_finding(live_like):
     # The collection is shared: points from other hosts' investigations must not
     # read as coverage of this corpus.
-    live_like([{"id": "a", "text": "alpha"}, {"id": "b", "text": "beta"}])
-    _RecordingClient.seed_points = ["a", "x1", "x2"]
+    live_like([{"id": A, "text": "alpha"}, {"id": B, "text": "beta"}])
+    _RecordingClient.seed_points = [A, X1, X2]
     report = groom.pass_index()
     assert (report["indexed"], report["indexed_eligible"], report["foreign_points"]) == (3, 1, 2)
     assert report["coverage"] == 0.5
 
 
 def test_a_fully_local_index_has_no_foreign_points(live_like):
-    live_like([{"id": "a", "text": "alpha"}, {"id": "b", "text": "beta"}])
-    _RecordingClient.seed_points = ["a", "b"]
+    live_like([{"id": A, "text": "alpha"}, {"id": B, "text": "beta"}])
+    _RecordingClient.seed_points = [A, B]
     report = groom.pass_index()
     assert (report["indexed"], report["indexed_eligible"], report["foreign_points"]) == (2, 2, 0)
+
+
+# --- ids Qdrant cannot take as point ids -------------------------------------
+# Live, one finding carries the id `browser-analysis-icepick-20261029`. Qdrant
+# accepts only UUIDs and unsigned ints, so every apply that reached it reported
+# failed=1 and degraded, for ever.
+
+def test_an_unindexable_id_is_skipped_and_listed_not_failed(live_like, monkeypatch):
+    live_like([{"id": A, "text": "alpha"}, {"id": "browser-analysis-x", "text": "beta"}])
+    upserted = []
+    real = qdrant_ops._qdrant_upsert
+    monkeypatch.setattr(qdrant_ops, "_qdrant_upsert",
+                        lambda pid, text, payload: upserted.append(pid) or real(pid, text, payload))
+    report = groom.pass_index(apply=True)
+    assert (report["status"], report["applied"], report["failed"]) == ("ok", 1, 0)
+    assert (report["unindexable"], report["unindexable_ids"]) == (1, ["browser-analysis-x"])
+    assert report["missing"] == 1
+    assert upserted == [A]
+
+
+def test_with_only_indexable_ids_nothing_is_listed_unindexable(live_like):
+    live_like([{"id": A, "text": "alpha"}, {"id": B, "text": "beta"}])
+    report = groom.pass_index(apply=True)
+    assert (report["status"], report["applied"], report["failed"]) == ("ok", 2, 0)
+    assert (report["unindexable"], report["unindexable_ids"]) == (0, [])
+
+
+def test_a_dry_run_reports_unindexable_ids_apart_from_missing(live_like):
+    live_like([{"id": A, "text": "alpha"}, {"id": "17", "text": "uint id"},
+               {"id": "not-a-uuid", "text": "beta"}])
+    report = groom.pass_index()
+    assert (report["missing"], report["would_apply"], report["coverage"]) == (2, 2, 0.0)
+    assert (report["unindexable"], report["unindexable_ids"]) == (1, ["not-a-uuid"])
+
+
+def test_the_unindexable_list_is_capped_but_the_count_is_not(live_like, monkeypatch):
+    monkeypatch.setattr(groom, "UNINDEXABLE_LIST_MAX", 2)
+    live_like([{"id": f"bad-{i}", "text": f"t{i}"} for i in range(3)])
+    report = groom.pass_index()
+    assert (report["unindexable"], report["unindexable_ids"]) == (3, ["bad-0", "bad-1"])

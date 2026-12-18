@@ -106,6 +106,8 @@ VERIFY_MAX_PER_RUN = int(os.environ.get("LOCI_GROOM_VERIFY_INVESTIGATIONS", "5")
 # bulk-ingested dataset never embedded at store time); uncapped, one scheduled run
 # would have embedded all of them at once. Newest findings go first.
 INDEX_MAX_PER_RUN = int(os.environ.get("LOCI_GROOM_INDEX_MAX", "2000"))
+# `unindexable_ids` lists at most this many ids; `unindexable` is the full count.
+UNINDEXABLE_LIST_MAX = 20
 VERIFY_PER_INVESTIGATION = int(os.environ.get("LOCI_GROOM_VERIFY_FINDINGS", "10"))
 SUMMARY_MAX_PER_RUN = int(os.environ.get("LOCI_GROOM_SUMMARY_INVESTIGATIONS", "12"))
 REFLECT_MAX_ITEMS = int(os.environ.get("LOCI_GROOM_REFLECT_ITEMS", "3"))
@@ -357,16 +359,25 @@ def pass_index(apply: bool = False, limit: Optional[int] = None, **_) -> dict:
         report.update(status="degraded", detail=f"scroll failed: {exc!r}")
         return report
 
-    # `_qdrant_upsert` stores the finding id verbatim as the point id.
-    missing = [f for fid, f in eligible.items() if fid not in indexed]
+    # `_qdrant_upsert` stores the finding id verbatim as the point id. An id Qdrant
+    # cannot take (not a UUID or unsigned int) can never be indexed: it is listed as
+    # `unindexable` and skipped, not retried and failed on every run.
+    missing, unindexable = [], []
+    for fid, f in eligible.items():
+        if fid in indexed:
+            continue
+        (missing if qdrant_ops._valid_point_id(fid) else unindexable).append(f)
+    report["unindexable"] = len(unindexable)
+    report["unindexable_ids"] = [str(f["id"]) for f in unindexable[:UNINDEXABLE_LIST_MAX]]
 
     # `indexed` counts every point; the collection is shared with other hosts'
     # investigations, so `indexed_eligible` and `foreign_points` split it.
     report["indexed"] = len(indexed)
-    report["indexed_eligible"] = len(eligible) - len(missing)
+    indexable = len(eligible) - len(unindexable)
+    report["indexed_eligible"] = indexable - len(missing)
     report["foreign_points"] = len(indexed - set(on_disk))
     report["missing"] = len(missing)
-    report["coverage"] = round(1.0 - len(missing) / max(len(eligible), 1), 4)
+    report["coverage"] = round(1.0 - len(missing) / max(indexable, 1), 4)
 
     cap = limit or INDEX_MAX_PER_RUN
     report["cap"] = cap

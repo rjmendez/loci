@@ -849,6 +849,9 @@ failed writes (including missing text) as `failed` with status `degraded`.
 `indexed` counts every point in the shared collection; `indexed_eligible` is the
 part that covers this corpus and `foreign_points` the points no local finding
 owns (other hosts' investigations).
+A finding whose id Qdrant cannot take as a point id (not a UUID or unsigned
+int) can never be indexed: it is counted as `unindexable`, listed in
+`unindexable_ids` (first 20) and skipped, and does not make the run degraded.
 
 `--apply` embeds at most `cap` findings per run (`LOCI_GROOM_INDEX_MAX`, default
 2000, or `--limit`), newest `created_at_ts` first, reports `backlog` (missing
