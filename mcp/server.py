@@ -10438,6 +10438,60 @@ def _load_mnemosyne_class():
     return Mnemosyne
 
 
+def _load_mnemosyne_beam_module():
+    """mnemosyne.core.beam (holds SLEEP_BATCH_SIZE), or None if unavailable."""
+    try:
+        from mnemosyne.core import beam
+    except ImportError:
+        return None
+    return beam
+
+
+def _capped_sleep_all_sessions(m, dry_run: bool):
+    """m.sleep_all_sessions with at most LOCI_CONSOLIDATE_MAX_ITEMS_PER_SUMMARY
+    items per summary (finding 09edf83a); see consolidation_cap."""
+    import consolidation_cap as _cc
+    cap = _cc.max_items_per_summary()
+    passes = _cc.max_passes()
+    budget = _cc.time_budget_s()
+    beam_module = _load_mnemosyne_beam_module()
+    chrono_sql = getattr(beam_module, "_SQL_CHRONO_TS", None) or "timestamp"
+    return _cc.capped_sleep_all_sessions(
+        m,
+        dry_run=dry_run,
+        cap=cap,
+        beam_module=beam_module,
+        order_rows=lambda ids: _cc.sqlite_order_rows(m.beam.conn, ids, chrono_sql),
+        max_passes=passes,
+        session_sleep=_mnemosyne_session_sleeper(m),
+        time_budget_s=budget,
+    )
+
+
+def _mnemosyne_session_sleeper(m):
+    """Per-session sleep for passes 2..N, built the way the library's
+    sleep_all_sessions builds it (BeamMemory per session, census off), so the
+    once-per-pass maintenance runs only in pass 1. None when unavailable."""
+    beam = getattr(m, "beam", None)
+    if beam is None or not callable(getattr(beam, "sleep", None)) or not hasattr(beam, "db_path"):
+        return None
+    cls = type(beam)
+
+    def sleep(session_id: str):
+        b = beam if session_id == getattr(beam, "session_id", None) else cls(
+            session_id=session_id,
+            db_path=beam.db_path,
+            author_id=getattr(beam, "author_id", None),
+            author_type=getattr(beam, "author_type", None),
+        )
+        try:
+            return b.sleep(dry_run=False, _fleet_census=False)
+        except TypeError:
+            return b.sleep(dry_run=False)
+
+    return sleep
+
+
 def _row_value(row, key: str, index: int = 0):
     if row is None:
         return None
@@ -10890,6 +10944,10 @@ def memory_consolidate(dry_run: bool = False) -> str:
     causal_edges_inferred = 0
     min_findings_for_causal = 3
     try:
+        import consolidation_cap as _cc
+        _cc.max_items_per_summary()  # a bad cap/passes/budget fails before anything runs
+        _cc.max_passes()
+        _cc.time_budget_s()
         Mnemosyne = _load_mnemosyne_class()
         m = Mnemosyne()
         inv_id: str | None = None
@@ -10912,7 +10970,7 @@ def memory_consolidate(dry_run: bool = False) -> str:
         quality_audit: dict | None = None
         if not dry_run:
             audit_baseline_rowid = _snapshot_sleep_consolidation_rowid(m)
-        result = m.sleep_all_sessions(dry_run=dry_run)
+        result = _capped_sleep_all_sessions(m, dry_run)
         _event_log_append({"op": "consolidate", "dry_run": dry_run,
                            "result_summary": str(result)[:200] if result else ""})
 
@@ -10933,6 +10991,8 @@ def memory_consolidate(dry_run: bool = False) -> str:
             "dry_run": dry_run,
             "result": result if isinstance(result, dict) else str(result),
             "causal_edges_inferred": causal_edges_inferred,
+            # The one Mnemosyne DB this pass read; other banks are separate files.
+            "bank_db": str(getattr(getattr(m, "beam", None), "db_path", "") or ""),
             "consolidation_aggregation": {
                 "method": "deterministic_sleep_summary_plus_slow_threshold",
                 "default_min_findings_for_causal": 3,

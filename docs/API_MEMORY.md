@@ -293,9 +293,38 @@ substrate, not a content-audit tool.
 
 - `dry_run`: preview the consolidation without executing it.
 
+**Summary cap**
+
+One summary folds at most `LOCI_CONSOLIDATE_MAX_ITEMS_PER_SUMMARY` working-memory items
+(default 100). Mnemosyne groups a pass by session and source; on its own it would fold
+a whole single-source backlog into one summary. Real runs repeat the pass with
+`mnemosyne.core.beam.SLEEP_BATCH_SIZE` set to the cap, oldest rows first, up to
+`LOCI_CONSOLIDATE_MAX_PASSES` (default 50) or until `LOCI_CONSOLIDATE_TIME_BUDGET_S`
+(default 900) is spent (elapsed `>=` budget), or a pass claims nothing.
+`summary_cap.stopped` is `drained`, `max_passes`, `time_budget` or `session_errors`, and
+`backlog_remaining` counts what is left. Pass 1 is the full
+`sleep_all_sessions`; later passes run only the per-session sleep for sessions that still
+have a backlog, so episodic degradation, MEMORIA dedup and the fleet census run once.
+A session whose later-pass sleep raises is recorded in `error_details` and not retried;
+the other sessions continue, and its last known backlog stays in `backlog_remaining`
+(`stopped: session_errors` when nothing else is left). A session the library reports as
+failed in pass 1 also ends the run as `session_errors` (its backlog is unknown, so it adds
+nothing to `backlog_remaining`) unless a later full pass sleeps it.
+`error_details` (each tagged with its `pass`), `model_refresh` and `pass_details` cover
+every pass. One process-wide lock serialises capped runs, because the batch size is a
+module global and tools run on several worker threads. Each summary keeps its own
+`summary_of` source ids. Dry runs list `planned_summaries` per session, with
+`item_count`, `source` and `ids`, for at most `max_passes` passes, and report the
+uncapped figure as `uncapped_summaries_created`. Rows past those passes, or past the
+library's preview limit (`preview_truncated: true`), are counted in
+`projected_backlog_remaining`.
+`result.summary_cap` says which of the two happened. If the installed Mnemosyne has no
+`SLEEP_BATCH_SIZE`, it reports `applied: false` with a reason. A bad cap value is an
+error and nothing runs. `bank_db` names the one Mnemosyne DB that the pass read.
+
 **Returns**
 
-On success: `{status:"ok", dry_run, result, causal_edges_inferred}` and, for real runs,
+On success: `{status:"ok", dry_run, result, causal_edges_inferred, bank_db}` and, for real runs,
 optionally `consolidation_quality_audit`. On internal failure: `{status:"error", error,
 type, causal_edges_inferred}`.
 
