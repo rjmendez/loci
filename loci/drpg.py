@@ -1,8 +1,12 @@
 """
 DRPG (Dynamic Retrieval-based Policy Generation) evolution loop.
 
-Reads step-level reward trajectories persisted by eval_hook_stub,
-scores them, and promotes high-quality policies back to Loci memory.
+Reads step-level reward trajectories (TrajectoryStore) plus the production adherence rows that
+litellm_call(policy_id=...) writes (loci.adherence, see ``adherence_steps``), scores them, and persists the
+decision: promote re-activates a demoted policy (an active one is left as it is), demote marks it
+``status="demoted"`` so ``loci.policy.effective_constraints_for`` stops applying it.  Only rows made by a
+transport-bound owner of the policy (``metadata.owners``) are graded; see ``scan_adherence``.  Run nightly on this machine by
+scripts/policy_evolve_nightly.py.
 
 Architecture:
 - TrajectoryStore: reads/writes JSONL trajectory files per policy_id
@@ -27,11 +31,16 @@ from fractions import Fraction
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Union
 
+from loci.adherence import (
+    PRODUCTION_SOURCE, REFUSAL_OUTCOMES, UNGRADED_OUTCOMES, UNKNOWN_CALLER, UNOWNED_SUBDIR, _label_value,
+    default_adherence_dir,
+    is_owner_row, read_labels, read_records,
+)
 from loci.degeneracy import DEGENERATE, HINGE_REWARD, MIN_ARM_N, Verdict
 from loci.jsonl_bounds import MAX_FILE_ROWS, append_bounded, tail_lines
 from loci.policy import (
-    GENE_STEP_MAX, GENES, LEARNED_GENES_FLAG, LEARNED_GENES_KEY, Policy, PolicyBackend, _q, apply_genes,
-    check_genome_step, loci_home, validate_policy_id,
+    GENE_STEP_MAX, GENES, LEARNED_GENES_FLAG, POLICY_STATUS_ACTIVE, POLICY_STATUS_DEMOTED, PolicyConflictError, LEARNED_GENES_KEY, Policy, PolicyBackend, _q, apply_genes,
+    check_genome_step, loci_home, policy_owners, validate_policy_id,
 )
 from loci.mtime_cache import MtimeCache
 
@@ -40,6 +49,10 @@ logger = logging.getLogger(__name__)
 # evolve_all_policies is serial and bounded: one process, one thread, at most this many
 # policies per call.  A bigger batch is refused, not truncated.
 MAX_POLICIES_PER_CALL = 64
+
+
+# A demotion turns a policy off for its callers, so it needs at least this many scored steps.
+MIN_STEPS_TO_DEMOTE = 5
 
 
 class PolicyLimitError(ValueError):
@@ -324,18 +337,127 @@ class DrpgSuggestionGenerator:
         return suggestions
 
 
+#: Adherence steps are scored with these fixed weights, not the policy's discovery/refinement weights: the phase
+#: weights trade retrieval against refusal (r_ret, r_ref), which a model call's correctness grade does not carry.
+#: With the phase weights a discovery policy (r_cor 0.5) could never pass the 0.7 promote threshold.
+ADHERENCE_WEIGHTS: Dict[str, float] = {"r_cor": 1.0, "r_step": -0.1}
+
+
+@dataclass
+class AdherenceScan:
+    """What one read of a policy's adherence rows found: graded steps, refusals counted apart, and the newest
+    governed row's timestamp (the read time a status change is stamped with)."""
+    steps: List[Dict[str, Any]]
+    refused: int
+    last_ts: Optional[str]
+    ungraded: int = 0
+    unowned_caller: int = 0
+
+
+def scan_adherence(policy_id: str, adherence_dir: Optional[Path] = None, limit: int = MAX_FILE_ROWS,
+                   since: Optional[str] = None, owners: Iterable[str] = ()) -> AdherenceScan:
+    """Read the governed rows of *policy_id* once; see ``adherence_steps`` for what becomes a step.
+
+    Rows at or before *since* (the policy's ``metadata.status_since``) are not read.  Refusals
+    (``loci.adherence.REFUSAL_OUTCOMES``: the policy refused the call, the model never ran) are counted in
+    ``refused`` and never graded; so are ``UNGRADED_OUTCOMES`` (proxy errors, provider context-window
+    rejections, failures under a caller's own max_tokens cap), in ``ungraded``.
+
+    Owner-only grading: an applied row (probation included) is graded only when its caller was bound by the transport
+    (``context.caller_bound``) and is one of *owners* (the policy's ``metadata.owners``).  Any other applied row --
+    an unbound caller (its id is self-asserted), "unknown", or a bound caller that does not own the policy -- is
+    counted in ``unowned_caller`` and never graded, whatever its outcome: otherwise anyone could demote (or
+    re-promote) a policy they do not own.  No owners: nothing is graded.  Labels come from
+    ``labels/<policy_id>.jsonl`` and apply only when their caller is the (owner) caller recorded on the row.
+    """
+    base = Path(adherence_dir) if adherence_dir is not None else default_adherence_dir()
+    cutoff = parse_ts(since) if since else None
+    owner_set = frozenset(owners)
+    governed = []
+    refused = ungraded = unowned = 0
+    last_ts: Optional[str] = None
+    last_val: Optional[float] = None
+    # The graded file, then the unowned side file (refusals and non-owner calls, written apart so a flood of them
+    # cannot rotate owner rows out of this window): side-file rows are only counted.
+    rows = [(rec, True) for rec in read_records(base, policy_id, limit)]
+    rows += [(rec, False) for rec in read_records(base / UNOWNED_SUBDIR, policy_id, limit)]
+    for rec, gradable in rows:
+        ctx = rec.context if isinstance(rec.context, dict) else {}
+        if ctx.get("source") != PRODUCTION_SOURCE:
+            continue
+        ts = parse_ts(rec.timestamp)
+        if cutoff is not None and (ts is None or ts <= cutoff):
+            continue
+        if gradable and ts is not None and (last_val is None or ts > last_val):
+            last_val, last_ts = ts, rec.timestamp
+        if ctx.get("outcome") in REFUSAL_OUTCOMES:
+            refused += 1
+            continue
+        if ctx.get("outcome") in UNGRADED_OUTCOMES:
+            ungraded += 1
+            continue
+        if ctx.get("policy_applied") is not True:
+            continue
+        if not gradable or not is_owner_row(rec, owner_set):
+            unowned += 1
+            continue
+        governed.append((rec, bool(ctx.get("probation")), ctx.get("caller")))
+    labels: Dict[str, Dict[str, Any]] = {}
+    for entry in read_labels(base, policy_id):
+        labels[entry["call_id"]] = entry          # the latest label per call wins
+    steps: List[Dict[str, Any]] = []
+    for rec, probation, caller in governed:
+        reward = {k: 0.0 for k in _REWARD_DIMS}
+        label = labels.get(rec.call_id)
+        value = _label_value(label.get("r_cor")) if label and caller and caller != UNKNOWN_CALLER \
+            and label.get("caller") == caller else None   # the row is an owner row
+        reward["r_cor"], reward["r_step"] = (rec.r_cor if value is None else value), rec.r_step
+        try:
+            _check_reward(reward, strict=True, present=True)
+        except ValueError:
+            continue
+        steps.append({"step": len(steps), "action": "LLM_CALL", "policy_id": policy_id, "source": "adherence",
+                      "call_id": rec.call_id, "probation": probation, "reward": reward})
+    return AdherenceScan(steps, refused, last_ts, ungraded, unowned)
+
+
+def adherence_steps(policy_id: str, adherence_dir: Optional[Path] = None,
+                    limit: int = MAX_FILE_ROWS, since: Optional[str] = None,
+                    owners: Iterable[str] = ()) -> List[Dict[str, Any]]:
+    """The production adherence rows of *policy_id* as reward steps, oldest first.
+
+    Only rows litellm_call wrote while the policy was applied and the model ran (``source == "litellm_call"``,
+    ``policy_applied`` true, outcome not a refusal; probation rows included) made by a transport-bound caller in
+    *owners* count (see ``scan_adherence``).  Manual
+    ``policy_adherence_record`` rows live in ``manual/`` and never become steps.  An outcome label
+    (``labels/<policy_id>.jsonl``, written by ``loci.adherence.record_label``) from the caller recorded on the row
+    replaces that row's r_cor (0..1; the latest wins).
+
+    Each row becomes ``{"action": "LLM_CALL", "probation": bool, "reward": {r_cor, r_step, the rest 0.0}}``; a row
+    whose reward is outside [-1, 1] is skipped, as TrajectoryStore.push would refuse it.
+    """
+    return scan_adherence(policy_id, adherence_dir, limit, since, owners).steps
+
+
 def evolve_policy(
     policy_id: str,
     backend: PolicyBackend,
     trajectory_store: TrajectoryStore,
+    adherence_dir: Optional[Path] = None,
+    now: Optional[datetime] = None,
 ) -> Dict[str, Any]:
     """
     Full DRPG pipeline:
-      1. Read trajectory from store
+      1. Read trajectory from store, plus the production adherence rows (``adherence_steps``;
+         *adherence_dir* defaults to $LOCI_ADHERENCE_DIR or <LOCI_HOME>/adherence)
       2. Score via TrajectoryScorer, weighted by the policy's own reward weights
          (Policy.get_reward_vector_weights: its tier and discovery/refinement phase)
       3. Decide promote/demote/keep via PolicyPromoter
-      4. If promote: update policy metadata and re-store
+      4. Persist: promote of a demoted policy bumps the version, sets source "drpg-evolved" and status "active"
+         (promote of an already-active policy writes nothing and is reported as "keep" with
+         ``already_active`` and reason "already_active: ...");
+         demote (only with at least MIN_STEPS_TO_DEMOTE steps, else "keep" with a reason) bumps the version,
+         sets source "drpg-demoted" and status "demoted" -- once: an already-demoted policy is not rewritten
       5. Return summary dict
 
     Returns:
@@ -347,31 +469,99 @@ def evolve_policy(
             "steps_analyzed": int,
         }
     """
-    steps = trajectory_store.read(policy_id)
-
-    policy: Optional[Policy] = backend.load(policy_id)
+    trajectory = trajectory_store.read(policy_id)
+    try:
+        policy: Optional[Policy] = backend.load(policy_id)
+    except json.JSONDecodeError as exc:
+        # a corrupt policy file is kept as it is (and reported); evolving would overwrite it unread
+        return {"policy_id": policy_id, "action": "keep", "score": 0.0, "suggestions": [], "steps_analyzed": 0,
+                "refused_calls": 0, "ungraded_calls": 0, "unowned_caller_calls": 0,
+                "reason": f"unreadable policy file: {exc}"}
     if policy is None:
+        # no policy, no owners: no adherence row is graded; its governed rows are reported as unowned
+        orphan = scan_adherence(policy_id, adherence_dir)
         return {
             "policy_id": policy_id,
             "action": "error",
-            "score": TrajectoryScorer().score(steps),
+            "score": TrajectoryScorer().score(trajectory),
             "suggestions": [],
-            "steps_analyzed": len(steps),
+            "steps_analyzed": len(trajectory),
+            "unowned_caller_calls": orphan.unowned_caller,
             "error": "policy_not_found",
         }
 
-    # The policy's own tier/phase weights (Policy.get_reward_vector_weights), not a fixed tuple.
-    score = TrajectoryScorer.from_policy(policy).score(steps)
+    # Work on a copy: the loaded object may be the shared cache entry, and a refused store must not leave it changed.
+    policy = Policy.from_dict(policy.to_dict())
+    loaded_version = policy.metadata.version
+    # Adherence rows since the last status change only, so the rows that demoted a policy cannot keep it down
+    # (or, once it is re-promoted, demote it again).
+    owners = policy_owners(policy)
+    scan = scan_adherence(policy_id, adherence_dir, since=policy.metadata.status_since, owners=owners)
+    adherence = scan.steps
+    steps = trajectory + adherence
+    # Trajectory steps: the policy's own tier/phase weights (Policy.get_reward_vector_weights).  Adherence steps:
+    # ADHERENCE_WEIGHTS.  The score is the step-weighted mean of the two.
+    score_t = TrajectoryScorer.from_policy(policy).score(trajectory)
+    score_a = TrajectoryScorer(ADHERENCE_WEIGHTS).score(adherence)
+    if trajectory and adherence:
+        score = (score_t * len(trajectory) + score_a * len(adherence)) / len(steps)
+    else:
+        score = score_a if adherence else score_t
 
     promoter = PolicyPromoter()
     decision = promoter.decide(score, policy)
     action = decision["action"]
+    demoted = policy.metadata.status == POLICY_STATUS_DEMOTED
+    extra: Dict[str, Any] = {}
+    if action == "demote" and len(steps) < MIN_STEPS_TO_DEMOTE:
+        action = "keep"
+        extra["reason"] = f"insufficient_data: {len(steps)} steps < {MIN_STEPS_TO_DEMOTE} needed to demote"
+    elif action == "promote" and demoted and len(steps) < MIN_STEPS_TO_DEMOTE:
+        action = "keep"
+        extra["reason"] = f"insufficient_data: {len(steps)} steps < {MIN_STEPS_TO_DEMOTE} needed to re-promote"
 
+    # A status change is stamped with the read time (the newest governed row this decision read), so rows recorded
+    # while evolution ran are read next time; with no adherence row, the evolution time.
+    if not owners and scan.unowned_caller and action == "keep":
+        extra["reason"] = (f"no_owner: the policy has no owners, so none of its {scan.unowned_caller} governed "
+                           "calls is graded")
+    stamp = scan.last_ts or (now or datetime.now(timezone.utc)).isoformat()
+    store_needed = False
     if action == "promote":
-        policy.metadata.source = "drpg-evolved"
-        policy.metadata.version += 1
-        policy.metadata.updated_at = datetime.utcnow().isoformat() + "Z"
-        backend.store(policy)
+        if demoted:
+            policy.metadata.status_since = stamp
+            policy.metadata.source = "drpg-evolved"
+            policy.metadata.status = POLICY_STATUS_ACTIVE
+            policy.metadata.version += 1
+            policy.metadata.updated_at = datetime.utcnow().isoformat() + "Z"
+            store_needed = True
+        else:
+            # nothing changes, so nothing is written, the version stays, and it is not counted as promoted
+            action = "keep"
+            extra["already_active"] = True
+            if not owners and scan.unowned_caller:      # the more useful reason: nothing of its calls is graded
+                extra["reason"] = (f"no_owner: the policy has no owners, so none of its {scan.unowned_caller} "
+                                   "governed calls is graded")
+            else:
+                extra["reason"] = "already_active: the score would promote, but the policy is already active"
+    elif action == "demote":
+        if demoted:
+            extra["already_demoted"] = True
+        else:
+            policy.metadata.source = "drpg-demoted"
+            policy.metadata.status = POLICY_STATUS_DEMOTED
+            policy.metadata.status_since = stamp
+            policy.metadata.version += 1
+            policy.metadata.updated_at = datetime.utcnow().isoformat() + "Z"
+            store_needed = True
+    if store_needed:
+        try:
+            backend.store(policy, expected_version=loaded_version)
+        except PolicyConflictError as exc:
+            action = "keep"
+            extra.pop("already_demoted", None)
+            extra.pop("already_active", None)
+            extra["reason"] = f"conflict: {exc}"
 
     suggester = DrpgSuggestionGenerator()
     suggestions = suggester.generate(steps, policy)
@@ -382,6 +572,11 @@ def evolve_policy(
         "score": score,
         "suggestions": suggestions,
         "steps_analyzed": len(steps),
+        "refused_calls": scan.refused,
+        "ungraded_calls": scan.ungraded,
+        "unowned_caller_calls": scan.unowned_caller,
+        "no_owner": not owners,
+        **extra,
     }
 
 
@@ -391,12 +586,14 @@ def _default_trajectory_store() -> TrajectoryStore:
 
 
 def _evolve_worker(args):
-    """Evolve one policy from a (policy_id, policy_dir, trajectory_dir) tuple; errors become an 'error' result."""
-    policy_id, policy_dir_str, traj_dir_str = args
+    """Evolve one policy from a (policy_id, policy_dir, trajectory_dir[, adherence_dir]) tuple; errors become an
+    'error' result."""
+    policy_id, policy_dir_str, traj_dir_str = args[:3]
+    adherence_dir = Path(args[3]) if len(args) > 3 and args[3] is not None else None
     try:
         backend = PolicyBackend(Path(policy_dir_str))
         store = TrajectoryStore(Path(traj_dir_str))
-        return evolve_policy(policy_id, backend, store)
+        return evolve_policy(policy_id, backend, store, adherence_dir)
     except Exception as e:
         return {
             "policy_id": policy_id,
@@ -412,6 +609,7 @@ async def evolve_all_policies(
     policy_dir: Path,
     trajectory_dir: Path,
     max_workers: int = None,
+    adherence_dir: Optional[Path] = None,
 ) -> List[Dict[str, Any]]:
     """Evolve the given policies one after another, in sorted policy_id order, in this process.
 
@@ -425,7 +623,8 @@ async def evolve_all_policies(
         raise PolicyLimitError(
             f"{len(ids)} policies requested; at most {MAX_POLICIES_PER_CALL} per call"
         )
-    return [_evolve_worker((pid, str(policy_dir), str(trajectory_dir))) for pid in ids]
+    adh = str(adherence_dir) if adherence_dir is not None else None
+    return [_evolve_worker((pid, str(policy_dir), str(trajectory_dir), adh)) for pid in ids]
 
 
 # ===========================================================================

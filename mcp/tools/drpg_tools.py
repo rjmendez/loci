@@ -50,18 +50,20 @@ def register(mcp_server):
     def policy_evolve_all(policy_ids: list = None) -> str:
         """Evolve all (or a given list of) policies serially, at most 64 per call.
 
-        If policy_ids is omitted or empty, all policies found in the trajectory store
-        are evolved.  Returns total, promoted, demoted, errors, policies_evolved (results that
+        If policy_ids is omitted or empty, all policies with trajectory rows or production adherence
+        files are evolved.  Returns total, promoted, demoted, errors, policies_evolved (results that
         are not errors), rows_read (trajectory rows analyzed) and per-policy results, plus
         ``status``: 0 on success, 1 with an ``error`` when nothing could be read
         ('rows_read=0'), more than 64 policies were requested, or anything else failed.
         """
         try:
             from loci.policy import PolicyBackend
+            from loci.adherence import default_adherence_dir, list_adherence_policies
             store = _default_trajectory_store()
-            ids = policy_ids if policy_ids else store.list_policies()
+            adh_dir = default_adherence_dir()
+            ids = policy_ids if policy_ids else sorted(set(store.list_policies()) | set(list_adherence_policies(adh_dir)))
             backend = PolicyBackend()
-            results = asyncio.run(_evolve_all(ids, backend.policy_dir, store.base_dir))
+            results = asyncio.run(_evolve_all(ids, backend.policy_dir, store.base_dir, adherence_dir=adh_dir))
             promoted = sum(1 for r in results if r.get("action") == "promote")
             demoted = sum(1 for r in results if r.get("action") == "demote")
             errors = sum(1 for r in results if r.get("action") == "error")
