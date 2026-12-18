@@ -137,33 +137,31 @@ def _in_scope(investigation_id: str, patterns) -> bool:
     return any(fnmatch.fnmatchcase(investigation_id, p) for p in patterns)
 
 
-def build_citation_index(memory_dir: Path, patterns) -> tuple:
+def build_citation_index(memory_dir: Path, patterns, cache=None) -> tuple:
     """Index in-scope, live findings by the paths they cite.
 
-    Returns `({path: [{investigation_id, finding_id, lines}]}, counts)`. The last
-    row for an id is the finding as it stands; cold and retracted findings are
-    counted and left out.
+    Returns `({path: [{investigation_id, finding_id, lines}]}, counts)`. The
+    finding's state comes from loci_groom's `_StateCache` (the index pass's rules:
+    last row for an id wins, retraction log folded last-entry-wins); cold and
+    retracted findings are counted and left out.
     """
-    import inv_store
+    cache = cache if cache is not None else loci_groom._StateCache()
     index: dict = {}
     counts = {"skipped_cold": 0, "skipped_retracted": 0, "findings_citing": 0}
     for path in sorted(Path(memory_dir).glob("*/findings.jsonl")):
-        inv = path.parent.name
+        inv_dir = path.parent
+        inv = inv_dir.name
         if not _in_scope(inv, patterns):
             continue
-        last: dict = {}
-        for _p, row in loci_groom._iter_located_file(path):
-            if isinstance(row, dict) and row.get("id"):
-                last[str(row["id"])] = row
-        retracted = inv_store._fold_retracted_ids(path.parent / "retractions.jsonl")
-        for fid, row in last.items():
-            cites = finding_citations(row)
+        for fid in list(cache.findings(inv_dir)):
+            state, row, _ts = cache.state(inv_dir, fid)
+            cites = finding_citations(row or {})
             if not cites:
                 continue
-            if (row.get("tier") or "warm") == "cold":
+            if state == "cold":
                 counts["skipped_cold"] += 1
                 continue
-            if fid in retracted:
+            if state == "retracted":
                 counts["skipped_retracted"] += 1
                 continue
             counts["findings_citing"] += 1
@@ -317,17 +315,22 @@ def _append_merge(item: dict, inv: str, fid: str, merge: dict) -> None:
     item["notes"] = _item_notes(inv, fid, (_notes(item).get("merges") or []) + [merge])
 
 
-def _apply_locked(memory_dir: Path, inv: str, fid: str, merge: dict) -> str:
+def _apply_locked(memory_dir: Path, inv: str, fid: str, merge: dict, cache) -> str:
     """One queue write under the investigation lock: `queued`, `appended`,
-    `already_queued`, `now_<state>`, `acl_denied`, or `failed:<why>`."""
+    `already_queued`, `now_<state>`, `acl_denied`, or `failed:<why>`.
+
+    `_queue_locked` holds `<investigation>/.lock` while `locked` runs, so the
+    state re-read (`_StateCache.state`, which takes no lock itself) and the queue
+    write happen under that one lock acquisition.
+    """
     import inv_store
     import investigation_tools as it
     if inv_store.acl_denied_json(inv, None):
         return "acl_denied"
-    findings = Path(memory_dir) / inv / "findings.jsonl"
+    inv_dir = Path(memory_dir) / inv
 
     def locked(manifest):
-        state = loci_groom._current_state(findings, fid)
+        state, _row, _ts = cache.state(inv_dir, fid)
         if state != "indexable":
             return json.dumps({"skipped": state})
         action, item = plan_merge(manifest["coordination"]["items"], fid, merge["merge_sha"])
@@ -417,7 +420,8 @@ def _run(memory_dir, state_path, scopes, gh, dry_run, initial_days, limit,
          churn_days, churn_threshold, now) -> dict:
     configs = {repo: repo_config(v, churn_days, churn_threshold) for repo, v in scopes.items()}
     all_patterns = [p for cfg in configs.values() for p in cfg[0]]
-    index, counts = build_citation_index(memory_dir, all_patterns)
+    cache = loci_groom._StateCache()
+    index, counts = build_citation_index(memory_dir, all_patterns, cache)
     state = load_state(state_path)
     report = {"dry_run": dry_run, "status": "ok", **counts, "repos": {}}
     dry = _DryQueue()
@@ -431,7 +435,7 @@ def _run(memory_dir, state_path, scopes, gh, dry_run, initial_days, limit,
         first_run = mark is None
         if first_run:
             mark = {"merged_at": _iso(now - timedelta(days=initial_days)), "pr": 0, "merge_sha": ""}
-        cache = {str(k): v for k, v in (state["churn_files"].get(repo) or {}).items()}
+        churn_cache = {str(k): v for k, v in (state["churn_files"].get(repo) or {}).items()}
 
         def files_of(number):
             if str(number) not in fetched:
@@ -444,8 +448,8 @@ def _run(memory_dir, state_path, scopes, gh, dry_run, initial_days, limit,
             window = recent_merged_prs(repo, gh, _iso(now - timedelta(days=repo_churn_days)), limit)
             window_files = []
             for w in window:
-                if str(w["number"]) in cache:
-                    window_files.append(cache[str(w["number"])])
+                if str(w["number"]) in churn_cache:
+                    window_files.append(churn_cache[str(w["number"])])
                 else:
                     window_files.append([f["path"] for f in files_of(w["number"])])
         except (GhError, ValueError, KeyError) as exc:
@@ -480,7 +484,7 @@ def _run(memory_dir, state_path, scopes, gh, dry_run, initial_days, limit,
                     else:
                         rep["already_queued"] += 1
                     continue
-                outcome = _apply_locked(memory_dir, inv, fid, merge)
+                outcome = _apply_locked(memory_dir, inv, fid, merge, cache)
                 if outcome in ("queued", "appended", "already_queued", "acl_denied"):
                     rep[outcome] += 1
                 elif outcome.startswith("now_"):
@@ -502,7 +506,7 @@ def _run(memory_dir, state_path, scopes, gh, dry_run, initial_days, limit,
         changed = True
         keep = {str(w["number"]) for w in window}
         state["churn_files"][repo] = {
-            k: v for k, v in {**cache, **{n: [f["path"] for f in fs] for n, fs in fetched.items()}}.items()
+            k: v for k, v in {**churn_cache, **{n: [f["path"] for f in fs] for n, fs in fetched.items()}}.items()
             if k in keep}
     if changed:
         save_state(state_path, state, now)
