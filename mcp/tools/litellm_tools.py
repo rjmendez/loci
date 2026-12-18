@@ -18,8 +18,16 @@ def register(mcp_server):
         tier: str = "medium",
         max_tokens: int = 1024,
         temperature: float = 0.0,
+        task_class: str = "",
+        session: str = "",
+        client: str = "",
     ) -> str:
-        """Make a governed LiteLLM proxy call with tier-based model routing."""
+        """Make a governed LiteLLM proxy call with tier-based model routing.
+
+        task_class: the caller's role for the proxy's router (build, review, scan, chat) -> x-loci-task-class.
+        session: "<owner/repo>@<branch>" of the PR the work is for -> x-loci-session (merged PRs credit it).
+        client: a stable caller name -> x-loci-client. Empty: the server's LOCI_* env, its cwd's git session,
+        "loci-mcp"."""
         tier_enum = PolicyTier(tier) if tier else PolicyTier.MEDIUM
         decision = downgrade_model_to_tier(model, tier_enum, pool=False)   # name only models the proxy serves (LOCI_TIER_MODEL_MAP)
         resolved_model, was_rewritten = decision
@@ -35,6 +43,9 @@ def register(mcp_server):
                 messages=messages,
                 max_tokens=max_tokens,
                 temperature=temperature,
+                task_class=task_class or None,
+                session=session or None,
+                client=client or None,
             )
             result = response.to_dict()
             if was_rewritten:
