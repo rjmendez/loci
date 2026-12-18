@@ -500,9 +500,16 @@ The wrapper's exit codes:
 | 1 | a pass raised |
 | 3 | a pass **refused** or **degraded** |
 
-The refusal that matters: `connect()` reads `_retention_days()` before touching
-Qdrant and refuses when it is not 0, because `_get_qdrant()` runs the startup
-purge on its first call in a process. Grooming re-indexes findings; with a non-zero
+Every read-only pass — `index` without `--apply`, `recall`, `knn_tags` — connects
+through `qdrant_ops._qdrant_client_readonly()` (`connect(write=False)`), which
+never reconfigures the collection, builds payload indexes or purges; `recall` and
+`knn_tags` search through that same connection. Only `index --apply` takes the
+mutating connection, `_get_qdrant()`, which on first use in a process runs
+`update_collection`, 17 `create_payload_index` calls and `_purge_old_records`.
+
+The refusal that matters: for `--apply`, `connect(write=True)` reads
+`_retention_days()` before touching Qdrant and refuses when it is not 0, because
+`_get_qdrant()` runs the startup purge on its first call in a process. Grooming re-indexes findings; with a non-zero
 retention window that becomes an index-then-delete loop that reports success. The
 wrapper prints the pass's own reason on stderr and appends one line per run to
 `$LOCI_GROOM_STATE/runs.jsonl` (default `~/.loci/groom/runs.jsonl`), so "did this
@@ -510,7 +517,8 @@ ever actually run" has an answer.
 
 Per-run ceilings: `LOCI_GROOM_VERIFY_INVESTIGATIONS` (5),
 `LOCI_GROOM_VERIFY_FINDINGS` (10), `LOCI_GROOM_SUMMARY_INVESTIGATIONS` (12),
-`LOCI_GROOM_REFLECT_ITEMS` (3), `LOCI_GROOM_BATCH` (16). `LOCI_GROOM_MODEL` is
+`LOCI_GROOM_REFLECT_ITEMS` (3), `LOCI_GROOM_BATCH` (16), `LOCI_GROOM_INDEX_MAX`
+(2000: findings `index --apply` embeds per run unless `--limit` is given). `LOCI_GROOM_MODEL` is
 unset on purpose — each backend names the same model differently, so
 each tier resolves its own.
 
@@ -838,6 +846,35 @@ Index coverage and missing counts exclude intentional cold-tier findings; legacy
 findings without a tier remain eligible. The report retains total `on_disk` and
 collection-wide `indexed` counts, adds `eligible` and `cold` counts, and reports
 failed writes (including missing text) as `failed` with status `degraded`.
+`indexed` counts every point in the shared collection; `indexed_eligible` is the
+part that covers this corpus and `foreign_points` the points no local finding
+owns (other hosts' investigations).
+A finding whose id Qdrant cannot take as a point id (not a UUID or unsigned
+int) can never be indexed: it is counted as `unindexable`, listed in
+`unindexable_ids` (first 20) and skipped, and does not make the run degraded.
+Only UUID strings (any form Qdrant parses; compared in canonical lower-case
+form) and ints in [0, 2**64) are point ids; a digit string such as `"123"` is
+not. `--limit` must be a positive integer. A dry run's `sample_missing` is in
+the order `--apply` takes them, newest first.
+
+Lock spans: a finding whose investigation logs were written within the racy
+window (2 s) goes to the back of the batch (up to 3 times) so settled
+investigations proceed; otherwise the pass waits the window out, unlocked,
+before its locked check. The locked lookup is then two stats, and only a write
+landing between that refresh and the lock costs a parse under it.
+
+`--apply` embeds at most `cap` findings per run (`LOCI_GROOM_INDEX_MAX`, default
+2000, or `--limit`), newest `created_at_ts` first, reports `backlog` (missing
+findings left for later runs) and logs a warning when the cap held some back. A
+dry run reports `cap` and `would_apply`, what the next `--apply` would embed.
+
+Backfill plan for the 2026-12-17 backlog (43,712 eligible findings missing, none
+purged — retention is 0): 40,965 are the `icepick-dataset` bulk ingest of
+2026-10-29, written straight to JSONL and never embedded; 2,747 are scattered
+store-time index failures (1,874 in `flybrain-queue-health`). The scheduled
+`index --apply` drains it at the default cap in 22 runs, newest first, so the
+scattered recent losses go first and the bulk dataset last. To keep a dataset out
+of the index, demote it to cold (`memory_demote`) before those runs reach it.
 
 Retracted findings (folded from the investigation's `retractions.jsonl`) are not
 eligible either and are counted as `retracted`: `memory_retract` keeps the Qdrant

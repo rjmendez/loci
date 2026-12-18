@@ -94,6 +94,9 @@ jobs:
           # a2a_context_bridge sys.exit()s at import without aiohttp, which aborts
           # collection for the whole directory rather than failing one test.
           pip install aiohttp
+          # scripts/tests/test_groom_readonly_and_backlog.py drives the real qdrant_ops
+          # (qdrant_client.models types) against a recording client; pin as mcp/requirements.txt.
+          pip install "qdrant-client>=1.17.0,<1.19.0"
 
       - name: Run tests
         run: pytest tests/ hooks/tests/ -v --tb=short --timeout=30
