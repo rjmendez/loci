@@ -566,6 +566,10 @@ def _two_repo_fixture(tmp_path):
 ])
 def test_a_bad_repo_entry_is_reported_for_that_repo_and_the_rest_run(tmp_path, entry, message):
     root, busy, quiet = _two_repo_fixture(tmp_path)
+    state = root / "_reverify" / "state.json"
+    quiet_mark = {"merged_at": "2026-12-01T00:00:00Z", "pr": 1, "merge_sha": "1" * 40}
+    state.parent.mkdir(parents=True)
+    state.write_text(json.dumps({"version": 1, "repos": {QUIET: quiet_mark}, "churn_files": {}}), encoding="utf-8")
     report = _run(root, _by_repo({REPO: busy, QUIET: quiet}), scopes={REPO: ["loci-*"], QUIET: entry})
     assert report["status"] == "degraded"
     assert report["repos"][QUIET]["error"] == f"config: {message}"
@@ -574,8 +578,10 @@ def test_a_bad_repo_entry_is_reported_for_that_repo_and_the_rest_run(tmp_path, e
     # The good repo still ran.
     assert report["repos"][REPO].get("error") is None
     assert [i["id"] for i in _queue(root, "loci-a")] == ["reverify:f-loci:aaaaaaaaaaaa"]
-    saved = json.loads((root / "_reverify" / "state.json").read_text(encoding="utf-8"))
-    assert sorted(saved["repos"]) == [REPO]
+    saved = json.loads(state.read_text(encoding="utf-8"))
+    assert sorted(saved["repos"]) == sorted([REPO, QUIET])
+    assert saved["repos"][QUIET] == quiet_mark
+    assert saved["repos"][REPO]["pr"] == 7
 
 
 def test_override_values_at_the_edges_are_accepted(tmp_path):
@@ -597,7 +603,10 @@ def test_override_values_at_the_edges_are_accepted(tmp_path):
     ({"churn_threshold": 2.9}, "churn_threshold must be a non-negative integer, got 2.9"),
     ({"initial_days": -1}, "initial_days must be a finite number in [0, 3650], got -1"),
     ({"initial_days": math.inf}, "initial_days must be a finite number in [0, 3650], got inf"),
-    ({"limit": 0}, "limit must be a positive integer, got 0"),
+    ({"limit": 0}, "limit must be an integer in [1, 1000], got 0"),
+    # GitHub search returns at most 1000 results: a larger limit would never see a full page.
+    ({"limit": 1001}, "limit must be an integer in [1, 1000], got 1001"),
+    ({"scopes": [REPO]}, "the config must be a JSON object of repo entries, got list"),
 ])
 def test_run_rejects_invalid_global_settings(base, kwargs, message):
     root, gh = base
@@ -617,6 +626,16 @@ def test_cli_rejects_bad_values(argv, message, capsys):
     with pytest.raises(SystemExit, match="^2$"):
         mr.parse_args(argv)
     assert message in capsys.readouterr().err
+
+
+def test_cli_rejects_a_limit_above_the_search_cap(capsys):
+    with pytest.raises(SystemExit, match="^2$"):
+        mr.parse_args(["--limit", "1500"])
+    assert "limit must be an integer in [1, 1000], got 1500" in capsys.readouterr().err
+
+
+def test_cli_accepts_the_search_cap_as_limit():
+    assert mr.parse_args(["--limit", "1000"]).limit == 1000
 
 
 def test_cli_accepts_edge_values():
@@ -675,6 +694,76 @@ def test_window_edges_include_since_and_exclude_one_second_before(base):
     notes = json.loads(_queue(root, "loci-a")[0]["notes"])
     assert [m["pr"] for m in notes["merges"]] == [5, 6]
     assert notes["merges"][0]["files"][0]["recent_merges_touching"] == 2
+
+
+def test_unknown_repo_and_non_object_config_exit_2(tmp_path, capsys):
+    assert mr.main(["--repo", "acme/none", "--dry-run"]) == 2
+    assert "unknown repo: acme/none" in capsys.readouterr().err
+    cfg = tmp_path / "cfg.json"
+    cfg.write_text("[1]", encoding="utf-8")
+    assert mr.main(["--config", str(cfg), "--dry-run"]) == 2
+    assert "the config must be a JSON object of repo entries, got list" in capsys.readouterr().err
+    cfg.write_text("{not json", encoding="utf-8")
+    assert mr.main(["--config", str(cfg), "--dry-run"]) == 2
+    assert "the config is not valid JSON" in capsys.readouterr().err
+
+
+def test_select_scopes_keeps_named_repos(tmp_path):
+    # Twin: a known repo and a valid config file select cleanly.
+    cfg = tmp_path / "cfg.json"
+    cfg.write_text(json.dumps({REPO: ["loci-*"], QUIET: ["quiet-*"]}), encoding="utf-8")
+    assert mr.select_scopes(str(cfg), [QUIET]) == {QUIET: ["quiet-*"]}
+    assert mr.select_scopes(None, ["rjmendez/loci"]) == {"rjmendez/loci": ["loci-*"]}
+
+
+def _unreadable_fixture(tmp_path):
+    root = _corpus(tmp_path / "mem", {
+        "loci-a": [{"id": "f-a", "text": "see mcp/server.py", "tier": "warm"}],
+        "loci-b": [{"id": "f-b", "text": "see mcp/server.py", "tier": "warm"}],
+        **QUIET_INV,
+    })
+    busy = FakeGh([_pr(7, SHA_7, "2026-12-10T10:00:00Z")], {7: [_file("mcp/server.py")]})
+    quiet = FakeGh([_pr(3, SHA_8, "2026-12-10T11:00:00Z")], {3: [_file("mcp/server.py")]})
+    return root, busy, quiet
+
+
+def test_an_unreadable_retraction_log_degrades_only_the_repos_covering_it(tmp_path):
+    root, busy, quiet = _unreadable_fixture(tmp_path)
+    (root / "loci-a" / "retractions.jsonl").mkdir()  # unreadable as a file
+    report = _run(root, _by_repo({REPO: busy, QUIET: quiet}), scopes={REPO: ["loci-*"], QUIET: ["quiet-*"]})
+    assert report["status"] == "degraded"
+    assert report["retractions_unreadable"] == ["loci-a"]
+    assert report["repos"][REPO]["error"] == "retraction log unreadable in: loci-a"
+    # loci-a's findings are not queued (their state is unknown); loci-b's still are.
+    assert _queue(root, "loci-a") == []
+    assert [i["id"] for i in _queue(root, "loci-b")] == ["reverify:f-b:aaaaaaaaaaaa"]
+    saved = json.loads((root / "_reverify" / "state.json").read_text(encoding="utf-8"))
+    assert REPO not in saved["repos"]  # the mark stays put until the log is readable
+    # Twin in the same run: the repo not covering it is untouched.
+    assert report["repos"][QUIET].get("error") is None
+    assert [i["id"] for i in _queue(root, "quiet-a")] == ["reverify:f-quiet:bbbbbbbbbbbb"]
+    assert saved["repos"][QUIET]["pr"] == 3
+
+
+def test_a_retraction_log_unreadable_under_the_lock_fails_that_pr(tmp_path, monkeypatch):
+    root, busy, quiet = _unreadable_fixture(tmp_path)
+    real_index = mr.build_citation_index
+
+    def index_then_break(*a, **k):
+        out = real_index(*a, **k)
+        (root / "loci-a" / "retractions.jsonl").mkdir()
+        return out
+
+    monkeypatch.setattr(mr, "build_citation_index", index_then_break)
+    report = _run(root, busy)
+    rep = report["repos"][REPO]
+    assert report["status"] == "degraded"
+    assert rep["failed"] == [{"finding_id": "f-a", "pr": 7, "why": "failed:finding state unreadable (OSError)"}]
+    assert _queue(root, "loci-a") == []
+    # loci-b was written in the same PR; the PR still keeps the mark from moving.
+    assert [i["id"] for i in _queue(root, "loci-b")] == ["reverify:f-b:aaaaaaaaaaaa"]
+    saved = json.loads((root / "_reverify" / "state.json").read_text(encoding="utf-8"))
+    assert REPO not in saved["repos"]
 
 
 def test_parse_hunks_reads_old_and_new_ranges():

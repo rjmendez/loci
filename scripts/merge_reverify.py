@@ -42,8 +42,11 @@ First run per repo: only PRs merged in the last `--initial-days` (7) are
 considered, and the mark is always set, to the newest merge recorded or to the
 run time minus `SETTLE` (so `--initial-days 0` queues nothing and starts from now).
 Searches start a day before the mark (date-only search, non-UTC day boundary);
-only merges older than `SETTLE` are recorded; a search page as long as `--limit`
-degrades the repo and keeps its mark. Bad config entries degrade only their repo.
+only merges older than `SETTLE` are recorded, so a merge the search index shows
+within `SETTLE` is not skipped (one indexed later than that can be). A search page
+as long as `--limit` (at most `SEARCH_CAP`) degrades the repo and keeps its mark.
+Bad config entries degrade only their repo; an unreadable findings or retraction
+log degrades the repos whose scope covers it and keeps their marks.
 `--dry-run` prints what would be queued and writes nothing, not even the mark.
 
 No webhook: nothing on this host accepts inbound connections, so this polls.
@@ -59,6 +62,7 @@ import argparse
 import copy
 import fnmatch
 import json
+import logging
 import os
 import re
 import subprocess
@@ -75,6 +79,8 @@ sys.path.insert(0, str(_SCRIPTS))
 import loci_groom  # noqa: E402  - the #563 state rules and the JSONL row reader
 from code_ref_paths import FILE_REF_RE  # noqa: E402
 
+logger = logging.getLogger("loci-reverify")
+
 GH_TIMEOUT_S = 90
 SCOPE_KIND = "finding_reverify"
 ACTION = "re-verify this finding against the merged code; do not demote or retract on this item alone"
@@ -85,6 +91,9 @@ MAX_DAYS = 3650
 # old: the search index can lag a fresh merge, and a merge it had not indexed
 # yet would otherwise sit behind the mark for good.
 SETTLE = timedelta(minutes=5)
+# GitHub search returns at most this many results, so a larger --limit could
+# never see a full page and the cut-off check would pass a truncated list.
+SEARCH_CAP = 1000
 CHURN_THRESHOLD = 3
 
 # Repo -> investigation-id globs whose findings are about that repo. Measured on
@@ -121,9 +130,13 @@ def _check_days(name: str, value, allow_zero: bool) -> float:
     return float(value)
 
 
-def _check_count(name: str, value, minimum: int) -> int:
-    if not (isinstance(value, int) and not isinstance(value, bool) and value >= minimum):
-        kind = "a non-negative integer" if minimum == 0 else "a positive integer"
+def _check_count(name: str, value, minimum: int, maximum: Optional[int] = None) -> int:
+    if not (isinstance(value, int) and not isinstance(value, bool) and value >= minimum
+            and (maximum is None or value <= maximum)):
+        if maximum is not None:
+            kind = f"an integer in [{minimum}, {maximum}]"
+        else:
+            kind = "a non-negative integer" if minimum == 0 else "a positive integer"
         raise ConfigError(f"{name} must be {kind}, got {value!r}")
     return value
 
@@ -178,13 +191,23 @@ def build_citation_index(memory_dir: Path, patterns, cache=None) -> tuple:
     """
     cache = cache if cache is not None else loci_groom._StateCache()
     index: dict = {}
-    counts = {"skipped_cold": 0, "skipped_retracted": 0, "findings_citing": 0}
+    counts = {"skipped_cold": 0, "skipped_retracted": 0, "findings_citing": 0,
+              "retractions_unreadable": []}
     for path in sorted(Path(memory_dir).glob("*/findings.jsonl")):
         inv_dir = path.parent
         inv = inv_dir.name
         if not _in_scope(inv, patterns):
             continue
-        for fid in list(cache.findings(inv_dir)):
+        try:
+            fids = list(cache.findings(inv_dir))
+            cache.retractions(inv_dir)
+        except OSError as exc:
+            # The findings' state is unknown: leave them out and say so; the
+            # repos whose scope covers this investigation are degraded.
+            counts["retractions_unreadable"].append(inv)
+            logger.warning("reverify: state unreadable in %s: %r", inv, exc)
+            continue
+        for fid in fids:
             state, row, _ts = cache.state(inv_dir, fid)
             cites = finding_citations(row or {})
             if not cites:
@@ -389,7 +412,10 @@ def _apply_locked(memory_dir: Path, inv: str, fid: str, merge: dict, cache) -> s
     inv_dir = Path(memory_dir) / inv
 
     def locked(manifest):
-        state, _row, _ts = cache.state(inv_dir, fid)
+        try:
+            state, _row, _ts = cache.state(inv_dir, fid)
+        except OSError:
+            return json.dumps({"error": "finding state unreadable (OSError)"})
         if state != "indexable":
             return json.dumps({"skipped": state})
         action, item = plan_merge(manifest["coordination"]["items"], fid, merge["merge_sha"])
@@ -468,7 +494,9 @@ def run(memory_dir: Path, state_path: Path, scopes: dict, gh: Callable = run_gh,
     initial_days = _check_days("initial_days", initial_days, allow_zero=True)
     churn_days = _check_days("churn_days", churn_days, allow_zero=False)
     churn_threshold = _check_count("churn_threshold", churn_threshold, 0)
-    limit = _check_count("limit", limit, 1)
+    limit = _check_count("limit", limit, 1, SEARCH_CAP)
+    if not isinstance(scopes, dict):
+        raise ConfigError(f"the config must be a JSON object of repo entries, got {type(scopes).__name__}")
     memory_dir = Path(memory_dir)
     prev_root = inv_store._get_memory_dir
     inv_store.register(lambda: memory_dir)
@@ -492,6 +520,7 @@ def _run(memory_dir, state_path, scopes, gh, dry_run, initial_days, limit,
     cache = loci_groom._StateCache()
     index, counts = build_citation_index(memory_dir, all_patterns, cache)
     state = load_state(state_path)
+    unreadable = counts["retractions_unreadable"]
     report = {"dry_run": dry_run, "status": "ok", **counts, "repos": {}}
     dry = _DryQueue()
     changed = False
@@ -531,6 +560,11 @@ def _run(memory_dir, state_path, scopes, gh, dry_run, initial_days, limit,
             report["status"] = "degraded"
             continue
         churn = churn_counts(window_files)
+        # Findings in these investigations were left out of the index, so the
+        # PRs below may miss them: record what can be recorded, keep the mark.
+        blind = [inv for inv in unreadable if _in_scope(inv, patterns)]
+        if blind:
+            rep["error"] = f"retraction log unreadable in: {', '.join(blind)}"
         new_mark = None
         for pr in prs:
             try:
@@ -573,7 +607,7 @@ def _run(memory_dir, state_path, scopes, gh, dry_run, initial_days, limit,
             report["status"] = "degraded"
         if dry_run:
             continue
-        if new_mark:
+        if new_mark and not blind:
             state["repos"][repo] = new_mark
         elif first_run and not rep.get("error") and not rep["failed"]:
             state["repos"][repo] = {"merged_at": settled, "pr": 0, "merge_sha": ""}
@@ -631,17 +665,42 @@ def parse_args(argv=None):
     ap.add_argument("--churn-threshold", type=_cli(_check_count, "churn_threshold", 0), default=CHURN_THRESHOLD,
                     help="a file changed by more than this many of the window's merges is churned")
     ap.add_argument("--state", help="state file (default <memory dir>/_reverify/state.json)")
-    ap.add_argument("--limit", type=_cli(_check_count, "limit", 1), default=1000,
+    ap.add_argument("--limit", type=_cli(_check_count, "limit", 1, SEARCH_CAP), default=SEARCH_CAP,
                     help="max PRs per gh search; a full page degrades the repo instead of guessing")
     ap.add_argument("--json", action="store_true")
     return ap.parse_args(argv)
 
 
+def select_scopes(config_path: Optional[str], repos) -> dict:
+    """The repo entries to run: the config file (or `DEFAULT_SCOPES`), narrowed to
+    `repos`. Raises `ConfigError` for unreadable or non-object JSON and unknown repos;
+    each entry itself is validated per repo by `run`."""
+    if config_path:
+        try:
+            scopes = json.loads(Path(config_path).read_text(encoding="utf-8"))
+        except ValueError as exc:
+            raise ConfigError(f"the config is not valid JSON: {exc}") from exc
+        except OSError as exc:
+            raise ConfigError(f"the config could not be read: {exc}") from exc
+        if not isinstance(scopes, dict):
+            raise ConfigError(f"the config must be a JSON object of repo entries, got {type(scopes).__name__}")
+    else:
+        scopes = dict(DEFAULT_SCOPES)
+    if repos:
+        unknown = [r for r in repos if r not in scopes]
+        if unknown:
+            raise ConfigError(f"unknown repo: {', '.join(unknown)}")
+        scopes = {r: scopes[r] for r in repos}
+    return scopes
+
+
 def main(argv=None) -> int:
     a = parse_args(argv)
-    scopes = json.loads(Path(a.config).read_text(encoding="utf-8")) if a.config else dict(DEFAULT_SCOPES)
-    if a.repo:
-        scopes = {r: scopes[r] for r in a.repo}
+    try:
+        scopes = select_scopes(a.config, a.repo)
+    except ConfigError as exc:
+        sys.stderr.write(f"merge_reverify.py: error: {exc}\n")
+        return 2
     memory_dir = loci_groom.MEMORY_DIR
     state_path = Path(a.state) if a.state else memory_dir / "_reverify" / "state.json"
     report = run(memory_dir, state_path, scopes, dry_run=a.dry_run, initial_days=a.initial_days, limit=a.limit,

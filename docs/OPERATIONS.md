@@ -898,10 +898,23 @@ the cited lines that fall inside changed hunks. It never demotes or retracts.
   repos still run. Bad command-line values are refused before anything runs.
 - Searches start one day before the mark (the search is date-only, and its day
   need not be UTC); results at or before the mark are dropped. Only merges at
-  least 5 minutes old are recorded, and the mark only moves over those, so a merge
-  the search index has not caught up with is picked up next run. A search that
-  returns `--limit` (1000) PRs may be cut off: the repo is degraded and its mark
-  stays.
+  least 5 minutes old are recorded, and the mark only moves over those. A merge
+  the search index shows within those 5 minutes is picked up next run; one that
+  shows up later than that, behind a mark that has already moved past it, is
+  missed.
+- A search that returns `--limit` PRs may be cut off: the repo is degraded and its
+  mark stays. `--limit` is at most 1000, because GitHub search returns no more
+  than 1000 results. A repo with 1000 or more merges since the day before its
+  mark therefore stays degraded on every run until the mark is moved by hand. To
+  do that, stop any scheduled run, edit `$LOCI_MEMORY_DIR/_reverify/state.json`
+  and set `repos["<owner/name>"]` to a later merge, for example
+  `{"merged_at": "2026-12-10T00:00:00Z", "pr": 0, "merge_sha": ""}`. Merges at or
+  before that time are then never queued for that repo.
+- A retraction or findings log that cannot be read (for example a directory or
+  a permission error) leaves that investigation out of the run
+  (`retractions_unreadable`). Repos whose scope covers it are degraded and keep
+  their mark until it is readable; other repos run normally. If the log becomes
+  unreadable during the run, the write fails for that PR and the mark stays.
 - First run per repo: only merges from the last `--initial-days` (7) count, and the
   mark is always set (`--initial-days 0` queues nothing and starts the mark at now
   minus the 5-minute settle time).
