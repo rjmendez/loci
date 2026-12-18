@@ -8442,9 +8442,9 @@ def wiring_obligation_list(
     unresolved = 0
     seen_ids: set = set()
     for f in reversed(findings):
-        # Same reading as hooks/session_end_sync: a legacy access row must not
-        # shadow the finding whose id it reuses, and only a real id dedups.
-        if (f.get("record_type") or f.get("type") or "") == "access":
+        # Same reading as hooks/session_end_sync (_read_jsonl already dropped
+        # access rows): a non-dict row is skipped, and only a real id dedups.
+        if not isinstance(f, dict):
             continue
         fid = f.get("id", "")
         if fid:

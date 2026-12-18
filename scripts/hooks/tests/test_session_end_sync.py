@@ -70,7 +70,7 @@ def hook(paths):
     return load_hook({
         "LOCI_STATE_DB": paths["db"],
         "LOCI_SYNC_CACHE": paths["cache"],
-        "LOCI_INVESTIGATIONS_DIR": paths["loci"],
+        "LOCI_MEMORY_DIR": paths["loci"],
     })
 
 
@@ -782,7 +782,7 @@ def test_ensure_collection_patch_failure_is_completely_silent(hook, capsys):
 # ---------------------------------------------------------------------------
 
 def write_findings(hook, inv, records):
-    d = pathlib.Path(hook.os.environ["LOCI_INVESTIGATIONS_DIR"]) / inv
+    d = pathlib.Path(hook.os.environ["LOCI_MEMORY_DIR"]) / inv
     d.mkdir(parents=True, exist_ok=True)
     f = d / "findings.jsonl"
     f.write_text("\n".join(
@@ -793,7 +793,7 @@ def write_findings(hook, inv, records):
 
 @pytest.fixture
 def inv_env(hook, paths, monkeypatch):
-    monkeypatch.setenv("LOCI_INVESTIGATIONS_DIR", paths["loci"])
+    monkeypatch.setenv("LOCI_MEMORY_DIR", paths["loci"])
     return hook
 
 
@@ -809,14 +809,14 @@ def test_wiring_missing_findings_file_is_reported_not_read_as_clean(inv_env, cap
     assert inv_env._check_wiring_obligations("nope", payload) is None
     assert payload == {"a": 1}
     err = capsys.readouterr().err
-    expected = os.path.join(inv_env.os.environ["LOCI_INVESTIGATIONS_DIR"], "nope", "findings.jsonl")
+    expected = os.path.join(inv_env.os.environ["LOCI_MEMORY_DIR"], "nope", "findings.jsonl")
     assert f"wiring-obligation check: no findings file at {expected}" in err
 
 
 def test_wiring_started_investigation_without_findings_is_clean(inv_env, capsys):
     """investigation_start writes only manifest.json; until the first finding
     there is no findings.jsonl. That is checked-and-empty, not a failure."""
-    d = pathlib.Path(inv_env.os.environ["LOCI_INVESTIGATIONS_DIR"]) / "newinv"
+    d = pathlib.Path(inv_env.os.environ["LOCI_MEMORY_DIR"]) / "newinv"
     d.mkdir(parents=True)
     (d / "manifest.json").write_text(json.dumps({"investigation_id": "newinv"}))
     payload = {"a": 1}
@@ -827,10 +827,10 @@ def test_wiring_started_investigation_without_findings_is_clean(inv_env, capsys)
 
 def test_wiring_dir_without_manifest_or_findings_cannot_run(inv_env, capsys):
     """Twin of the manifest-only case: an empty dir is not a started investigation."""
-    d = pathlib.Path(inv_env.os.environ["LOCI_INVESTIGATIONS_DIR"]) / "newinv"
+    d = pathlib.Path(inv_env.os.environ["LOCI_MEMORY_DIR"]) / "newinv"
     d.mkdir(parents=True)
     assert inv_env._check_wiring_obligations("newinv", {}) is None
-    expected = os.path.join(inv_env.os.environ["LOCI_INVESTIGATIONS_DIR"], "newinv", "findings.jsonl")
+    expected = os.path.join(inv_env.os.environ["LOCI_MEMORY_DIR"], "newinv", "findings.jsonl")
     assert f"wiring-obligation check: no findings file at {expected}" in capsys.readouterr().err
 
 
@@ -874,7 +874,6 @@ def test_wiring_reads_the_servers_memory_dir_by_default(hook, tmp_path, monkeypa
     not ~/.loci/investigations. Without an explicit override the hook reads there."""
     mem = tmp_path / "memory-sessions"
     _seed_memory_dir(mem, "inv1", "from memory dir")
-    monkeypatch.delenv("LOCI_INVESTIGATIONS_DIR", raising=False)
     monkeypatch.delenv("HERMES_MEMORY_DIR", raising=False)
     monkeypatch.setenv("LOCI_MEMORY_DIR", str(mem))
     payload = {}
@@ -885,7 +884,6 @@ def test_wiring_reads_the_servers_memory_dir_by_default(hook, tmp_path, monkeypa
 def test_wiring_reads_the_legacy_hermes_memory_dir_spelling(hook, tmp_path, monkeypatch):
     mem = tmp_path / "hermes-mem"
     _seed_memory_dir(mem, "inv1", "hermes spelling")
-    monkeypatch.delenv("LOCI_INVESTIGATIONS_DIR", raising=False)
     monkeypatch.delenv("LOCI_MEMORY_DIR", raising=False)
     monkeypatch.setenv("HERMES_MEMORY_DIR", str(mem))
     payload = {}
@@ -913,14 +911,16 @@ def test_wiring_dir_matches_the_servers_resolution_with_no_env(hook, tmp_path, m
     home.mkdir()
     for d in dirs:
         (home / d).mkdir(parents=True)
-    for var in ("LOCI_INVESTIGATIONS_DIR", "LOCI_MEMORY_DIR", "HERMES_MEMORY_DIR"):
+    for var in ("LOCI_MEMORY_DIR", "HERMES_MEMORY_DIR"):
         monkeypatch.delenv(var, raising=False)
     monkeypatch.setenv("HOME", str(home))
     monkeypatch.setenv("USERPROFILE", str(home))
     assert pathlib.Path(hook._investigations_dir()) == home / expected
 
 
-def test_wiring_investigations_dir_override_beats_the_memory_dir(hook, tmp_path, monkeypatch):
+def test_wiring_ignores_a_hook_only_investigations_dir(hook, tmp_path, monkeypatch):
+    """The server never reads LOCI_INVESTIGATIONS_DIR, so the hook must not either:
+    one variable set only for the hook would make the two read different dirs."""
     mem = tmp_path / "memory-sessions"
     _seed_memory_dir(mem, "inv1", "memory dir copy")
     other = tmp_path / "override"
@@ -929,7 +929,52 @@ def test_wiring_investigations_dir_override_beats_the_memory_dir(hook, tmp_path,
     monkeypatch.setenv("LOCI_INVESTIGATIONS_DIR", str(other))
     payload = {}
     assert hook._check_wiring_obligations("inv1", payload).endswith(": 1")
-    assert payload["unresolved_wiring_obligation_samples"] == ["override copy"]
+    assert payload["unresolved_wiring_obligation_samples"] == ["memory dir copy"]
+
+
+def test_wiring_reads_utf8_whatever_the_locale(inv_env):
+    """findings.jsonl is UTF-8 (the server decodes it so); a cp1252 default
+    decoding raised on bytes like 0x81 (U+0101 is c4 81) and reported FAILED."""
+    d = pathlib.Path(inv_env.os.environ["LOCI_MEMORY_DIR"]) / "inv1"
+    d.mkdir(parents=True)
+    rows = [gap("f1", "\u0101 wire \u2190 \u274c \u010d \u0416")]
+    (d / "findings.jsonl").write_bytes(
+        ("\n".join(json.dumps(r, ensure_ascii=False) for r in rows) + "\n").encode("utf-8"))
+    payload = {}
+    assert inv_env._check_wiring_obligations("inv1", payload) == " | \u26a0 UNRESOLVED WIRING OBLIGATIONS: 1"
+    assert payload["unresolved_wiring_obligation_samples"] == ["\u0101 wire \u2190 \u274c \u010d \u0416"]
+
+
+def test_wiring_undecodable_bytes_are_replaced_not_fatal(inv_env):
+    """Twin: invalid UTF-8 is decoded with replacement, as the server does."""
+    d = pathlib.Path(inv_env.os.environ["LOCI_MEMORY_DIR"]) / "inv1"
+    d.mkdir(parents=True)
+    (d / "findings.jsonl").write_bytes(
+        b'{"id": "f1", "text": "bad \xff byte", "record_type": "gap", "tags": ["wiring_obligation"]}\n')
+    payload = {}
+    assert inv_env._check_wiring_obligations("inv1", payload) == " | \u26a0 UNRESOLVED WIRING OBLIGATIONS: 1"
+    assert payload["unresolved_wiring_obligation_samples"] == ["bad \ufffd byte"]
+
+
+@pytest.mark.parametrize("sep", ["\u2028", "\u2029", "\u0085", "\r", "\x0b"])
+def test_wiring_splits_lines_like_str_splitlines(inv_env, sep):
+    """The server splits with str.splitlines; records separated only by one of
+    its other line breaks are two records on both sides."""
+    d = pathlib.Path(inv_env.os.environ["LOCI_MEMORY_DIR"]) / "inv1"
+    d.mkdir(parents=True)
+    text = sep.join(json.dumps(r) for r in [gap("f1", "one"), gap("f2", "two")]) + "\n"
+    (d / "findings.jsonl").write_bytes(text.encode("utf-8"))
+    payload = {}
+    assert inv_env._check_wiring_obligations("inv1", payload) == " | \u26a0 UNRESOLVED WIRING OBLIGATIONS: 2"
+    assert payload["unresolved_wiring_obligation_samples"] == ["two", "one"]
+
+
+@pytest.mark.parametrize("row", ["[1, 2]", "3", '"text"', "null"])
+def test_wiring_skips_a_non_dict_row(inv_env, row):
+    write_findings(inv_env, "inv1", [gap("f1", "kept"), row])
+    payload = {}
+    assert inv_env._check_wiring_obligations("inv1", payload) == " | \u26a0 UNRESOLVED WIRING OBLIGATIONS: 1"
+    assert payload["unresolved_wiring_obligation_samples"] == ["kept"]
 
 
 def test_wiring_counts_a_gap_that_only_carries_the_type_field(inv_env):
@@ -1101,7 +1146,7 @@ def test_wiring_a_legacy_access_row_does_not_shadow_its_finding(inv_env):
 def test_wiring_unreadable_findings_file_is_reported_not_read_as_zero(inv_env, capsys):
     """A health report whose failure mode is "healthy" is worse than no report:
     "" means checked-and-clean, None means the check could not run."""
-    d = pathlib.Path(inv_env.os.environ["LOCI_INVESTIGATIONS_DIR"]) / "inv1"
+    d = pathlib.Path(inv_env.os.environ["LOCI_MEMORY_DIR"]) / "inv1"
     (d / "findings.jsonl").mkdir(parents=True)      # exists, but open() blows up
     payload = {}
     assert inv_env._check_wiring_obligations("inv1", payload) is None
@@ -1115,12 +1160,12 @@ def test_wiring_returns_empty_string_when_it_checked_and_found_nothing(inv_env):
 
 
 def test_wiring_reads_the_investigations_dir_at_call_time(hook, tmp_path, monkeypatch):
-    """Unlike the module's other config, LOCI_INVESTIGATIONS_DIR is resolved
-    per call, so it can be changed after import."""
+    """Unlike the module's other config, LOCI_MEMORY_DIR is resolved per call
+    for this check, so it can be changed after import."""
     other = tmp_path / "elsewhere"
     (other / "inv1").mkdir(parents=True)
     (other / "inv1" / "findings.jsonl").write_text(json.dumps(gap("f1", "here")) + "\n")
-    monkeypatch.setenv("LOCI_INVESTIGATIONS_DIR", str(other))
+    monkeypatch.setenv("LOCI_MEMORY_DIR", str(other))
     payload = {}
     assert hook._check_wiring_obligations("inv1", payload).endswith(": 1")
 
@@ -1321,7 +1366,7 @@ def test_main_appends_the_wiring_note_when_an_investigation_is_active(wired, pat
     d.mkdir(parents=True)
     (d / "findings.jsonl").write_text(json.dumps(gap("f1", "wire me")) + "\n")
     seed_session(wired)
-    with mock.patch.dict(os.environ, {"LOCI_INVESTIGATIONS_DIR": paths["loci"]}):
+    with mock.patch.dict(os.environ, {"LOCI_MEMORY_DIR": paths["loci"]}):
         run_main(wired, {"session_id": "s1"})
     assert "| ⚠ UNRESOLVED WIRING OBLIGATIONS: 1" in capsys.readouterr().out
 
@@ -1343,7 +1388,7 @@ def test_wiring_payload_fields_reach_qdrant(wired, paths, capsys):
         return orig(pid, vec, payload)
 
     wired.qdrant_upsert = spy
-    with mock.patch.dict(os.environ, {"LOCI_INVESTIGATIONS_DIR": paths["loci"]}):
+    with mock.patch.dict(os.environ, {"LOCI_MEMORY_DIR": paths["loci"]}):
         assert run_main(wired, {"session_id": "s1"}) is None
 
     assert len(sent) == 1
@@ -1371,7 +1416,7 @@ def test_wiring_note_survives_a_cp1252_stdout(wired, paths, note_count, expected
     raw = io.BytesIO()
     pipe = io.TextIOWrapper(raw, encoding="cp1252", write_through=True)
     with mock.patch.object(wired.sys, "stdout", pipe), \
-         mock.patch.dict(os.environ, {"LOCI_INVESTIGATIONS_DIR": paths["loci"]}):
+         mock.patch.dict(os.environ, {"LOCI_MEMORY_DIR": paths["loci"]}):
         assert run_main(wired, {"session_id": "s1"}) is None
         pipe.flush()
     line = raw.getvalue().decode("utf-8").strip()
@@ -1387,7 +1432,7 @@ def test_wiring_note_is_not_printed_when_the_upsert_fails(wired, paths, capsys):
     (d / "findings.jsonl").write_text(json.dumps(gap("f1", "wire me")) + "\n")
     seed_session(wired)
     wired._rec["upsert_result"] = False
-    with mock.patch.dict(os.environ, {"LOCI_INVESTIGATIONS_DIR": paths["loci"]}):
+    with mock.patch.dict(os.environ, {"LOCI_MEMORY_DIR": paths["loci"]}):
         run_main(wired, {"session_id": "s1"})
     assert capsys.readouterr().out == ""
     assert wired.cached_msg_count("s1") == -1

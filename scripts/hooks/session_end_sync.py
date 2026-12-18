@@ -385,12 +385,12 @@ def _investigations_dir() -> str:
 
     The server stores them under its MEMORY_DIR: legacy_env.memory_dir(), i.e.
     LOCI_MEMORY_DIR (or HERMES_MEMORY_DIR), else ~/.loci/memory-sessions if it
-    exists, else an existing ~/.hermes/memory-sessions, else the new path.
-    LOCI_INVESTIGATIONS_DIR stays as an explicit override.
+    exists, else an existing ~/.hermes/memory-sessions, else the new path. No
+    hook-only variable: one would let the hook and the server read different
+    dirs. The server also loads the repo .env and mcp/.env (override) before
+    resolving; the deployed hook does not see those files, so a LOCI_MEMORY_DIR
+    set only there must also be in the hook's environment (run_hook.py).
     """
-    override = os.environ.get("LOCI_INVESTIGATIONS_DIR")
-    if override:
-        return os.path.expanduser(override)
     if _legacy_memory_dir is not None:
         return str(_legacy_memory_dir())
     explicit = os.environ.get("LOCI_MEMORY_DIR") or os.environ.get("HERMES_MEMORY_DIR")
@@ -431,12 +431,19 @@ def _check_wiring_obligations(investigation_id: str, payload: dict) -> "str | No
     unresolved = []
     seen_ids: set = set()
     try:
-        with open(findings_file) as f:
-            lines = f.readlines()
-        for line in reversed(lines):
+        # Read exactly as the server's inv_store._read_jsonl does: bytes decoded
+        # as UTF-8 with replacement (never the locale code page), str.splitlines.
+        with open(findings_file, "rb") as f:
+            text = f.read().decode("utf-8", errors="replace")
+        for line in reversed(text.splitlines()):
+            line = line.strip()
+            if not line:
+                continue
             try:
-                rec = json.loads(line.strip())
+                rec = json.loads(line)
             except Exception:
+                continue
+            if not isinstance(rec, dict):
                 continue
             # A legacy access row reuses the finding's id; it must not shadow it.
             if (rec.get("record_type") or rec.get("type") or "") == "access":
@@ -447,9 +454,10 @@ def _check_wiring_obligations(investigation_id: str, payload: dict) -> "str | No
                 if fid in seen_ids:
                     continue
                 seen_ids.add(fid)
-            # Same reading as the wiring_obligation_list tool: access rows skipped,
-            # id-less records each counted, comma-string tags split into whole
-            # tags, record_type falling back to type.
+            # Same reading as the wiring_obligation_list tool (pinned by
+            # mcp/tests/test_wiring_obligation_parity.py): access rows and
+            # non-dict rows skipped, id-less records each counted, comma-string
+            # tags split into whole tags, record_type falling back to type.
             tags = rec.get("tags") or []
             if isinstance(tags, str):
                 tags = [t.strip() for t in tags.split(",")]

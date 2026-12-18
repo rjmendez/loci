@@ -5,6 +5,8 @@ import sys
 import tempfile
 from pathlib import Path
 
+import pytest
+
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
 import server  # noqa: E402
@@ -171,7 +173,8 @@ def _write_rows(inv_dir, rows):
 
 def test_list_skips_access_rows_that_reuse_the_obligation_id(tmp_path, monkeypatch):
     """A legacy access row appended after the obligation reuses its id; reading
-    newest-first it must not shadow the open obligation (the hook's rule)."""
+    newest-first it must not shadow the open obligation. _read_jsonl drops
+    findings.jsonl access rows before the list tool sees them."""
     monkeypatch.setattr(server, "MEMORY_DIR", tmp_path)
     inv_id = "wiring-list-access"
     server.investigation_start(investigation_id=inv_id, title="access rows")
@@ -217,3 +220,16 @@ def test_list_still_lets_a_resolution_shadow_its_obligation(tmp_path, monkeypatc
     listed = _json(server.wiring_obligation_list(investigation_id=inv_id))
     assert listed["unresolved_count"] == 1
     assert [o["id"] for o in listed["obligations"]] == [b["finding_id"]]
+
+
+@pytest.mark.parametrize("row", [[1, 2], 3, "text", None])
+def test_list_skips_a_non_dict_row(tmp_path, monkeypatch, row):
+    monkeypatch.setattr(server, "MEMORY_DIR", tmp_path)
+    inv_id = "wiring-list-nondict"
+    server.investigation_start(investigation_id=inv_id, title="non-dict")
+    declared = _json(server.wiring_obligation_declare(
+        investigation_id=inv_id, class_name="Pub", method_name="send", expected_effect="x"))
+    _write_rows(tmp_path / inv_id, [row])
+    listed = _json(server.wiring_obligation_list(investigation_id=inv_id))
+    assert listed["unresolved_count"] == 1
+    assert [o["id"] for o in listed["obligations"]] == [declared["finding_id"]]
