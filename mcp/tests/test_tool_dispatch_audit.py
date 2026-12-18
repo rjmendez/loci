@@ -856,3 +856,37 @@ def test_a_pwd_after_a_shell_semicolon_errs_toward_hiding():
 def test_a_pwd_after_a_shell_newline_is_kept():
     """Twin: the same command split by a newline instead of ';' keeps the working directory."""
     assert tool_audit.scrub("echo hi\nPWD=/x") == "echo hi\nPWD=/x"
+
+
+# ---- delta review of #576: a '"' inside an unquoted value, an unterminated brace inside a JSON string ----------------
+
+@pytest.mark.parametrize("secret,expected", [
+    ('password=hun"ter2', "password=<redacted>"),
+    ('pwd=ab"cd', "pwd=<redacted>"),
+    ('token=abc"def', "token=<redacted>"),
+    ('Server=a;Pwd={a"b};Uid=x', "Server=a;Pwd=<redacted>;Uid=x"),
+])
+def test_a_quote_inside_an_unquoted_or_braced_value_is_part_of_the_secret(secret, expected):
+    """A '"' that does not end the token is a character of the secret; stopping there leaks the rest."""
+    assert tool_audit.scrub(secret) == expected
+
+
+@pytest.mark.parametrize("secret,expected", [
+    ('{"c": "a;pwd=hunter2"}', '{"c": "a;pwd=<redacted>"}'),
+    ('{"cfg": "Server=a; Pwd=/x"}', '{"cfg": "Server=a; Pwd=<redacted>"}'),
+    ('{"c": "a;pwd=ab\\"cd"}', '{"c": "a;pwd=<redacted>"}'),
+])
+def test_a_quote_that_ends_the_token_closes_the_json_string(secret, expected):
+    """Twin: a '"' followed by } , ; or whitespace closes the JSON string and is kept."""
+    assert tool_audit.scrub(secret) == expected
+
+
+def test_an_unterminated_brace_does_not_run_past_the_closing_json_quote():
+    assert (tool_audit.scrub('{"a": "pwd={x", "b": "public"}')
+            == '{"a": "pwd=<redacted>", "b": "public"}')
+
+
+def test_a_terminated_brace_inside_a_json_string_is_redacted_whole():
+    """Twin: a closed braced value inside a JSON string is taken whole and the string keeps its quotes."""
+    assert (tool_audit.scrub('{"a": "pwd={x;y}", "b": "public"}')
+            == '{"a": "pwd=<redacted>", "b": "public"}')
