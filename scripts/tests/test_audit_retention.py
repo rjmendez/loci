@@ -266,3 +266,19 @@ def test_findings_locked_mid_pass_stops_the_remaining_rewrites(store, fast_lock,
     assert {k: report[k] for k in ("status", "applied", "files_rewritten", "unreadable_findings")} == {
         "status": "aborted", "applied": False, "files_rewritten": 1,
         "unreadable_findings": [str(mem / "inv-a" / "findings.jsonl")]}
+
+
+def test_expiry_reads_the_iso_ts_when_created_at_ts_is_missing(store):
+    """Rows with only an ISO ``ts`` (older writers): a 20-day-old dispatch row is dropped, a 3-day-old one kept."""
+    from datetime import datetime, timezone
+    mem, g, s = store
+
+    def iso(age_days):
+        return datetime.fromtimestamp(NOW - age_days * DAY, tz=timezone.utc).isoformat()
+
+    _write(g, [{"receipt_id": "ts-old", "source": "tool_dispatch", "ts": iso(20)},
+               {"receipt_id": "ts-new", "source": "tool_dispatch", "ts": iso(3)},
+               {"receipt_id": "ts-naive", "source": "tool_dispatch", "ts": iso(20).replace("+00:00", "")}])
+    report = _run(mem, apply=True)
+    assert _ids(g) == ["ts-new"]
+    assert report["dropped_dispatch"] == 3      # ts-old, ts-naive, and s-old in the investigation log

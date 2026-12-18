@@ -515,3 +515,95 @@ def test_more_secret_shapes_are_scrubbed(secret, expected):
 ])
 def test_plain_twins_of_the_new_secret_shapes_are_not_scrubbed(text):
     assert tool_audit.scrub(text) == text
+
+
+# ---- re-review (#567): the memcheck PostToolUse hook row is not evidence ------------------------------------------
+
+def _hook_row(mem_root, monkeypatch, inv, tool, content):
+    """What the memcheck PostToolUse hook writes for a Loci tool call, through the real hook."""
+    import memcheck.cli as memcheck_cli
+
+    monkeypatch.setenv("LOCI_MEMORY_DIR", str(mem_root))
+    record = memcheck_cli.process_code({
+        "hook_event_name": "PostToolUse",
+        "tool_name": tool,
+        "tool_input": {"investigation_id": inv, "text": content},
+        "tool_response": {"content": content, "error": ""},
+    }, None, repo_root=str(mem_root))
+    assert record["loci_audit_logged"] is True
+    [row] = _read(mem_root / inv / "audit.jsonl")[-1:]
+    return row
+
+
+def test_memcheck_hook_row_does_not_let_a_stored_claim_support_itself(mem, inv, monkeypatch):
+    """Reproduced end to end: investigation_store of a low-confidence claim, then the hook's mirror row of that
+    call, then pre_answer_check(min_confidence=high). The hook row repeats the claim; it must not support it."""
+    _dispatch("investigation_store", {"investigation_id": inv, "finding_type": "inferred", "text": CLAIM,
+                                      "source": "guess", "confidence": "low"})
+    row = _hook_row(mem, monkeypatch, inv, "mcp__loci__investigation_store", CLAIM)
+    assert (row["source"], "receipt_id" in row) == ("memcheck_hook", False)
+    result, _ = _check(inv, CLAIM)
+    assert (result["supported"], result["support_refs"]) == (False, [])
+
+
+def test_legacy_hand_row_is_the_supporting_twin_of_the_hook_row(mem, inv, monkeypatch):
+    """Same claim, same reader: a legacy hand audit_log row (no source, but a receipt_id) still supports it."""
+    _dispatch("investigation_store", {"investigation_id": inv, "finding_type": "inferred", "text": CLAIM,
+                                      "source": "guess", "confidence": "low"})
+    (mem / inv / "audit.jsonl").write_text(json.dumps({
+        "ts": datetime.now(timezone.utc).isoformat(), "receipt_id": "rcpt-20261218-bbbbbbbbbbbb",
+        "tool": "crontab-l", "investigation_id": inv, "inputs": "{}", "output": CLAIM}) + "\n", encoding="utf-8")
+    result, _ = _check(inv, CLAIM)
+    assert result["supported"] is True
+    assert {r["source"] for r in result["support_refs"]} == {"crontab-l"}
+
+
+@pytest.mark.parametrize("entry,expected", [
+    ({"tool": "mcp__loci__investigation_store", "investigation_id": "i", "output": "x"}, False),   # hook, old shape
+    ({"tool": "mcp__loci__investigation_store", "source": "memcheck_hook", "output": "x"}, False),
+    ({"tool": "nmap", "source": "memcheck_hook", "receipt_id": "r", "output": "x"}, False),
+    ({"tool": "nmap", "receipt_id": "rcpt-20261001-aaaaaaaaaaaa", "output": "x"}, True),            # legacy hand
+    ({"tool": "nmap", "receipt_id": "  ", "output": "x"}, False),
+])
+def test_source_less_rows_need_a_receipt_id(entry, expected):
+    assert tool_audit.is_evidence_receipt(entry) is expected
+
+
+# ---- re-review (#567): secret names in camelCase / glued, more token shapes, no *_key over-redaction --------------
+
+@pytest.mark.parametrize("secret,expected", [
+    ("authToken=abcd1234efgh", "authToken=<redacted>"),
+    ("PGPASSWORD=hunter2hunter2", "PGPASSWORD=<redacted>"),
+    ("accessToken: abcd1234efgh", "accessToken=<redacted>"),
+    ("clientSecret=abcd1234efgh", "clientSecret=<redacted>"),
+    ('{"accessToken": "abcd1234efgh"}', '{"accessToken": "<redacted>"}'),
+    ('{"clientSecret": "abcd1234efgh"}', '{"clientSecret": "<redacted>"}'),
+    ('{"refreshToken": "abcd1234efgh"}', '{"refreshToken": "<redacted>"}'),
+    ("passphrase: correct-horse", "passphrase=<redacted>"),
+    ("Cookie: sid=abcd1234efgh", "Cookie: <redacted>"),
+    ("glpat-AbCdEfGhIjKlMnOpQrSt", "<redacted>"),
+    ("AIzaSyAbCdEfGhIjKlMnOpQrStUvWxYz0123456", "<redacted>"),
+    ("npm_AbCdEfGhIjKlMnOpQrStUvWxYz0123456789", "<redacted>"),
+    ('{"api_key": "abcd1234efgh"}', '{"api_key": "<redacted>"}'),
+    ("AWS_SECRET_ACCESS_KEY=abcd1234efgh", "AWS_SECRET_ACCESS_KEY=<redacted>"),
+    ("signing_key: abcd1234efgh", "signing_key=<redacted>"),
+    ('{"private_key": "abcd1234efgh"}', '{"private_key": "<redacted>"}'),
+])
+def test_camelcase_and_glued_secret_names_are_scrubbed(secret, expected):
+    assert tool_audit.scrub(f"see {secret} here") == f"see {expected} here"
+
+
+@pytest.mark.parametrize("text", [
+    "monkey: banana",
+    '{"max_tokens": 320, "token_count": 12}',
+    "max_tokens=320 token_count=12",
+    "hotkey: ctrl+k; keyboard: qwerty",
+    "secret_scan: passed",
+    "receipt rcpt-20261218-aaaaaaaaaaaa cited",
+    "https://github.com/rjmendez/loci.git and git@github.com:rjmendez/loci.git",
+    '{"primary_key": "id", "sort_key": "ts", "cache_key": "abc", "partition_key": "p1"}',
+    "idempotency_key=req-42 public_key: ssh-ed25519",
+    "AIza is a prefix; npm_install; glpat- is short",
+])
+def test_plain_twins_of_glued_names_and_key_fields_are_not_scrubbed(text):
+    assert tool_audit.scrub(text) == text

@@ -72,17 +72,23 @@ QUEUE_MAX = 1000
 _QUERY_KEYS = ("query", "question", "claim", "claims", "text", "prompt", "content", "title")
 _SECRET_KEY_RE = re.compile(
     r"(?i)(secret|token|passw|api[_-]?key|credential|authorization|bearer|private[_-]?key|cookie|session[_-]?key)")
-# Secret-named keys in "key: value" / "key=value" / JSON text. The name is anchored: a whole word that is one of the
-# secret words, optionally after prefix segments joined by _ or - (OPENAI_API_KEY, client_secret, db-password), or
-# any name ending in a _key / -key segment. "monkey: banana" and "primary key: id" are not secrets.
-_SECRET_NAME = (r"(?:(?:[a-z0-9]+[_-])*(?:token|secret|passw(?:or)?d|pwd|api[_-]?key)"
-                r"|(?:[a-z0-9]+[_-])+key)")
+# Secret-named keys in "key: value" / "key=value" / JSON text, case-insensitive. Anchored on the right: the name ends
+# in a secret word, glued or camelCase on the left (authToken, PGPASSWORD, clientSecret, OPENAI_API_KEY), and the
+# separator follows at once, so max_tokens / token_count / secret_scan are not names. A *_key name counts only for
+# the credential kinds (api, access, secret, private, signing, ...): primary_key, sort_key, cache_key, public_key,
+# idempotency_key and monkey/hotkey are not secrets.
+_SECRET_NAME = (r"(?:[a-z0-9_-]*(?:token|secret|passw(?:or)?d|passphrase)"
+                r"|[a-z0-9_-]*(?:api|access|secret|private|signing|client|auth|encryption|master|session)[_-]?key)")
 _SECRET_PAIR_RE = re.compile(
     r"(?i)(?P<q>[\"']?)\b(?P<name>" + _SECRET_NAME + r")(?P=q)(?P<sep>\s*[=:]\s*)"
     r"(?P<value>\"(?:[^\"\\]|\\.)*\"|'[^']*'|[^\s,;}]+)")
 _AUTH_HEADER_RE = re.compile(
-    r"(?i)(?P<q>[\"']?)\b(?P<name>authorization)(?P=q)(?P<sep>\s*[=:]\s*)"
+    r"(?i)(?P<q>[\"']?)\b(?P<name>(?:proxy-)?authorization)(?P=q)(?P<sep>\s*[=:]\s*)"
     r"(?P<value>\"[^\"]*\"|'[^']*'|(?:basic|bearer|digest|token|negotiate)\s+[^\s,;}\"']+|[^\s,;}\"']+)")
+# Cookie / Set-Cookie headers: every name=value pair of the header goes.
+_COOKIE_HEADER_RE = re.compile(
+    r"(?i)(?P<q>[\"']?)\b(?P<name>(?:set-)?cookie)(?P=q)(?P<sep>\s*[=:]\s*)"
+    r"(?P<value>\"[^\"]*\"|'[^']*'|[^\s;,=]+=[^\s;,]*(?:;\s*[^\s;,=]+=[^\s;,]*)*)")
 _SECRET_VALUE_RES = (
     re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|\Z)", re.S),
     re.compile(r"\bBearer\s+[A-Za-z0-9._~+/=-]{8,}"),
@@ -92,6 +98,9 @@ _SECRET_VALUE_RES = (
     re.compile(r"\bgh[pousr]_[A-Za-z0-9]{20,}"),
     re.compile(r"\bhf_[A-Za-z0-9]{30,}"),                       # Hugging Face token
     re.compile(r"\bxox[abposr]-[A-Za-z0-9-]{10,}"),             # Slack token
+    re.compile(r"\bglpat-[A-Za-z0-9_-]{20,}"),                  # GitLab personal access token
+    re.compile(r"\bAIza[0-9A-Za-z_-]{30,}"),                    # Google API key
+    re.compile(r"\bnpm_[A-Za-z0-9]{30,}"),                      # npm token
 )
 # user:password@ in a URL: the scheme and host stay, the credentials go.
 _URL_USERINFO_RE = re.compile(r"(?i)\b([a-z][a-z0-9+.-]*://)[^\s/@:]+:[^\s/@]+@")
@@ -122,6 +131,7 @@ def scrub(text: str) -> str:
     text = _SECRET_VALUE_RES[0].sub(REDACTED, text)
     text = _URL_USERINFO_RE.sub(lambda m: f"{m.group(1)}{REDACTED}@", text)
     text = _AUTH_HEADER_RE.sub(_auth_repl, text)
+    text = _COOKIE_HEADER_RE.sub(_auth_repl, text)
     for rx in _SECRET_VALUE_RES[1:]:
         text = rx.sub(REDACTED, text)
     return _SECRET_PAIR_RE.sub(_pair_repl, text)
@@ -200,17 +210,23 @@ def _status(result_text: str, exc: Optional[BaseException]) -> tuple[str, Option
 def is_evidence_receipt(entry: Any) -> bool:
     """Whether an audit entry may stand as evidence for a claim. An allowlist by source:
 
-    * a hand-written audit_log receipt (source HAND_SOURCE, or no source at all: rows written before the tag
-      existed, and the memcheck hook's rows) -- yes;
+    * a hand-written audit_log receipt (source HAND_SOURCE, or no source but a receipt_id: rows audit_log wrote
+      before the tag existed) -- yes;
     * a dispatch receipt -- only for an EVIDENCE_TOOLS tool whose run succeeded;
     * anything else -- no. That includes memory_route's route_trace_sampler rows (Loci's own routing decision) and
-      any other internal writer: a new source is not evidence until it is added here.
+      the memcheck hook's mirror rows (source memcheck_hook, or source-less without a receipt_id), and any other
+      internal writer: a new source is not evidence until it is added here.
     """
     if not isinstance(entry, dict):
         return False
     source = entry.get("source")
-    if source is None or source == HAND_SOURCE:
+    if source == HAND_SOURCE:
         return True
+    if source is None:
+        # A legacy hand row: audit_log always gave it a receipt_id. The memcheck hook's rows (before it stamped
+        # memcheck_hook) have none, and mirror every Loci call -- investigation_store included -- so they are not.
+        rid = entry.get("receipt_id")
+        return isinstance(rid, str) and bool(rid.strip())
     if source == SOURCE:
         return entry.get("tool") in EVIDENCE_TOOLS and entry.get("status") == "ok"
     return False
