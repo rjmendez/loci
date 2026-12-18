@@ -185,3 +185,42 @@ def test_scores_come_back_as_plain_floats_in_document_order():
     out = predict([("q", "a"), ("q", "b")])
     assert out == [3.0, 0.5]
     assert [type(s) for s in out] == [float, float]
+
+
+def _fake_stack(monkeypatch, events):
+    """Recording stand-ins for torch and sentence_transformers.CrossEncoder in sys.modules."""
+    import types
+
+    class _Net:
+        def half(self):
+            events.append(("half",))
+            return self
+
+    class CrossEncoder:
+        def __init__(self, name, device, max_length):
+            events.append(("load", name, device, max_length))
+            self.model = _Net()
+
+        def predict(self, pairs):
+            events.append(("predict", len(pairs)))
+            return [0.5] * len(pairs)
+
+    torch = types.SimpleNamespace(cuda=types.SimpleNamespace(empty_cache=lambda: events.append(("empty_cache",))))
+    monkeypatch.setitem(sys.modules, "torch", torch)
+    monkeypatch.setitem(sys.modules, "sentence_transformers", types.SimpleNamespace(CrossEncoder=CrossEncoder))
+
+
+def test_cuda_load_caps_length_halves_the_model_and_empties_the_cache_after_scoring(monkeypatch):
+    events = []
+    _fake_stack(monkeypatch, events)
+    predict = rerank_server.load_predict("bge-test", "cuda:1")
+    assert predict([("q", "a")]) == [0.5]
+    assert events == [("load", "bge-test", "cuda:1", 512), ("half",), ("predict", 1), ("empty_cache",)]
+
+
+def test_cpu_load_caps_length_but_keeps_fp32_and_never_touches_the_cuda_cache(monkeypatch):
+    events = []
+    _fake_stack(monkeypatch, events)
+    predict = rerank_server.load_predict("bge-test", "cpu")
+    assert predict([("q", "a"), ("q", "b")]) == [0.5, 0.5]
+    assert events == [("load", "bge-test", "cpu", 512), ("predict", 2)]
