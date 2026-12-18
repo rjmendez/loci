@@ -837,3 +837,106 @@ class TestF3StrayFilesAreSkipped:
         assert (code, summary["status"]) == (0, "no_data")
         assert [(r["policy_id"], r["action"], r["reason"]) for r in summary["results"]] == \
             [("pol-quiet", "keep", "insufficient_data: 0 steps < 5 needed to demote")]
+
+
+class TestF4ReadsRetryTheRenameWindow:
+    """On Windows, opening a file while another process renames over it fails with PermissionError for a moment."""
+
+    def _flaky(self, monkeypatch, failures):
+        calls = []
+        real = policy_mod._OPEN
+
+        def opener(path, *a, **k):
+            calls.append(Path(path).name)
+            if len(calls) <= failures:
+                raise PermissionError(13, "Permission denied")
+            return real(path, *a, **k)
+        monkeypatch.setattr(policy_mod, "_OPEN", opener)
+        monkeypatch.setattr(policy_mod, "_RETRY_SLEEP_S", 0.0)
+        return calls
+
+    def test_a_load_during_a_rename_retries_and_succeeds(self, home, monkeypatch):
+        _policy(home, "pol-o", tier=PolicyTier.NANO)
+        policy_mod._POLICY_CACHE.invalidate("pol-o")
+        calls = self._flaky(monkeypatch, 2)
+        assert PolicyBackend(home / "policies").load("pol-o").tier is PolicyTier.NANO
+        assert calls == ["pol-o.json"] * 3
+
+    def test_a_file_that_stays_locked_is_reported(self, home, monkeypatch):
+        _policy(home, "pol-o")
+        policy_mod._POLICY_CACHE.invalidate("pol-o")
+        calls = self._flaky(monkeypatch, 10 ** 6)
+        with pytest.raises(PermissionError, match="Permission denied"):
+            PolicyBackend(home / "policies").load("pol-o")
+        assert len(calls) == policy_mod._REPLACE_RETRIES
+
+    def test_the_version_check_retries_too(self, home, monkeypatch):
+        pol = _policy(home, "pol-o")
+        newer = Policy.from_dict(pol.to_dict())
+        newer.metadata.version = 2
+        PolicyBackend(home / "policies").store(newer)
+        self._flaky(monkeypatch, 1)
+        with pytest.raises(PolicyConflictError, match=r"pol-o is at version 2, expected 1"):
+            PolicyBackend(home / "policies").store(pol, expected_version=1)
+
+    def test_an_unreadable_version_refuses_the_store(self, home, monkeypatch):
+        pol = _policy(home, "pol-o")
+        newer = Policy.from_dict(pol.to_dict())
+        newer.metadata.version = 2
+        PolicyBackend(home / "policies").store(newer)
+        self._flaky(monkeypatch, 10 ** 6)
+        with pytest.raises(PermissionError, match="Permission denied"):
+            PolicyBackend(home / "policies").store(pol, expected_version=1)
+        assert json.loads((home / "policies" / "pol-o.json").read_text())["metadata"]["version"] == 2
+
+    def test_a_load_that_sees_the_file_missing_mid_rename_retries(self, home, monkeypatch):
+        # observed on this PC: 806 of 7007 reads during 300 renames got FileNotFoundError
+        _policy(home, "pol-o", tier=PolicyTier.NANO)
+        policy_mod._POLICY_CACHE.invalidate("pol-o")
+        calls = []
+        real = policy_mod._OPEN
+
+        def opener(path, *a, **k):
+            calls.append(Path(path).name)
+            if len(calls) <= 2:
+                raise FileNotFoundError(2, "No such file or directory")
+            return real(path, *a, **k)
+        monkeypatch.setattr(policy_mod, "_OPEN", opener)
+        monkeypatch.setattr(policy_mod, "_RETRY_SLEEP_S", 0.0)
+        assert PolicyBackend(home / "policies").load("pol-o").tier is PolicyTier.NANO
+        assert calls == ["pol-o.json"] * 3
+
+    def test_a_policy_that_does_not_exist_is_none_after_the_retries(self, home, monkeypatch):
+        stats = []
+        real = policy_mod._STAT
+
+        def stat(path):
+            stats.append(Path(path).name)
+            return real(path)
+        monkeypatch.setattr(policy_mod, "_STAT", stat)
+        monkeypatch.setattr(policy_mod, "_RETRY_SLEEP_S", 0.0)
+        assert PolicyBackend(home / "policies").load("no-such") is None
+        assert stats == ["no-such.json"] * policy_mod._REPLACE_RETRIES
+
+    def test_the_version_check_retries_a_missing_file(self, home, monkeypatch):
+        pol = _policy(home, "pol-o")
+        newer = Policy.from_dict(pol.to_dict())
+        newer.metadata.version = 2
+        PolicyBackend(home / "policies").store(newer)
+        calls = []
+        real = policy_mod._OPEN
+
+        def opener(path, *a, **k):
+            calls.append(1)
+            if len(calls) == 1:
+                raise FileNotFoundError(2, "No such file or directory")
+            return real(path, *a, **k)
+        monkeypatch.setattr(policy_mod, "_OPEN", opener)
+        monkeypatch.setattr(policy_mod, "_RETRY_SLEEP_S", 0.0)
+        with pytest.raises(PolicyConflictError, match=r"pol-o is at version 2, expected 1"):
+            PolicyBackend(home / "policies").store(pol, expected_version=1)
+
+    def test_a_new_policy_stores_with_an_expected_version(self, home, monkeypatch):
+        monkeypatch.setattr(policy_mod, "_RETRY_SLEEP_S", 0.0)
+        PolicyBackend(home / "policies").store(Policy(policy_id="pol-new", title="t"), expected_version=1)
+        assert PolicyBackend(home / "policies").load("pol-new").metadata.version == 1

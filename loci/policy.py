@@ -727,7 +727,22 @@ class PolicyConflictError(RuntimeError):
 
 
 _REPLACE = os.replace          # indirection so a test can observe the moment of the rename
-_REPLACE_RETRIES = 20          # Windows: a reader holding the file open makes the rename fail with PermissionError
+_OPEN = open                   # indirection so a test can make a read hit the rename window
+_STAT = os.stat
+_REPLACE_RETRIES = 20          # Windows: a reader holding the file open makes the rename fail with PermissionError,
+_RETRY_SLEEP_S = 0.01          # and a read during another process's rename fails the same way, for a moment
+
+
+def _read_json(path: Path) -> Any:
+    """``json.load`` of *path*, retrying a PermissionError (the rename window) up to _REPLACE_RETRIES times."""
+    for attempt in range(_REPLACE_RETRIES):
+        try:
+            with _OPEN(path, "r", encoding="utf-8") as f:
+                return json.load(f)
+        except PermissionError:
+            if attempt == _REPLACE_RETRIES - 1:
+                raise
+            time.sleep(_RETRY_SLEEP_S)
 
 
 def _write_atomic(path: Path, data: bytes) -> None:
@@ -746,7 +761,7 @@ def _write_atomic(path: Path, data: bytes) -> None:
             except PermissionError:
                 if attempt == _REPLACE_RETRIES - 1:
                     raise
-                time.sleep(0.01)
+                time.sleep(_RETRY_SLEEP_S)
     except BaseException:
         try:
             os.unlink(tmp)
@@ -819,10 +834,17 @@ class PolicyBackend:
     @staticmethod
     def _stored_version(policy_file: Path) -> Optional[int]:
         """The version in the file now (read fresh, not from the cache); None when there is no readable file."""
+        for attempt in range(_REPLACE_RETRIES):          # "missing" may be another process's rename window
+            try:
+                data = _read_json(policy_file)
+                break
+            except FileNotFoundError:
+                if attempt == _REPLACE_RETRIES - 1:
+                    return None
+                time.sleep(_RETRY_SLEEP_S)
         try:
-            with open(policy_file, "r", encoding="utf-8") as f:
-                return int(json.load(f).get("metadata", {}).get("version", 1))
-        except (OSError, ValueError, AttributeError, TypeError):
+            return int(data.get("metadata", {}).get("version", 1))
+        except (ValueError, AttributeError, TypeError):
             return None
 
     def load(self, policy_id: str) -> Optional[Policy]:
@@ -834,20 +856,24 @@ class PolicyBackend:
         Uses mtime-keyed cache to avoid redundant file reads.
         """
         policy_file = self._policy_file(policy_id)
-        if not policy_file.exists():
-            return None
-        try:
-            mtime = policy_file.stat().st_mtime
-        except OSError:
-            return None
-        cached = _POLICY_CACHE.get(policy_id, mtime)
-        if cached is not None:
-            return cached
-        with open(policy_file, "r", encoding="utf-8") as f:
-            data = json.load(f)
-        policy = Policy.from_dict(data)
-        _POLICY_CACHE.set(policy_id, policy, mtime)
-        return policy
+        # On Windows a read during another process's rename-over can see the file missing for a moment (observed:
+        # FileNotFoundError on ~1 in 9 reads during back-to-back stores), so "missing" is retried before it is
+        # believed: an unknown policy costs _REPLACE_RETRIES stats.
+        for attempt in range(_REPLACE_RETRIES):
+            try:
+                mtime = _STAT(policy_file).st_mtime
+                cached = _POLICY_CACHE.get(policy_id, mtime)
+                if cached is not None:
+                    return cached
+                policy = Policy.from_dict(_read_json(policy_file))
+            except FileNotFoundError:
+                if attempt == _REPLACE_RETRIES - 1:
+                    return None
+                time.sleep(_RETRY_SLEEP_S)
+                continue
+            _POLICY_CACHE.set(policy_id, policy, mtime)
+            return policy
+        return None
     
     def list_policies(self, labels: Optional[List[str]] = None, region: Optional[str] = None) -> List[Policy]:
         """
@@ -867,8 +893,7 @@ class PolicyBackend:
             if cached is not None:
                 policy = cached
             else:
-                with open(policy_file, "r", encoding="utf-8") as f:
-                    policy = Policy.from_dict(json.load(f))
+                policy = Policy.from_dict(_read_json(policy_file))
                 _POLICY_CACHE.set(policy_id, policy, mtime)
             
             # Apply filters
