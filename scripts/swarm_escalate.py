@@ -129,13 +129,14 @@ def default_synthesize_model() -> str:
 # once (mcp/llm_tools.py _SWARM_MODULE), so a value fixed at import never saw a backends.toml edit, and a pool that
 # was unreachable at the first call pinned the literal fallback until a restart. The _DEFAULT_* / _TIER_* names are
 # the import-time snapshot, kept for the CLI's --help text and for callers that read them.
-_DEFAULT_CHEAP_MODEL = default_cheap_model()
+_IMPORT_MODELS = SwarmModels()          # one pick per role for the whole snapshot
+_DEFAULT_CHEAP_MODEL = _IMPORT_MODELS.cheap()
 # Existing/default code path (no opt-in tier flags set). Resolved env
 # LOCI_SWARM_{ESCALATE,SYNTHESIZE}_MODEL -> [ollama].swarm_{escalate,synthesize}_model
 # -> [ollama].verify_model / gen_model -> a one-GPU fallback. These used to be a literal
 # qwen3.8:latest (17.7 GB), which splits across two GPUs and times out loading.
-_DEFAULT_ESCALATE_MODEL = default_escalate_model()
-_DEFAULT_SYNTHESIZE_MODEL = default_synthesize_model()
+_DEFAULT_ESCALATE_MODEL = _IMPORT_MODELS.default_escalate()
+_DEFAULT_SYNTHESIZE_MODEL = _IMPORT_MODELS.default_synthesize()
 _DEFAULT_DECOMPOSE_MODEL = os.environ.get("LOCI_SWARM_DECOMPOSE_MODEL", "")
 _DEFAULT_STIGMERGIC_CONSENSUS = os.environ.get("LOCI_SWARM_STIGMERGIC_CONSENSUS", "").strip().lower() in {"1", "true", "yes", "on"}
 # Opt-in tier: chosen from a live 12-model / 4-task (code, math, JSON, security) benchmark
@@ -164,7 +165,7 @@ def tier_synthesize_model() -> str:
     return tier_escalate_model()
 
 
-_TIER_ESCALATE_MODEL = tier_escalate_model()
+_TIER_ESCALATE_MODEL = _IMPORT_MODELS.tier()
 _TIER_SYNTHESIZE_MODEL = _TIER_ESCALATE_MODEL
 _TIER_DECOMPOSE_MAX_TOKENS = 2200
 _TIER_SYNTHESIZE_MAX_TOKENS = 2200

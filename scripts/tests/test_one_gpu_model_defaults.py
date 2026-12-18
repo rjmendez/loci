@@ -510,3 +510,24 @@ def test_deep_think_ideate_default_follows_a_backends_edit(live_pool, monkeypatc
     _edit_config(_EDITED_POOL)
     assert deep._resolve_models(deep.parse_args(["topic"])).ideate_models == [
         "llama3.1-agent:latest", "Qwen/Qwen3-4B-Instruct-2507:latest"]
+
+
+def test_deep_think_tier_is_the_pool_redteam_pick_not_the_redteam_override(picks, monkeypatch):
+    """--redteam-model sets the red-team critic only; the safety_check tier still comes from the pool's redteam pick."""
+    monkeypatch.delenv("LOCI_LOCAL_DEEP_THINK_SAFETY_CHECK", raising=False)
+    _, deep, counts = picks
+    c = deep._resolve_models(deep.parse_args(["topic", "--redteam-model", "custom:1b", "--safety-check"]))
+    assert (c.verify_model, c.synthesize_model, c.self_reflect_model, c.redteam_model) == (
+        "gemma4-12b-heretic:Q4_K_M", "gemma4-12b-heretic:Q4_K_M", "gemma4-12b-heretic:Q4_K_M", "custom:1b")
+    assert counts == {"verify": 1, "gen": 1, "redteam": 1}
+
+
+def test_swarm_import_snapshot_picks_each_role_once(picks):
+    """Loading the module resolves its _DEFAULT_*/_TIER_* snapshot through one SwarmModels."""
+    _, _, counts = picks
+    swarm = importlib.reload(importlib.import_module("swarm_escalate"))
+    assert (swarm._DEFAULT_CHEAP_MODEL, swarm._DEFAULT_ESCALATE_MODEL, swarm._DEFAULT_SYNTHESIZE_MODEL,
+            swarm._TIER_ESCALATE_MODEL, swarm._TIER_SYNTHESIZE_MODEL) == (
+        "gemma4-e4b-hermes:16k", "gemma4-e4b-hermes:16k", "gemma4-e4b-hermes:16k",
+        "gemma4-12b-heretic:Q4_K_M", "gemma4-12b-heretic:Q4_K_M")
+    assert counts == {"gen": 1, "verify": 1, "redteam": 1}

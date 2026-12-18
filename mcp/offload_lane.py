@@ -108,18 +108,23 @@ def available(name: str, lane: dict) -> bool:
     """True when ``<command> health`` exits 0 within the lane's health timeout.
 
     Both outcomes are cached for ``cache_ttl_s`` (stamped after the probe), and concurrent
-    callers share one in-flight probe.
+    callers share one in-flight probe. A mark made while the probe ran wins over its result.
     """
     with _lock_for(name):
         hit = _CACHE.get(name)
         if hit is not None and _clock() - hit[0] < float(lane["cache_ttl_s"]):
             return hit[1]
+        t0 = _clock()
         try:
             rc, _out = _run(list(lane["command"]) + ["health"], None,
                             float(lane["health_timeout_s"]), child_env(lane))
             ok = rc == 0
         except Exception:
             ok = False
+        # A mark_up/mark_down made while the probe ran (stamped at or after t0) is newer than the probe's answer.
+        newer = _CACHE.get(name)
+        if newer is not None and newer[0] >= t0:
+            return newer[1]
         _CACHE[name] = (_clock(), ok)
         return ok
 

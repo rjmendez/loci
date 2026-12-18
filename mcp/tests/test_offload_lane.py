@@ -786,3 +786,57 @@ def test_mark_down_does_not_wait_for_an_in_flight_probe(env):
         probing.release()
     assert offload_lane.available("copilot", lane) is False
     assert runner.healths() == []
+
+
+def _blocked_probe(monkeypatch, rc):
+    """A health probe that starts, waits until released, then exits ``rc``; ask calls are unused here."""
+    import threading
+
+    started, release = threading.Event(), threading.Event()
+
+    def run(cmd, input, timeout, env):
+        started.set()
+        release.wait(5.0)
+        return rc, ""
+
+    monkeypatch.setattr(offload_lane, "_run", run)
+    return started, release
+
+
+@pytest.mark.parametrize("mark, probe_rc, expected", [
+    ("up", 1, True),      # a reply arrived while a probe that will fail was in flight
+    ("down", 0, False),   # twin: a timeout arrived while a probe that will pass was in flight
+])
+def test_a_mark_made_during_a_probe_wins_over_the_probe(env, monkeypatch, mark, probe_rc, expected):
+    """The probe started before the mark, so its result is older news: it must not overwrite the mark."""
+    import threading
+
+    lane = backends.offload_lane("copilot")
+    started, release = _blocked_probe(monkeypatch, probe_rc)
+    out = {}
+    t = threading.Thread(target=lambda: out.update(ok=offload_lane.available("copilot", lane)))
+    t.start()
+    assert started.wait(5.0)
+    (offload_lane.mark_up if mark == "up" else offload_lane.mark_down)("copilot")
+    release.set()
+    t.join(5.0)
+    assert out["ok"] is expected
+    assert offload_lane._CACHE["copilot"][1] is expected
+    assert offload_lane.available("copilot", lane) is expected
+
+
+@pytest.mark.parametrize("probe_rc, expected", [(1, False), (0, True)])
+def test_a_probe_with_no_mark_during_it_is_stored(env, monkeypatch, probe_rc, expected):
+    """Twin: same blocked probe, nobody marks the lane meanwhile -> the probe's own result is cached."""
+    import threading
+
+    lane = backends.offload_lane("copilot")
+    started, release = _blocked_probe(monkeypatch, probe_rc)
+    out = {}
+    t = threading.Thread(target=lambda: out.update(ok=offload_lane.available("copilot", lane)))
+    t.start()
+    assert started.wait(5.0)
+    release.set()
+    t.join(5.0)
+    assert out["ok"] is expected
+    assert offload_lane._CACHE["copilot"][1] is expected
