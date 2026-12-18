@@ -71,7 +71,9 @@ MAX_OUTPUT_PREVIEW_CHARS = 200
 QUEUE_MAX = 1000
 _QUERY_KEYS = ("query", "question", "claim", "claims", "text", "prompt", "content", "title")
 _SECRET_KEY_RE = re.compile(
-    r"(?i)(secret|token|passw|api[_-]?key|credential|authorization|bearer|private[_-]?key|cookie|session[_-]?key)")
+    r"(?i)(secret|token|passw|(?:^|[_-])pwd$|api[_-]?key|credential|authorization|bearer|private[_-]?key|cookie"
+    r"|session[_-]?key)")
+# A pwd key counts as in _SECRET_NAME: the exact name or after a _ / - segment (db_pwd, MYSQL_PWD), never OLDPWD.
 # Secret-named keys in "key: value" / "key=value" / JSON text, case-insensitive. Anchored on the right: the name ends
 # in a secret word, glued or camelCase on the left (authToken, PGPASSWORD, clientSecret, OPENAI_API_KEY), and the
 # separator follows at once, so max_tokens / token_count / secret_scan are not names. A *_key name counts only for
@@ -79,13 +81,31 @@ _SECRET_KEY_RE = re.compile(
 # idempotency_key and monkey/hotkey are not secrets.
 # pwd counts with a prefix segment (MYSQL_PWD, db-pwd), as a JSON-quoted key ("pwd"), after a connection/query-string
 # separator (;Pwd= &pwd= ?pwd=) or at the start of a line / after whitespace (PWD=). Only the shell forms -- the
-# exact name pwd, JSON-quoted or at the start of a line / after whitespace -- keep a path value (_pair_repl).
+# exact name pwd, JSON-quoted or at the start of a line / after whitespace with no ; & ? as the previous non-space
+# character -- keep a path value (_pair_repl). An ODBC value may be braced ({hun;ter2}, "}}" escapes a "}") and
+# is taken whole, '"' included ({a" b}). A brace closed by '}' then ';' is an ODBC value even across a '", "'
+# ({a", "b};Uid=x). Otherwise it never crosses a JSON boundary -- '", "', '": "', or a '"}' followed by , ] } or the
+# end of the text -- so an unterminated brace inside a JSON string stops there. At the end of the text that makes
+# Pwd={a"} keep its last '"' and Pwd={a", "b} keep its tail: both read exactly like JSON closing, and JSON wins;
+# Pwd={a"},Uid=x keeps '"},' too (ODBC separates pairs with ';'). The ';'-closed form may cross JSON strings
+# ({"a": "pwd={x", "b": "y};z"} -> {"a": "pwd=<redacted>;z"}): excluding '", "' there would leak the tail of
+# Pwd={a", "b};Uid=x, and over-redaction shows no secret.
+# In an unquoted value a '"' -- alone or with a following run of ] } -- ends the token when whitespace , ; } ] or the
+# end of the text comes next: it closes the JSON string (and array or object) the pair sits in. Otherwise it is part
+# of the secret (hun"ter2, ab"]cd, ab"}cd). So pwd=a"] at the end of the text keeps '"]', exactly like ["pwd=a"].
+_MID_QUOTE = r"\"[}\]]*(?=[^\s,;}\]])"
+_JSON_BOUNDARY = r"\"\s*(?:[,:]\s*\"|\}\s*(?:[,\]}]|$))"
+# A braced value longer than this falls back to the unquoted form: the cap keeps a text full of unterminated '{'
+# linear (each '{' would otherwise scan to the end of the text).
+_BRACED_MAX = 256
 _SECRET_NAME = (r"(?:[a-z0-9_-]*(?:token|secret|passw(?:or)?d|passphrase)"
                 r"|[a-z0-9_-]*(?:api|access|secret|private|signing|client|auth|encryption|master|session)[_-]?key"
                 r"|[a-z0-9_-]*[a-z0-9][_-]pwd|(?<=[\"';&?])pwd|(?<![^\s])pwd)")
 _SECRET_PAIR_RE = re.compile(
     r"(?i)(?P<q>[\"']?)\b(?P<name>" + _SECRET_NAME + r")(?P=q)(?P<sep>\s*[=:]\s*)"
-    r"(?P<value>\"(?:[^\"\\]|\\.)*\"|'[^']*'|[^\s,;}]+)")
+    r"(?P<value>\"(?:[^\"\\]|\\.)*\"|'[^']*'|\{(?:[^}]|\}\}){0," + str(_BRACED_MAX) + r"}\}(?=;)"
+    r"|\{(?:(?!" + _JSON_BOUNDARY + r")[^}]|\}\}){0," + str(_BRACED_MAX) + r"}\}"
+    r"|(?:[^\s,;}\"]|" + _MID_QUOTE + r")+)")
 _AUTH_HEADER_RE = re.compile(
     r"(?i)(?P<q>[\"']?)\b(?P<name>(?:proxy-)?authorization)(?P=q)(?P<sep>\s*[=:]\s*)"
     r"(?P<value>\"[^\"]*\"|'[^']*'|(?:basic|bearer|digest|token|negotiate)\s+[^\s,;}\"']+|[^\s,;}\"']+)")
@@ -120,13 +140,27 @@ _PATH_VALUE_RE = re.compile(r"""^["']?(?:/|~[A-Za-z0-9._-]*/|[A-Za-z]:[\\/])""")
 
 def _is_shell_pwd(m: "re.Match") -> bool:
     """The shell's working directory: the exact name pwd with a path value, written as a JSON key or as a plain
-    PWD= at the start of a line or after whitespace. MYSQL_PWD=/x, ;Pwd=/x and ?pwd=/x are passwords."""
+    PWD= at the start of a line or after whitespace. MYSQL_PWD=/x, ;Pwd=/x and ?pwd=/x are passwords, and so are
+    "; Pwd=/x" and ";\nPwd=/x": whitespace after a ; & ? separator is still a connection or query string
+    when the pair is written with "=". That errs toward hiding: the shell line "echo hi; PWD=/x" is redacted too.
+
+    The look-back walks from the name over whitespace only, so a string of n pairs costs O(n), not O(n^2)."""
     if m.group("name").lower() != "pwd" or not _PATH_VALUE_RE.match(m.group("value")):
         return False
     if m.group("q"):
         return True
-    start = m.start("name")
-    return start == 0 or m.string[start - 1].isspace()
+    s, i = m.string, m.start("name") - 1
+    if i >= 0 and not s[i].isspace():
+        return False
+    while i >= 0 and s[i].isspace():
+        i -= 1
+    # ODBC and query strings write key=value; "cd $PWD; pwd: /srv" (a shell command then its output) stays.
+    return i < 0 or s[i] not in ";&?" or m.group("sep").strip() != "="
+
+
+def _is_pwd_path(key: str, value: Any) -> bool:
+    """A dict entry that is the shell's working directory: the exact key pwd with a path value, as in the text."""
+    return key.lower() == "pwd" and isinstance(value, str) and bool(_PATH_VALUE_RE.match(value))
 
 
 def _pair_repl(m: "re.Match") -> str:
@@ -170,7 +204,8 @@ def _redact(value: Any) -> Any:
     if isinstance(value, str):
         return scrub(value)
     if isinstance(value, dict):
-        return {str(k): (REDACTED if _SECRET_KEY_RE.search(str(k)) else _redact(v)) for k, v in value.items()}
+        return {str(k): (REDACTED if _SECRET_KEY_RE.search(str(k)) and not _is_pwd_path(str(k), v) else _redact(v))
+                for k, v in value.items()}
     if isinstance(value, (list, tuple)):
         return [_redact(v) for v in value]
     if isinstance(value, (int, float, bool)) or value is None:
