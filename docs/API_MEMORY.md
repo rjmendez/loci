@@ -300,10 +300,14 @@ One summary folds at most `LOCI_CONSOLIDATE_MAX_ITEMS_PER_SUMMARY` working-memor
 a whole single-source backlog into one summary. Real runs repeat the pass with
 `mnemosyne.core.beam.SLEEP_BATCH_SIZE` set to the cap, oldest rows first, up to
 `LOCI_CONSOLIDATE_MAX_PASSES` (default 50) or until `LOCI_CONSOLIDATE_TIME_BUDGET_S`
-(default 900) is spent. `summary_cap.stopped` is `drained`, `max_passes` or
-`time_budget`, and `backlog_remaining` counts what is left. Pass 1 is the full
+(default 900) is spent (elapsed `>=` budget), or a pass claims nothing.
+`summary_cap.stopped` is `drained`, `max_passes`, `time_budget` or `session_errors`, and
+`backlog_remaining` counts what is left. Pass 1 is the full
 `sleep_all_sessions`; later passes run only the per-session sleep for sessions that still
 have a backlog, so episodic degradation, MEMORIA dedup and the fleet census run once.
+A session whose later-pass sleep raises is recorded in `error_details` and not retried;
+the other sessions continue, and its last known backlog stays in `backlog_remaining`
+(`stopped: session_errors` when nothing else is left).
 `error_details` (each tagged with its `pass`), `model_refresh` and `pass_details` cover
 every pass. One process-wide lock serialises capped runs, because the batch size is a
 module global and tools run on several worker threads. Each summary keeps its own
