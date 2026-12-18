@@ -41,6 +41,9 @@ Before this existed, the Qdrant half of every test write went to the live
 collection: 1492 "unit-test" points (proc-learn-observed, lc-0001, ...) from
 2026-09-01..21 were still returned by the live procedure_search in 2026-12.
 
+Not covered: a subprocess the tests start runs without this audit hook (only
+its environment, which points at the temp root and UNREACHABLE, is inherited).
+
 Opt-out, for an intentional live smoke test only: ``LOCI_TESTS_LIVE=1``.
 Nothing else disables it.
 """
@@ -306,9 +309,13 @@ def live_qdrant_endpoints(environ=None, config_paths=None, env_files=None, resol
         if url:
             out |= _endpoint_addrs(url) - unreachable
     if resolve is not None:
-        for host, port in list(out):
-            if _norm_host(host) == host and not host[:1].isdigit() and ":" not in host:
-                out |= {(_norm_host(a), port) for a in resolve(host)}
+        names: dict = {}
+        for host, port in out:
+            if not host[:1].isdigit() and ":" not in host:
+                names.setdefault(host, set()).add(port)
+        for host, ports in names.items():  # one lookup per host, not per (host, port)
+            addrs = {_norm_host(a) for a in resolve(host)}
+            out = out | {(a, port) for a in addrs for port in ports}
     return out
 
 
@@ -323,12 +330,39 @@ def _shown(arg) -> str:
         return repr(arg)
 
 
+# This machine's own addresses (its hostname's), filled by install(): a
+# loopback-only live service is often reachable through them (a netsh
+# portproxy, a 0.0.0.0 bind).
+_own_addrs: set = set()
+_SCHEME_DEFAULT_PORTS = frozenset({80, 443, *_QDRANT_DEFAULT_PORTS})
+
+
+def _is_loopback(host: str) -> bool:
+    """Loopback or unspecified (0.0.0.0 / :: reach loopback listeners)."""
+    import ipaddress
+
+    if host == "localhost":
+        return True
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        return False
+    return ip.is_loopback or ip.is_unspecified
+
+
 def _live_port(host, port) -> bool:
     # No port (a bare name lookup) is not a connect; the connect audit still sees the IP.
     try:
-        return (host, int(port)) in _live_endpoints
+        port = int(port)
     except (TypeError, ValueError):
         return False
+    if (host, port) in _live_endpoints:
+        return True
+    if not any(p == port and _is_loopback(h) for h, p in _live_endpoints):
+        return False
+    # A live service on loopback: its port is live on every local address, and a
+    # non-default port (30633) on any address -- a portproxy can sit anywhere.
+    return port not in _SCHEME_DEFAULT_PORTS or _is_loopback(host) or host in _own_addrs
 
 
 def _audit(event: str, args: tuple) -> None:
@@ -392,6 +426,28 @@ def _guard_dotenv() -> None:
     dotenv.main.load_dotenv = load_dotenv
 
 
+def _guard_proactor_connect() -> None:
+    """Windows' Proactor loop connects through ConnectEx, which raises no
+    socket.connect audit event (and asyncio skips getaddrinfo for IP literals),
+    so httpx/aiohttp/AsyncQdrantClient bypassed the guard. Raise the event first."""
+    if sys.platform != "win32":
+        return
+    try:
+        from asyncio import windows_events
+    except ImportError:
+        return
+    original = windows_events.IocpProactor.connect
+    if getattr(original, "_loci_hermetic", False):
+        return
+
+    def connect(self, conn, address):
+        sys.audit("socket.connect", conn, address)
+        return original(self, conn, address)
+
+    connect._loci_hermetic = True
+    windows_events.IocpProactor.connect = connect
+
+
 def install() -> dict:
     """Isolate this process. Idempotent; a no-op under LOCI_TESTS_LIVE=1."""
     if _state["installed"] or os.environ.get(OPT_OUT_VAR) == "1":
@@ -408,6 +464,9 @@ def install() -> dict:
     forbidden_files = _forbidden_files()
     # Before anything below rewrites QDRANT_URL/HOME: what the live endpoint is.
     _live_endpoints.update(live_qdrant_endpoints(resolve=_resolve_host))
+    import socket as _socket
+
+    _own_addrs.update(_norm_host(a) for a in _resolve_host(_socket.gethostname()))
     root = Path(tempfile.mkdtemp(prefix="loci-tests-"))
     atexit.register(shutil.rmtree, root, ignore_errors=True)
 
@@ -452,6 +511,7 @@ def install() -> dict:
     tempfile.tempdir = str(tmp)
 
     _guard_dotenv()
+    _guard_proactor_connect()
     _state.update(root=root, forbidden=forbidden, forbidden_files=forbidden_files, installed=True)
     sys.addaudithook(_audit)
     return _state

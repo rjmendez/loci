@@ -11,8 +11,12 @@ Qdrant collection _get_qdrant() resolves. These tests pin both to the session
 temp root / no client, refuse a connect to the live Qdrant endpoint, and each
 negative has a positive twin proving the guard can fire.
 """
+import asyncio
 import json
 import socket
+import sys
+import threading
+import time
 import uuid
 from pathlib import Path
 
@@ -254,7 +258,7 @@ def test_a_connect_by_another_hostname_goes_through(listener, monkeypatch):
     port = listener()
     monkeypatch.setattr(loci_hermetic, "_live_endpoints", {("qdrant-box", port)})
     start = loci_hermetic.violation_count()
-    with socket.create_connection(("127.0.0.1", port), timeout=2) as c:
+    with socket.create_connection(("localhost", port), timeout=2) as c:
         assert c.getpeername() == ("127.0.0.1", port)
     assert loci_hermetic.take_violations(start) == []
 
@@ -299,3 +303,158 @@ def test_install_resolves_a_named_live_qdrant(tmp_path):
     live = {tuple(e) for e in got["live"]}
     assert (name, 45690) in live
     assert {(a, 45690) for a in addrs} <= live
+
+
+
+# --- re-review of #569: async connects, local aliases, resolver time limit -------
+
+def _new_loop():
+    # On Windows the default loop is the Proactor, which connects through
+    # ConnectEx and raises no socket.connect audit event of its own.
+    return asyncio.ProactorEventLoop() if sys.platform == "win32" else asyncio.new_event_loop()
+
+
+async def _open(port):
+    reader, writer = await asyncio.open_connection("127.0.0.1", port)
+    peer = writer.get_extra_info("peername")[:2]
+    writer.close()
+    return peer
+
+
+def test_an_async_connect_to_the_live_endpoint_is_refused(listener, monkeypatch):
+    port = listener()
+    monkeypatch.setattr(loci_hermetic, "_live_endpoints", {("127.0.0.1", port)})
+    start = loci_hermetic.violation_count()
+    loop = _new_loop()
+    try:
+        with pytest.raises(loci_hermetic.LiveStoreAccessError,
+                           match=rf"socket\.connect\(\('127\.0\.0\.1', {port}\)\) reaches the live Qdrant"):
+            loop.run_until_complete(_open(port))
+    finally:
+        loop.close()
+        violations = loci_hermetic.take_violations(start)
+    assert violations == [f"socket.connect(('127.0.0.1', {port})) reaches the live Qdrant endpoint"]
+
+
+def test_an_async_connect_to_another_port_goes_through(listener, monkeypatch):
+    """Twin: the same loop reaches a port that is not live."""
+    live, other = listener(), listener()
+    monkeypatch.setattr(loci_hermetic, "_live_endpoints", {("127.0.0.1", live)})
+    start = loci_hermetic.violation_count()
+    loop = _new_loop()
+    try:
+        assert loop.run_until_complete(_open(other)) == ("127.0.0.1", other)
+    finally:
+        loop.close()
+    assert loci_hermetic.take_violations(start) == []
+
+
+def _refused(host, port) -> bool:
+    start = loci_hermetic.violation_count()
+    try:
+        loci_hermetic._audit("socket.connect", (None, (host, port)))
+        return False
+    except loci_hermetic.LiveStoreAccessError:
+        return True
+    finally:
+        loci_hermetic.take_violations(start)
+
+
+@pytest.mark.parametrize("host", ["0.0.0.0", "::", "127.0.0.2", "::1", "10.9.9.9", "172.21.160.1"])
+def test_a_non_default_live_loopback_port_is_refused_on_every_host(monkeypatch, host):
+    """30633 on loopback is reachable through 0.0.0.0, ::, other loopbacks and a
+    portproxy on another address: a non-default live port is blocked everywhere."""
+    monkeypatch.setattr(loci_hermetic, "_live_endpoints", {("127.0.0.1", 30633)})
+    monkeypatch.setattr(loci_hermetic, "_own_addrs", set())
+    assert _refused(host, 30633) is True
+
+
+def test_a_non_default_live_loopback_port_leaves_other_ports_alone(monkeypatch):
+    """Twin: the next port on the same hosts goes through."""
+    monkeypatch.setattr(loci_hermetic, "_live_endpoints", {("127.0.0.1", 30633)})
+    monkeypatch.setattr(loci_hermetic, "_own_addrs", set())
+    assert [_refused(h, 30634) for h in ("0.0.0.0", "::", "172.21.160.1")] == [False, False, False]
+
+
+@pytest.mark.parametrize("host", ["0.0.0.0", "::", "127.0.0.5", "10.9.9.9"])
+def test_a_default_live_loopback_port_is_refused_on_local_addresses(monkeypatch, host):
+    """6333 on loopback: blocked on any loopback/unspecified address and on this
+    machine's own addresses (10.9.9.9 stands in for one)."""
+    monkeypatch.setattr(loci_hermetic, "_live_endpoints", {("127.0.0.1", 6333)})
+    monkeypatch.setattr(loci_hermetic, "_own_addrs", {"10.9.9.9"})
+    assert _refused(host, 6333) is True
+
+
+def test_a_default_live_loopback_port_on_a_remote_host_goes_through(monkeypatch):
+    """Twin: a test's Qdrant on another machine's default port is not this live one."""
+    monkeypatch.setattr(loci_hermetic, "_live_endpoints", {("127.0.0.1", 6333)})
+    monkeypatch.setattr(loci_hermetic, "_own_addrs", {"10.9.9.9"})
+    assert _refused("10.1.1.1", 6333) is False
+
+
+def test_unspecified_addresses_normalise():
+    assert [loci_hermetic._norm_host(h) for h in ("0.0.0.0", "[::]", "0:0:0:0:0:0:0:0")] == [
+        "0.0.0.0", "::", "::"]
+
+
+def test_install_records_this_machines_own_addresses(tmp_path):
+    name = socket.gethostname().lower()
+    addrs = {loci_hermetic._norm_host(a) for a in loci_hermetic._resolve_host(name)}
+    assert addrs, f"{name} did not resolve"
+    code = ("import json, sys; sys.path.insert(0, sys.argv[1]); import loci_hermetic as h; "
+            "h.install(); print(json.dumps(sorted(h._own_addrs)))")
+    import os
+    import subprocess
+
+    home = tmp_path / "home"
+    home.mkdir()
+    env = {k: v for k, v in os.environ.items() if k in ("PATH", "SYSTEMROOT", "TEMP", "TMP")}
+    env.update({"HOME": str(home), "USERPROFILE": str(home)})
+    out = subprocess.run([sys.executable, "-I", "-c", code, str(Path(loci_hermetic.__file__).parent)],
+                         env=env, capture_output=True, text=True, timeout=60, check=True)
+    assert addrs <= set(json.loads(out.stdout.strip().splitlines()[-1]))
+
+
+def test_the_resolver_gives_up_at_its_time_limit(monkeypatch):
+    release = threading.Event()
+    calls = []
+
+    def blocking(host, *args, **kwargs):
+        calls.append(host)
+        release.wait(3.0)
+        return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("10.0.0.1", 0))]
+
+    monkeypatch.setattr(socket, "getaddrinfo", blocking)
+    t0 = time.monotonic()
+    try:
+        assert loci_hermetic._resolve_host("slow-host", timeout=0.2) == []
+        assert time.monotonic() - t0 < 1.5
+    finally:
+        release.set()
+    assert calls == ["slow-host"]
+
+
+def test_the_resolver_returns_what_a_prompt_lookup_gives(monkeypatch):
+    """Twin: the same stub, already released, answers within the limit."""
+    calls = []
+
+    def prompt(host, *args, **kwargs):
+        calls.append(host)
+        return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("10.0.0.1", 0))]
+
+    monkeypatch.setattr(socket, "getaddrinfo", prompt)
+    assert loci_hermetic._resolve_host("fast-host", timeout=0.2) == ["10.0.0.1"]
+    assert calls == ["fast-host"]
+
+
+def test_install_time_resolution_resolves_each_host_once():
+    calls = []
+
+    def resolve(host):
+        calls.append(host)
+        return ["10.1.2.3"]
+
+    got = loci_hermetic.live_qdrant_endpoints(
+        environ={"QDRANT_URL": "https://qdrant-box"}, config_paths=[], env_files=[], resolve=resolve)
+    assert calls == ["qdrant-box"]
+    assert got == {(h, p) for h in ("qdrant-box", "10.1.2.3") for p in (443, 6333, 6334)}
