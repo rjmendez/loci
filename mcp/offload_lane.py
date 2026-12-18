@@ -133,15 +133,18 @@ def last_known(name: str, lane: dict) -> Optional[bool]:
 
 
 def mark_down(name: str) -> None:
-    """Record ``name`` as unavailable now, so ``available()`` answers False for one TTL without a probe."""
-    with _lock_for(name):
-        _CACHE[name] = (_clock(), False)
+    """Record ``name`` as unavailable now, so ``available()`` answers False for one TTL without a probe.
+
+    Not under ``_lock_for(name)``: ``available()`` holds that lock for a whole health probe, and an asking thread
+    must not wait behind it. A single dict store is atomic; a probe that finishes later records its own result.
+    """
+    _CACHE[name] = (_clock(), False)
 
 
 def mark_up(name: str) -> None:
-    """Record ``name`` as available now: a reply proves the lane answers, whatever another caller's timeout said."""
-    with _lock_for(name):
-        _CACHE[name] = (_clock(), True)
+    """Record ``name`` as available now: a reply proves the lane answers, whatever another caller's timeout said.
+    Lock-free for the same reason as ``mark_down``."""
+    _CACHE[name] = (_clock(), True)
 
 
 def ask(lane: dict, prompt: str, name: Optional[str] = None) -> dict:

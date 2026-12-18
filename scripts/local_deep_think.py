@@ -84,8 +84,14 @@ def tier_verify_model() -> str:
 _DEFAULT_VERIFY_MODEL = default_verify_model()
 _DEFAULT_SYNTH_MODEL = _DEFAULT_VERIFY_MODEL
 _DEFAULT_REFLECT_MODEL = _DEFAULT_VERIFY_MODEL
-_DEFAULT_IDEATE_MODELS = ",".join(dict.fromkeys(
-    ("llama3.1-agent:latest", _backends_model("ollama_gen_model"))))
+
+
+def default_ideate_models() -> str:
+    """The ideation models, resolved now: the agent model plus backends.ollama_gen_model()."""
+    return ",".join(dict.fromkeys(("llama3.1-agent:latest", _backends_model("ollama_gen_model"))))
+
+
+_DEFAULT_IDEATE_MODELS = default_ideate_models()
 # Opt-in "safety_check" tier: chosen from a live 12-model / 4-task benchmark on
 # 2026-09-16 (see swarm_escalate.py's tier comments for the full methodology/results).
 # These only apply when the caller explicitly sets safety_check=True (or
@@ -134,6 +140,11 @@ class ChainConfig:
     redteam_max_tokens: int = 900
     self_reflect_revise_max_tokens: int = 1400
     synthesize_max_tokens: int = 1400
+    # This call's resolution (set by _resolve_models): the default verify-family model and the safety_check tier
+    # model. __post_init__ compares against them instead of picking from the pool again. Empty default_model: no
+    # field is at a resolved default, so nothing is upgraded.
+    default_model: str = field(default="", repr=False)
+    tier_model: str = field(default="", repr=False)
 
     def __post_init__(self) -> None:
         if not self.safety_check:
@@ -141,13 +152,13 @@ class ChainConfig:
         # Opt-in tier upgrade: only takes effect once safety_check=True, and only for
         # fields still at their un-overridden default (an explicit --verify-model/
         # --synthesize-model/etc. always wins).
-        default, tier = default_verify_model(), tier_verify_model()
-        if not self.verify_model_explicit and self.verify_model == default:
-            self.verify_model = tier
-        if not self.synthesize_model_explicit and self.synthesize_model == default:
-            self.synthesize_model = tier
-        if not self.self_reflect_model_explicit and self.self_reflect_model == default:
-            self.self_reflect_model = tier
+        default = self.default_model
+        upgrade = [name for name in ("verify_model", "synthesize_model", "self_reflect_model")
+                   if default and not getattr(self, f"{name}_explicit") and getattr(self, name) == default]
+        if upgrade:
+            tier = self.tier_model or tier_verify_model()
+            for name in upgrade:
+                setattr(self, name, tier)
         if self.redteam_max_tokens == 900:
             self.redteam_max_tokens = _TIER_REDTEAM_MAX_TOKENS
         if self.self_reflect_revise_max_tokens == 1400:
@@ -270,38 +281,34 @@ def _resolve_models(args: argparse.Namespace) -> ChainConfig:
     ideate_models = _split_csv(
         args.ideate_models
         or os.environ.get("LOCI_LOCAL_DEEP_THINK_IDEATE_MODELS")
-        or _cfg_value("deep_think_ideate_models", _DEFAULT_IDEATE_MODELS)
-    )
+        or _cfg_value("deep_think_ideate_models", "")
+    ) or _split_csv(default_ideate_models())
+    default_model = default_verify_model()     # one verify pick, shared by verify/synthesize/self-reflect
     verify_model, verify_model_explicit = _resolve_model_input(
         args.verify_model,
         env_name="LOCI_LOCAL_DEEP_THINK_VERIFY_MODEL",
         cfg_key="deep_think_verify_model",
-        default=default_verify_model(),
+        default=default_model,
     )
     synthesize_model, synthesize_model_explicit = _resolve_model_input(
         args.synthesize_model,
         env_name="LOCI_LOCAL_DEEP_THINK_SYNTHESIZE_MODEL",
         cfg_key="deep_think_synthesize_model",
-        default=default_verify_model(),
+        default=default_model,
     )
     self_reflect_model, self_reflect_model_explicit = _resolve_model_input(
         args.self_reflect_model,
         env_name="LOCI_LOCAL_DEEP_THINK_SELF_REFLECT_MODEL",
         cfg_key="deep_think_self_reflect_model",
-        default=default_verify_model(),
+        default=default_model,
     )
+    # One redteam pick: it is both the red-team model (unless --redteam-model) and the safety_check tier model.
     try:
-        redteam_model = (
-            args.redteam_model
-            or os.environ.get("LOCI_OLLAMA_REDTEAM_MODEL")
-            or _backends_module().ollama_redteam_model()
-        )
+        base_redteam = (os.environ.get("LOCI_OLLAMA_REDTEAM_MODEL")
+                        or _backends_module().ollama_redteam_model() or _ONE_GPU_REDTEAM_FALLBACK_MODEL)
     except Exception:
-        redteam_model = (
-            args.redteam_model
-            or os.environ.get("LOCI_OLLAMA_REDTEAM_MODEL")
-            or _ONE_GPU_REDTEAM_FALLBACK_MODEL
-        )
+        base_redteam = os.environ.get("LOCI_OLLAMA_REDTEAM_MODEL") or _ONE_GPU_REDTEAM_FALLBACK_MODEL
+    redteam_model = args.redteam_model or base_redteam
 
     collections = _split_csv(
         args.collections
@@ -314,7 +321,7 @@ def _resolve_models(args: argparse.Namespace) -> ChainConfig:
         investigation_id=args.investigation_id or _default_investigation_id(args.topic),
         title=args.title or f"Local deep think: {args.topic[:80]}",
         collections=collections,
-        ideate_models=ideate_models or _split_csv(_DEFAULT_IDEATE_MODELS),
+        ideate_models=ideate_models,
         verify_model=verify_model,
         synthesize_model=synthesize_model,
         self_reflect_model=self_reflect_model,
@@ -328,6 +335,8 @@ def _resolve_models(args: argparse.Namespace) -> ChainConfig:
         strict_grounding=bool(args.strict_grounding),
         safety_check=bool(args.safety_check) if args.safety_check is not None else _env_flag("LOCI_LOCAL_DEEP_THINK_SAFETY_CHECK"),
         ideas_per_model=max(1, int(args.ideas_per_model)),
+        default_model=default_model,
+        tier_model=base_redteam,
         retrieval_limit=max(1, int(args.retrieval_limit)),
         ground_threshold=float(args.ground_threshold),
         evidence_chars=max(1000, int(args.evidence_chars)),

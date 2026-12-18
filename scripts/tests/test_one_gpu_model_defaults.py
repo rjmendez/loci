@@ -385,3 +385,128 @@ def test_deep_think_config_follows_a_backends_edit_between_calls(live_pool, monk
     _edit_config(_EDITED_POOL)
     assert models("--safety-check") == ("abliterated-qwen:7b",) * 3
     assert models() == ("Qwen/Qwen3-4B-Instruct-2507:latest",) * 3
+
+
+# --- One pool pick per role per call (re-review of #573) ----------------------------------------------------------
+# With LOCI_MODEL_POOL_SHADOW=1 every model_pool.pick writes a shadow decision row, and with exploration on each pick
+# can return a different model. A comparison that only asks "is this the default?" must not pick again.
+
+@pytest.fixture
+def picks(live_pool, monkeypatch):
+    """Load the live pool and count model_pool.pick calls per role (the real pick still answers)."""
+    import model_pool
+
+    swarm, deep, _ = live_pool(proxy=False)
+    real = model_pool.pick
+    counts: dict = {}
+
+    def counting(role, hint=""):
+        counts[role] = counts.get(role, 0) + 1
+        return real(role, hint)
+
+    monkeypatch.setattr(model_pool, "pick", counting)
+    return swarm, deep, counts
+
+
+def test_swarm_config_defaults_pick_each_role_once(picks):
+    swarm, _, counts = picks
+    c = swarm.SwarmConfig(topic="t")
+    assert (c.cheap_model, c.escalate_model, c.synthesize_model) == (
+        "gemma4-e4b-hermes:16k", "gemma4-e4b-hermes:16k", "gemma4-e4b-hermes:16k")
+    assert counts == {"gen": 1, "verify": 1}
+
+
+def test_swarm_config_tier_defaults_pick_each_role_once(picks):
+    swarm, _, counts = picks
+    c = swarm.SwarmConfig(topic="t", seeds=2)
+    assert (c.cheap_model, c.escalate_model, c.synthesize_model) == (
+        "gemma4-e4b-hermes:16k", "gemma4-12b-heretic:Q4_K_M", "gemma4-12b-heretic:Q4_K_M")
+    assert counts == {"gen": 1, "redteam": 1}
+
+
+@pytest.mark.parametrize("tier_active, expected, picked", [
+    (True, ("gemma4-12b-heretic:Q4_K_M",) * 2, {"redteam": 1}),
+    (False, ("gemma4-e4b-hermes:16k",) * 2, {"verify": 1}),
+])
+def test_resolve_tier_models_picks_once(picks, tier_active, expected, picked):
+    swarm, _, counts = picks
+    assert swarm.resolve_tier_models(escalate_model=None, synthesize_model=None, tier_active=tier_active) == expected
+    assert counts == picked
+
+
+def test_resolve_tier_models_explicit_models_pick_nothing(picks):
+    """Twin: both models given -> no pick at all."""
+    swarm, _, counts = picks
+    assert swarm.resolve_tier_models(escalate_model="e:1b", synthesize_model="s:1b", tier_active=True) == (
+        "e:1b", "s:1b")
+    assert counts == {}
+
+
+@pytest.mark.parametrize("kwargs, expected, picked", [
+    ({}, ("gemma4-e4b-hermes:16k",) * 3, {"gen": 1, "verify": 1}),
+    ({"seeds": 2}, ("gemma4-e4b-hermes:16k", "gemma4-12b-heretic:Q4_K_M", "gemma4-12b-heretic:Q4_K_M"),
+     {"gen": 1, "redteam": 1}),
+])
+def test_swarm_reason_tool_picks_each_role_once(picks, monkeypatch, kwargs, expected, picked):
+    swarm, _, counts = picks
+    assert _swarm_reason_models(swarm, monkeypatch, **kwargs) == expected
+    assert counts == picked
+
+
+def test_deep_think_resolve_models_picks_each_role_once(picks, monkeypatch):
+    monkeypatch.delenv("LOCI_LOCAL_DEEP_THINK_SAFETY_CHECK", raising=False)
+    _, deep, counts = picks
+    c = deep._resolve_models(deep.parse_args(["topic", "--safety-check"]))
+    assert (c.verify_model, c.synthesize_model, c.self_reflect_model, c.redteam_model) == (
+        ("gemma4-12b-heretic:Q4_K_M",) * 4)
+    assert c.ideate_models == ["llama3.1-agent:latest", "gemma4-e4b-hermes:16k"]
+    assert counts == {"verify": 1, "gen": 1, "redteam": 1}
+
+
+# --- __post_init__ upgrades compare against this call's resolution, not a snapshot ----------------------------------
+
+def test_swarm_post_init_upgrades_a_default_resolved_in_the_same_call(live_pool):
+    """The caller resolved the default escalate model through a SwarmModels and passes it, not explicit: the tier
+    replaces it. After a backends edit the default is the new pool pick, which the import snapshot never held."""
+    swarm, _, _ = live_pool(proxy=False)
+    _edit_config(_EDITED_POOL)
+    models = swarm.SwarmModels()
+    default = models.default_escalate()
+    assert default == models.default_synthesize() == "Qwen/Qwen3-4B-Instruct-2507:latest" != \
+        swarm._DEFAULT_ESCALATE_MODEL
+    c = swarm.SwarmConfig(topic="t", seeds=2, escalate_model=default, synthesize_model=default, models=models)
+    assert (c.escalate_model, c.synthesize_model) == ("abliterated-qwen:7b", "abliterated-qwen:7b")
+
+
+def test_swarm_post_init_keeps_a_non_default_or_explicit_model(live_pool):
+    """Twins: a value that is not this call's default, or one marked explicit, is not upgraded."""
+    swarm, _, _ = live_pool(proxy=False)
+    _edit_config(_EDITED_POOL)
+    models = swarm.SwarmModels()
+    default = models.default_escalate()
+    c = swarm.SwarmConfig(topic="t", seeds=2, escalate_model=swarm._DEFAULT_ESCALATE_MODEL,
+                          synthesize_model=default, synthesize_model_explicit=True, models=models)
+    assert (c.escalate_model, c.synthesize_model) == (swarm._DEFAULT_ESCALATE_MODEL, default)
+
+
+def test_deep_think_post_init_upgrades_against_the_resolved_default(live_pool):
+    _, deep, _ = live_pool(proxy=False)
+    _edit_config(_EDITED_POOL)
+    base = dict(topic="t", investigation_id="i", title="t", collections=["c"], ideate_models=["m"],
+                redteam_model="r", safety_check=True,
+                default_model="Qwen/Qwen3-4B-Instruct-2507:latest", tier_model="abliterated-qwen:7b")
+    c = deep.ChainConfig(verify_model="Qwen/Qwen3-4B-Instruct-2507:latest",
+                         synthesize_model=deep._DEFAULT_VERIFY_MODEL, self_reflect_model="Qwen/Qwen3-4B-Instruct-2507:latest",
+                         self_reflect_model_explicit=True, **base)
+    assert (c.verify_model, c.synthesize_model, c.self_reflect_model) == (
+        "abliterated-qwen:7b", deep._DEFAULT_VERIFY_MODEL, "Qwen/Qwen3-4B-Instruct-2507:latest")
+
+
+def test_deep_think_ideate_default_follows_a_backends_edit(live_pool, monkeypatch):
+    monkeypatch.delenv("LOCI_LOCAL_DEEP_THINK_IDEATE_MODELS", raising=False)
+    _, deep, _ = live_pool(proxy=False)
+    assert deep._resolve_models(deep.parse_args(["topic"])).ideate_models == [
+        "llama3.1-agent:latest", "gemma4-e4b-hermes:16k"]
+    _edit_config(_EDITED_POOL)
+    assert deep._resolve_models(deep.parse_args(["topic"])).ideate_models == [
+        "llama3.1-agent:latest", "Qwen/Qwen3-4B-Instruct-2507:latest"]

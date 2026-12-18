@@ -742,3 +742,47 @@ def test_content_failure_does_not_clear_a_down_mark(env):
     assert offload_lane.ask(lane, "p", name="copilot")["why"] == "command lane returned no text"
     assert offload_lane.available("copilot", lane) is False
     assert len(runner.healths()) == 1
+
+
+def test_mark_up_does_not_wait_for_an_in_flight_probe(env):
+    """available() holds the lane's lock while it probes; a reply arriving meanwhile records the lane up at once
+    instead of blocking the asking thread behind the probe."""
+    import threading
+
+    runner, _ = env
+    lane = backends.offload_lane("copilot")
+    probing = offload_lane._lock_for("copilot")
+    probing.acquire()                       # a health probe is in flight
+    try:
+        out = {}
+        t = threading.Thread(target=lambda: out.update(r=offload_lane.ask(lane, "p", name="copilot")))
+        t.start()
+        t.join(5.0)
+        assert t.is_alive() is False
+        assert out["r"] == {"ok": True, "text": "hello", "why": ""}
+        assert offload_lane._CACHE["copilot"][1] is True
+    finally:
+        probing.release()
+    assert offload_lane.available("copilot", lane) is True
+    assert runner.healths() == []
+
+
+def test_mark_down_does_not_wait_for_an_in_flight_probe(env):
+    """Twin: a timeout during the same in-flight probe records the lane down at once."""
+    import threading
+
+    runner, _ = env
+    lane = backends.offload_lane("copilot")
+    runner.ask_exc = subprocess.TimeoutExpired(CMD, 180)
+    probing = offload_lane._lock_for("copilot")
+    probing.acquire()
+    try:
+        t = threading.Thread(target=lambda: offload_lane.ask(lane, "p", name="copilot"))
+        t.start()
+        t.join(5.0)
+        assert t.is_alive() is False
+        assert offload_lane._CACHE["copilot"][1] is False
+    finally:
+        probing.release()
+    assert offload_lane.available("copilot", lane) is False
+    assert runner.healths() == []

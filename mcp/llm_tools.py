@@ -509,7 +509,7 @@ def swarm_reason(topic: str,
             bool(safety_check) if safety_check is not None
             else _env_bool("LOCI_SWARM_SAFETY_CHECK")
         )
-        # Models are resolved per call (swarm.*_model()), never read from the module's import-time snapshot: this
+        # Models are resolved per call (swarm.SwarmModels), never read from the module's import-time snapshot: this
         # module object lives as long as the server, so a backends.toml edit must show up on the next call.
         # Tier gating mirrors scripts/swarm_escalate.py's _resolve_config: the 8B tier
         # model only replaces the config-resolved default (backends.swarm_escalate_model /
@@ -524,15 +524,18 @@ def swarm_reason(topic: str,
             or resolved_reduce_group_size > 0
             or resolved_prior_context
         )
+        # One resolution per role for this call (swarm.SwarmModels): every pool pick may log a shadow decision and,
+        # with exploration on, answer differently. SwarmConfig gets all three models, so it picks nothing itself.
+        models = swarm.SwarmModels()
         resolved_escalate_model = str(escalate_model or "").strip() or (
-            swarm.tier_escalate_model() if tier_active else swarm.default_escalate_model()
+            models.tier() if tier_active else models.default_escalate()
         )
         resolved_synthesize_model = str(synthesize_model or "").strip() or (
-            swarm.tier_synthesize_model() if tier_active else swarm.default_synthesize_model()
+            models.tier() if tier_active else models.default_synthesize()
         )
         kwargs = dict(
             topic=str(topic or "").strip(),
-            cheap_model=str(cheap_model or "") or swarm.default_cheap_model(),
+            cheap_model=str(cheap_model or "") or models.cheap(),
             escalate_model=resolved_escalate_model,
             synthesize_model=resolved_synthesize_model,
             decompose_model=str(decompose_model or ""),

@@ -70,19 +70,59 @@ def _backends_model(resolver: str, fallback: str = _ONE_GPU_FALLBACK_MODEL) -> s
 # The cheap fan-out tier is the generation role: through the resident proxy when one is configured, else the
 # pool's gen pick. A literal here loaded a second model next to the resident one on every swarm call (2026-12-18:
 # qwen2.5:3b and the 8B heretic evicted each other ~200 times a day).
+class SwarmModels:
+    """The swarm's model defaults for one call or one SwarmConfig construction, each role picked at most once.
+
+    Every model_pool.pick may write a shadow decision row (LOCI_MODEL_POOL_SHADOW=1) and, with exploration on,
+    return a different model each time, so one call resolves each role once, lazily, and reuses it: the cheap tier
+    is the gen role, the default escalate/synthesize models share one verify resolution, and both tier models share
+    one redteam resolution. peek() reads a resolved value without resolving it.
+    """
+
+    def __init__(self) -> None:
+        self._memo: dict = {}
+
+    def _get(self, key: str, resolve: Callable[[], str]) -> str:
+        if key not in self._memo:
+            self._memo[key] = resolve()
+        return self._memo[key]
+
+    def peek(self, key: str) -> Optional[str]:
+        return self._memo.get(key)
+
+    def cheap(self) -> str:
+        return self._get("cheap", lambda: os.environ.get("LOCI_SWARM_CHEAP_MODEL")
+                         or _backends_model("ollama_gen_model"))
+
+    def _verify(self) -> str:
+        return self._get("verify", lambda: _backends_model("ollama_verify_model"))
+
+    def default_escalate(self) -> str:
+        # backends.swarm_escalate_model(): env LOCI_SWARM_ESCALATE_MODEL -> the verify tier.
+        return self._get("default_escalate", lambda: os.environ.get("LOCI_SWARM_ESCALATE_MODEL") or self._verify())
+
+    def default_synthesize(self) -> str:
+        # backends.swarm_synthesize_model(): env LOCI_SWARM_SYNTHESIZE_MODEL -> the verify tier.
+        return self._get("default_synthesize",
+                         lambda: os.environ.get("LOCI_SWARM_SYNTHESIZE_MODEL") or self._verify())
+
+    def tier(self) -> str:
+        return self._get("tier", lambda: _backends_model("ollama_redteam_model", _ONE_GPU_REDTEAM_FALLBACK_MODEL))
+
+
 def default_cheap_model() -> str:
     """The cheap tier, resolved now: env LOCI_SWARM_CHEAP_MODEL -> backends.ollama_gen_model()."""
-    return os.environ.get("LOCI_SWARM_CHEAP_MODEL") or _backends_model("ollama_gen_model")
+    return SwarmModels().cheap()
 
 
 def default_escalate_model() -> str:
-    """The default (non-tier) escalation model, resolved now through backends.swarm_escalate_model()."""
-    return _backends_model("swarm_escalate_model")
+    """The default (non-tier) escalation model, resolved now (env LOCI_SWARM_ESCALATE_MODEL -> verify tier)."""
+    return SwarmModels().default_escalate()
 
 
 def default_synthesize_model() -> str:
-    """The default (non-tier) synthesis model, resolved now through backends.swarm_synthesize_model()."""
-    return _backends_model("swarm_synthesize_model")
+    """The default (non-tier) synthesis model, resolved now (env LOCI_SWARM_SYNTHESIZE_MODEL -> verify tier)."""
+    return SwarmModels().default_synthesize()
 
 
 # Every model default is resolved per call through the functions above and below: the MCP server loads this module
@@ -116,7 +156,7 @@ _ONE_GPU_REDTEAM_FALLBACK_MODEL = "heretic-llama31-8b-instruct:latest"
 
 def tier_escalate_model() -> str:
     """The opt-in tier's escalation model, resolved now: backends.ollama_redteam_model(), else the 8B heretic."""
-    return _backends_model("ollama_redteam_model", _ONE_GPU_REDTEAM_FALLBACK_MODEL)
+    return SwarmModels().tier()
 
 
 def tier_synthesize_model() -> str:
@@ -162,25 +202,24 @@ def compute_tier_active(*, seeds: int = 1, synthesize_think: bool = False, safet
 
 
 def resolve_tier_models(*, escalate_model: Optional[str], synthesize_model: Optional[str],
-                        tier_active: bool) -> tuple[str, str]:
+                        tier_active: bool, models: Optional["SwarmModels"] = None) -> tuple[str, str]:
     """Resolve the effective escalate/synthesize models from explicit (possibly None
     or empty) caller input plus tier_active. An explicit, non-empty value always wins
     -- even if it equals the legacy default -- so it is never silently upgraded."""
-    resolved_escalate = str(escalate_model or "").strip() or (
-        tier_escalate_model() if tier_active else default_escalate_model()
-    )
+    m = models if models is not None else SwarmModels()
+    resolved_escalate = str(escalate_model or "").strip() or (m.tier() if tier_active else m.default_escalate())
     resolved_synthesize = str(synthesize_model or "").strip() or (
-        tier_synthesize_model() if tier_active else default_synthesize_model()
-    )
+        m.tier() if tier_active else m.default_synthesize())
     return resolved_escalate, resolved_synthesize
 
 
 @dataclass
 class SwarmConfig:
     topic: str
-    cheap_model: str = field(default_factory=default_cheap_model)
-    escalate_model: str = field(default_factory=default_escalate_model)
-    synthesize_model: str = field(default_factory=default_synthesize_model)
+    # "" = resolve in __post_init__ through ``models`` (one pick per role for this construction).
+    cheap_model: str = ""
+    escalate_model: str = ""
+    synthesize_model: str = ""
     decompose_model: str = _DEFAULT_DECOMPOSE_MODEL
     escalate_model_explicit: bool = False
     synthesize_model_explicit: bool = False
@@ -221,6 +260,9 @@ class SwarmConfig:
     reduce_group_size: int = 0
     stigmergic_consensus: bool = _DEFAULT_STIGMERGIC_CONSENSUS
     stigmergic_ttl_minutes: float = 60.0
+    # The resolution the caller already did for this call (llm_tools.swarm_reason, _resolve_config); a fresh one
+    # when omitted. __post_init__ compares against it and never resolves a role a second time.
+    models: Optional[SwarmModels] = field(default=None, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         # decompose_max_tokens/synthesize_max_tokens have no CLI/MCP override path (no
@@ -239,12 +281,22 @@ class SwarmConfig:
             reduce_group_size=self.reduce_group_size,
             escalate_with_prior_context=self.escalate_with_prior_context,
         )
+        m = self.models if self.models is not None else SwarmModels()
+        self.models = m
+        if not self.cheap_model:
+            self.cheap_model = m.cheap()
+        if not self.escalate_model:
+            self.escalate_model = m.tier() if tier_active and not self.escalate_model_explicit else m.default_escalate()
+        elif tier_active and not self.escalate_model_explicit and self.escalate_model == m.peek("default_escalate"):
+            self.escalate_model = m.tier()
+        if not self.synthesize_model:
+            self.synthesize_model = (m.tier() if tier_active and not self.synthesize_model_explicit
+                                     else m.default_synthesize())
+        elif (tier_active and not self.synthesize_model_explicit
+              and self.synthesize_model == m.peek("default_synthesize")):
+            self.synthesize_model = m.tier()
         if not tier_active:
             return
-        if not self.escalate_model_explicit and self.escalate_model == default_escalate_model():
-            self.escalate_model = tier_escalate_model()
-        if not self.synthesize_model_explicit and self.synthesize_model == default_synthesize_model():
-            self.synthesize_model = tier_synthesize_model()
         if self.decompose_max_tokens == 1200:
             self.decompose_max_tokens = _TIER_DECOMPOSE_MAX_TOKENS
         if self.synthesize_max_tokens == 1400:
@@ -1619,10 +1671,12 @@ def _resolve_config(args: argparse.Namespace) -> SwarmConfig:
         reduce_group_size=reduce_group_size,
         escalate_with_prior_context=escalate_with_prior_context,
     )
+    models = SwarmModels()
     escalate_model, synthesize_model = resolve_tier_models(
         escalate_model=args.escalate_model,
         synthesize_model=args.synthesize_model,
         tier_active=tier_active,
+        models=models,
     )
 
     kwargs = dict(
@@ -1645,6 +1699,7 @@ def _resolve_config(args: argparse.Namespace) -> SwarmConfig:
         safety_check=safety_check,
         stigmergic_consensus=bool(args.stigmergic_consensus or _DEFAULT_STIGMERGIC_CONSENSUS),
         stigmergic_ttl_minutes=max(0.0, float(args.stigmergic_ttl_minutes)),
+        models=models,
     )
     return SwarmConfig(**kwargs)
 

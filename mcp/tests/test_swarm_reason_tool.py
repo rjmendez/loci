@@ -9,6 +9,20 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 import llm_tools  # noqa: E402
 
 
+class _FakeModels:
+    def cheap(self):
+        return "cheap-default"
+
+    def default_escalate(self):
+        return "escalate-default"
+
+    def default_synthesize(self):
+        return "synthesize-default"
+
+    def tier(self):
+        return "tier-escalate"
+
+
 class _FakeConfig:
     def __init__(self, **kwargs):
         self.__dict__.update(kwargs)
@@ -45,11 +59,7 @@ def test_swarm_reason_delegates_and_serializes(monkeypatch):
         _DEFAULT_SYNTHESIZE_MODEL="synthesize-default",
         _TIER_ESCALATE_MODEL="tier-escalate",
         _TIER_SYNTHESIZE_MODEL="tier-synthesize",
-        default_cheap_model=lambda: "cheap-default",
-        default_escalate_model=lambda: "escalate-default",
-        default_synthesize_model=lambda: "synthesize-default",
-        tier_escalate_model=lambda: "tier-escalate",
-        tier_synthesize_model=lambda: "tier-synthesize",
+        SwarmModels=_FakeModels,
     )
     monkeypatch.setattr(llm_tools, "_load_swarm_escalate", lambda: fake_module)
 
@@ -142,11 +152,7 @@ def test_swarm_reason_caps_resource_heavy_inputs_and_reports_limits(monkeypatch)
         _DEFAULT_SYNTHESIZE_MODEL="synthesize-default",
         _TIER_ESCALATE_MODEL="tier-escalate",
         _TIER_SYNTHESIZE_MODEL="tier-synthesize",
-        default_cheap_model=lambda: "cheap-default",
-        default_escalate_model=lambda: "escalate-default",
-        default_synthesize_model=lambda: "synthesize-default",
-        tier_escalate_model=lambda: "tier-escalate",
-        tier_synthesize_model=lambda: "tier-synthesize",
+        SwarmModels=_FakeModels,
     )
     monkeypatch.setattr(llm_tools, "_load_swarm_escalate", lambda: fake_module)
 
