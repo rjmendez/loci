@@ -299,9 +299,19 @@ One summary folds at most `LOCI_CONSOLIDATE_MAX_ITEMS_PER_SUMMARY` working-memor
 (default 100). Mnemosyne groups a pass by session and source; on its own it would fold
 a whole single-source backlog into one summary. Real runs repeat the pass with
 `mnemosyne.core.beam.SLEEP_BATCH_SIZE` set to the cap, oldest rows first, up to
-`LOCI_CONSOLIDATE_MAX_PASSES` (default 50). Each summary keeps its own `summary_of`
-source ids. Dry runs list `planned_summaries` per session, with `item_count`, `source`
-and `ids`, and report the uncapped figure as `uncapped_summaries_created`.
+`LOCI_CONSOLIDATE_MAX_PASSES` (default 50) or until `LOCI_CONSOLIDATE_TIME_BUDGET_S`
+(default 900) is spent. `summary_cap.stopped` is `drained`, `max_passes` or
+`time_budget`, and `backlog_remaining` counts what is left. Pass 1 is the full
+`sleep_all_sessions`; later passes run only the per-session sleep for sessions that still
+have a backlog, so episodic degradation, MEMORIA dedup and the fleet census run once.
+`error_details` (each tagged with its `pass`), `model_refresh` and `pass_details` cover
+every pass. One process-wide lock serialises capped runs, because the batch size is a
+module global and tools run on several worker threads. Each summary keeps its own
+`summary_of` source ids. Dry runs list `planned_summaries` per session, with
+`item_count`, `source` and `ids`, for at most `max_passes` passes, and report the
+uncapped figure as `uncapped_summaries_created`. Rows past those passes, or past the
+library's preview limit (`preview_truncated: true`), are counted in
+`projected_backlog_remaining`.
 `result.summary_cap` says which of the two happened. If the installed Mnemosyne has no
 `SLEEP_BATCH_SIZE`, it reports `applied: false` with a reason. A bad cap value is an
 error and nothing runs. `bank_db` names the one Mnemosyne DB that the pass read.
