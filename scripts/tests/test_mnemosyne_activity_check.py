@@ -111,6 +111,17 @@ def grew(detail: str, names: str) -> str:
             f"Run mnemosyne_sleep now for bank(s): {names}.\n")
 
 
+def new_rows(detail: str, names: str) -> str:
+    """The summarizer's line: rows written since its last fire, any age."""
+    return (f"working_memory grew (new rows since last fire): {detail}. "
+            f"Run mnemosyne_sleep now for bank(s): {names}.\n")
+
+
+def pending(detail: str, fired: str, names: str) -> str:
+    return (f"consolidatable working_memory still pending: {detail}; no drop since the "
+            f"last fire at {fired}. Run mnemosyne_sleep now for bank(s): {names}.\n")
+
+
 # ── what is counted ──────────────────────────────────────────────────────────
 
 def test_only_rows_a_sleep_would_consolidate_are_counted(env):
@@ -135,7 +146,8 @@ def test_each_eligible_row_kind_is_counted_when_eligible(env):
     _add(data, "default", 1, prefix="sup")
     _add(data, "default", 5, source="loci-mcp", prefix="sum")
     _add(data, "default", 1, ts="2026-12-01 00:00:00", prefix="bad")
-    assert gate.eligible_count("default") == (18, None)
+    _add(data, "default", 2, pinned=None, prefix="pnull")    # pinned NULL = not pinned
+    assert gate.eligible_count("default") == (20, None)
 
 
 def test_fallback_rules_match_the_installed_library():
@@ -195,8 +207,9 @@ def test_a_sleep_rewrites_the_stored_count(env):
 def test_the_summarizers_own_writes_do_not_refire_the_gate(env):
     data, _ = env
     _add(data, "default", 6)
-    assert run_gate(JOB_B) == grew("default: 0->6 (+6)", "default")
+    assert run_gate(JOB_B) == new_rows("default: 0->6 (+6)", "default")
     _add(data, "default", 4, source="session-summary", prefix="sum")
+    _add(data, "default", 2, ts=_recent(), source="session-summary", prefix="sumnew")
     assert run_gate(JOB_B) == ""
 
 
@@ -206,7 +219,8 @@ def test_other_new_rows_do_refire_the_gate(env):
     _add(data, "default", 6)
     run_gate(JOB_B)
     _add(data, "default", 4, source="loci-mcp", prefix="more")
-    assert run_gate(JOB_B) == grew("default: 6->10 (+4)", "default")
+    _add(data, "default", 2, ts=_recent(), source="loci-mcp", prefix="morenew")
+    assert run_gate(JOB_B) == new_rows("default: 6->12 (+6)", "default")
 
 
 # ── one state per job ────────────────────────────────────────────────────────
@@ -215,9 +229,8 @@ def test_two_jobs_do_not_share_state(env):
     """Job A consuming growth must not hide it from job B."""
     data, state = env
     _add(data, "default", 12)
-    expected = grew("default: 0->12 (+12)", "default")
-    assert run_gate(JOB_A) == expected
-    assert run_gate(JOB_B) == expected
+    assert run_gate(JOB_A) == grew("default: 0->12 (+12)", "default")
+    assert run_gate(JOB_B) == new_rows("default: 0->12 (+12)", "default")
     assert run_gate(JOB_A) == ""
     assert run_gate(JOB_B) == ""
     assert sorted(p.name for p in state.iterdir()) == sorted([JOB_A, JOB_B])
@@ -296,9 +309,10 @@ def test_unreadable_db_warns(env):
     data, _ = env
     db = data / "mnemosyne.db"
     db.write_text("not a sqlite database")
-    out = run_gate(JOB_A)
-    assert out.startswith("WARNING: working_memory could not be read for default (")
-    assert "query failed" in out
+    assert run_gate(JOB_A) == (
+        f"WARNING: working_memory could not be read for default ({db} query failed: "
+        "DatabaseError('file is not a database')). This is NOT idle -- "
+        "that bank is unmonitored until the probe is fixed.\n")
 
 
 def test_old_schema_without_consolidation_columns_warns(env):
@@ -312,20 +326,147 @@ def test_old_schema_without_consolidation_columns_warns(env):
     assert "no such column" in out
 
 
+# ── the summarizer counts new rows; consolidation re-fires a pending sleep ────
+
+T0 = datetime(2026, 12, 17, 12, 0, tzinfo=timezone.utc)
+
+
+def test_summarizer_fires_on_rows_younger_than_the_sleep_cutoff(env):
+    """3 rows written an hour ago: nothing a sleep would take yet (consolidation
+    silent, eligible 0) but 3 new rows for the summarizer -- it used to wait ~84 h."""
+    data, state = env
+    _add(data, "default", 3, ts=_recent(), prefix="new")
+    assert run_gate(JOB_A) == ""
+    assert run_gate(JOB_B) == new_rows("default: 0->3 (+3)", "default")
+    assert (state / JOB_A / "default.count").read_text() == "0"
+    assert (state / JOB_B / "default.count").read_text() == "3"
+
+
+def test_summarizer_count_ignores_a_sleep_and_counts_only_later_rows(env):
+    data, state = env
+    _add(data, "default", 6)
+    assert run_gate(JOB_B) == new_rows("default: 0->6 (+6)", "default")
+    _sleep_consolidates(data, "default", 6)
+    assert run_gate(JOB_B) == ""
+    _add(data, "default", 2, ts=_recent(), prefix="later")
+    assert run_gate(JOB_B) == new_rows("default: 6->8 (+2)", "default")
+    assert (state / JOB_B / "default.count").read_text() == "8"
+
+
+def test_summarizer_does_not_refire_without_new_rows(env):
+    data, _ = env
+    _add(data, "default", 6)
+    assert gate.check(JOB_B, T0) == new_rows("default: 0->6 (+6)", "default")
+    assert gate.check(JOB_B, T0 + timedelta(hours=7)) == ""
+    _add(data, "default", 1, prefix="more")
+    assert gate.check(JOB_B, T0 + timedelta(hours=8)) == new_rows("default: 6->7 (+1)", "default")
+
+
+def test_count_flag_overrides_the_jobs_default_counter(env):
+    data, _ = env
+    _add(data, "default", 2, ts=_recent(), prefix="new")
+    assert run_gate_args(["--job", "custom", "--count", "new"]) == new_rows(
+        "default: 0->2 (+2)", "default")
+    assert run_gate_args(["--job", "custom2", "--count", "eligible"]) == ""
+
+
+def run_gate_args(argv) -> str:
+    out = io.StringIO()
+    with contextlib.redirect_stdout(out):
+        assert gate.main(argv) == 0
+    return out.getvalue()
+
+
+def test_unslept_eligible_rows_refire_after_the_cooldown(env):
+    """A sleep that was skipped or failed leaves the eligible count where it was.
+    The gate used to fire only on a rise, so it never asked again."""
+    data, state = env
+    _add(data, "default", 10)
+    assert gate.check(JOB_A, T0) == grew("default: 0->10 (+10)", "default")
+    assert gate.check(JOB_A, T0 + timedelta(minutes=20)) == ""
+    assert gate.check(JOB_A, T0 + timedelta(hours=5, minutes=59)) == ""
+    assert gate.check(JOB_A, T0 + timedelta(hours=6)) == pending(
+        "default: 10 eligible", "2026-12-17 12:00:00", "default")
+    # the re-fire restarts the cooldown
+    assert gate.check(JOB_A, T0 + timedelta(hours=6, minutes=20)) == ""
+    assert gate.check(JOB_A, T0 + timedelta(hours=12)) == pending(
+        "default: 10 eligible", "2026-12-17 18:00:00", "default")
+    assert (state / JOB_A / "default.fired").read_text() == "2026-12-18 00:00:00"
+
+
+def test_a_sleep_that_ran_does_not_refire(env):
+    """Twin of the above: the sleep consumed every eligible row, nothing to retry."""
+    data, _ = env
+    _add(data, "default", 10)
+    assert gate.check(JOB_A, T0) == grew("default: 0->10 (+10)", "default")
+    _sleep_consolidates(data, "default", 10)
+    assert gate.check(JOB_A, T0 + timedelta(hours=6)) == ""
+    assert gate.check(JOB_A, T0 + timedelta(hours=24)) == ""
+
+
+def test_refire_threshold_is_inclusive(env, monkeypatch):
+    monkeypatch.setenv("MNEMOSYNE_GATE_REFIRE_MIN", "5")
+    data, _ = env
+    _add(data, "default", 9)
+    assert gate.check(JOB_A, T0) == grew("default: 0->9 (+9)", "default")
+    _sleep_consolidates(data, "default", 5)                 # 4 left: below 5
+    assert gate.check(JOB_A, T0 + timedelta(hours=7)) == ""
+    _add(data, "default", 1, prefix="x")                    # 5: rise, fires as growth
+    assert gate.check(JOB_A, T0 + timedelta(hours=7, minutes=20)) == grew(
+        "default: 4->5 (+1)", "default")
+    assert gate.check(JOB_A, T0 + timedelta(hours=13, minutes=20)) == pending(
+        "default: 5 eligible", "2026-12-17 19:20:00", "default")
+
+
+def test_refire_cooldown_is_configurable(env, monkeypatch):
+    monkeypatch.setenv("MNEMOSYNE_GATE_REFIRE_HOURS", "1")
+    data, _ = env
+    _add(data, "default", 3)
+    assert gate.check(JOB_A, T0) == grew("default: 0->3 (+3)", "default")
+    assert gate.check(JOB_A, T0 + timedelta(minutes=59)) == ""
+    assert gate.check(JOB_A, T0 + timedelta(hours=1)) == pending(
+        "default: 3 eligible", "2026-12-17 12:00:00", "default")
+
+
+def test_state_without_a_fire_record_refires_once(env):
+    """State written before fires were recorded: the count is known, the fire
+    time is not -- ask once rather than wait for a rise that may never come."""
+    data, state = env
+    _add(data, "default", 4)
+    (state / JOB_A).mkdir(parents=True)
+    (state / JOB_A / "default.count").write_text("4")
+    assert gate.check(JOB_A, T0) == pending("default: 4 eligible", "never", "default")
+    assert gate.check(JOB_A, T0 + timedelta(minutes=20)) == ""
+
+
+def test_growth_and_pending_in_different_banks_both_print(env):
+    data, _ = env
+    _add(data, "default", 4)
+    assert gate.check(JOB_A, T0) == grew("default: 0->4 (+4)", "default")
+    _add(data, "deep_think", 2)
+    assert gate.check(JOB_A, T0 + timedelta(hours=6)) == (
+        grew("deep_think: 0->2 (+2)", "deep_think")
+        + pending("default: 4 eligible", "2026-12-17 12:00:00", "default"))
+
+
 # ── wrappers and the jobs file ───────────────────────────────────────────────
 
-@pytest.mark.parametrize("wrapper,job", [
-    ("mnemosyne_gate_consolidation.py", JOB_A),
-    ("mnemosyne_gate_session_summarizer.py", JOB_B),
+@pytest.mark.parametrize("wrapper,job,expected", [
+    ("mnemosyne_gate_consolidation.py", JOB_A, grew("default: 0->5 (+5)", "default")),
+    ("mnemosyne_gate_session_summarizer.py", JOB_B,
+     new_rows("default: 0->8 (+8)", "default")),
 ])
-def test_wrapper_uses_its_own_job_state(env, wrapper, job):
+def test_wrapper_uses_its_own_job_state(env, wrapper, job, expected):
+    """5 old rows + 3 written in the last hour: consolidation counts the 5 a sleep
+    would take, the summarizer the 8 new rows."""
     data, state = env
     _add(data, "default", 5)
+    _add(data, "default", 3, ts=_recent(), prefix="new")
     proc = subprocess.run([sys.executable, str(SCRIPTS / wrapper)],
                           capture_output=True, text=True, timeout=60,
                           env=dict(os.environ))
     assert proc.returncode == 0, proc.stderr
-    assert proc.stdout == grew("default: 0->5 (+5)", "default")
+    assert proc.stdout == expected
     assert [p.name for p in state.iterdir()] == [job]
 
 
@@ -346,8 +487,20 @@ def test_memory_jobs_name_only_configured_banks_and_one_the_sleep_script_uses():
         named = set(re.findall(r'bank="([^"]+)"', jobs[name]["prompt"]))
         assert named == {"default"}, (name, named)
         assert named <= set(configured)
-    # the sleep script iterates exactly the configured banks (see the sleep test)
-    assert "default" in configured
+
+
+def test_memory_job_prompts_quote_the_line_the_gate_prints(env):
+    """The prompts sleep the banks listed after the phrase the gate prints; the
+    phrase in each prompt must be the one the gate emits for that job."""
+    data, _ = env
+    _add(data, "default", 1)
+    jobs = _jobs()
+    for job in (JOB_A, JOB_B):
+        out = run_gate(job)
+        assert out.endswith(" Run mnemosyne_sleep now for bank(s): default.\n"), (job, out)
+        assert "Run mnemosyne_sleep now for bank(s): <names>." in jobs[job]["prompt"], job
+        trigger = out.split(":", 1)[0]
+        assert f'"{trigger}' in jobs[job]["prompt"], (job, trigger)
 
 
 def test_memory_jobs_use_separate_gate_scripts():
