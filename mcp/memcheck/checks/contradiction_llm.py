@@ -183,8 +183,19 @@ def _gate_and_judge(
     max_pairs: int,
     cache=None,
     deadline: Optional[Deadline] = None,
+    stats: Optional[dict] = None,
 ) -> list[Verdict]:
-    """Stage 1 (cosine subject gate) + Stage 2 (LLM polarity judge) over vectors."""
+    """Stage 1 (cosine subject gate) + Stage 2 (LLM polarity judge) over vectors.
+
+    ``stats`` (optional) receives ``pairs`` (pairs sent to the judge) and ``failed``
+    (pairs with no usable answer: the call raised, every provider returned nothing,
+    or the reply had no ``contradict`` field, now or within the cache's retry window).
+    A failed pair yields no verdict, so it is not evidence of "no contradiction".
+    """
+    if stats is None:
+        stats = {}
+    stats.setdefault("pairs", 0)
+    stats.setdefault("failed", 0)
     # Stage 1: subject gate - collect same-subject candidate pairs by cosine.
     candidates: list[tuple[float, int, int]] = []
     for i in range(len(prepared)):
@@ -204,6 +215,7 @@ def _gate_and_judge(
         _log.debug("subject gate produced %d pairs; capping LLM judge to %d",
                    len(candidates), max_pairs)
         candidates = candidates[:max_pairs]
+    stats["pairs"] += len(candidates)
 
     # Stage 2: polarity judge - LLM confirms a true factual contradiction.
     verdicts: list[Verdict] = []
@@ -212,6 +224,11 @@ def _gate_and_judge(
         id_b, text_b, raw_b = prepared[j]
         prompt = _JUDGE_PROMPT.format(a=text_a[:1500], b=text_b[:1500])
         parsed = cache.get_judgement(prompt) if cache is not None else None
+        if parsed is not None and parsed.get("failed"):
+            if cache.judge_failed_recently(parsed):
+                stats["failed"] += 1
+                continue
+            parsed = None  # retry window over: ask again
         if parsed is None:
             try:
                 reply = bounded_call(llm_fn, prompt, deadline, "judge", done, len(candidates))
@@ -219,12 +236,16 @@ def _gate_and_judge(
                 raise
             except Exception as exc:  # noqa: BLE001 - fail-open per pair
                 _log.debug("llm judge failed for pair (%s,%s): %r", id_a, id_b, exc)
-                continue
+                reply = None
             parsed = extract_json(reply or "")
-            # Only a well-formed answer is worth keeping; a failed reply is retried next run.
-            if cache is not None and isinstance(parsed, dict) and "contradict" in parsed:
+            if not isinstance(parsed, dict) or "contradict" not in parsed:
+                stats["failed"] += 1
+                if cache is not None:
+                    cache.put_judge_failure(prompt)
+                continue
+            if cache is not None:
                 cache.put_judgement(prompt, parsed)
-        if not parsed or not bool(parsed.get("contradict")):
+        if not bool(parsed.get("contradict")):
             continue
 
         claim = str(parsed.get("claim") or "").strip()
@@ -313,6 +334,7 @@ def verify_and_merge(
     max_pairs: int = _MAX_JUDGE_PAIRS,
     cache=None,
     deadline: Optional[Deadline] = None,
+    stats: Optional[dict] = None,
 ) -> list[Verdict]:
     """Return the LLM-verified contradiction set, or the lexical set on failure.
 
@@ -343,5 +365,5 @@ def verify_and_merge(
         return lexical_verdicts
     return _gate_and_judge(
         prepared, vectors, llm_fn, cosine_fn, subject_threshold, max_pairs,
-        cache=cache, deadline=deadline,
+        cache=cache, deadline=deadline, stats=stats,
     )

@@ -16,6 +16,7 @@ import json
 import logging
 import sqlite3
 import threading
+import time
 from array import array
 from pathlib import Path
 from typing import Optional
@@ -34,8 +35,13 @@ def _key(*parts: str) -> str:
 
 
 class MemcheckCache:
-    def __init__(self, path: Path, *, embed_model: str, judge_model: str):
+    def __init__(self, path: Path, *, embed_model: str, judge_model: str,
+                 judge_retry_s: float = 6 * 3600.0):
         self.path = Path(path)
+        # A pair the judge failed on (every provider timed out or declined) is not
+        # retried until this many seconds have passed: each failure costs a full call
+        # timeout, and a pair that fails tends to fail again on the same backends.
+        self.judge_retry_s = judge_retry_s
         self.embed_model = embed_model
         self.judge_model = judge_model
         self._lock = threading.Lock()
@@ -91,6 +97,15 @@ class MemcheckCache:
             _log.warning("memcheck cache read failed, treating as miss: %r", exc)
             return None
         return json.loads(row[0]) if row else None
+
+    def judge_failed_recently(self, entry: Optional[dict]) -> bool:
+        """True if ``entry`` is a failure marker still inside the retry window."""
+        if not entry or not entry.get("failed"):
+            return False
+        return time.time() - float(entry.get("at", 0)) < self.judge_retry_s
+
+    def put_judge_failure(self, prompt: str) -> None:
+        self.put_judgement(prompt, {"failed": True, "at": time.time()})
 
     def put_judgement(self, prompt: str, parsed: dict) -> None:
         self._write("INSERT OR REPLACE INTO judge (k, v) VALUES (?, ?)",

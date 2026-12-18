@@ -2184,9 +2184,15 @@ def _compute_self_check(investigation_id: str, llm_verify: bool = False, *,
         try:
             from memcheck.checks.contradiction_llm import verify_and_merge
 
-            contradictions = verify_and_merge(findings, contradictions,
-                                              cache=cache, deadline=deadline)
-            check_status["llm_verify"] = "applied"
+            judge_stats: dict = {}
+            contradictions = verify_and_merge(findings, contradictions, cache=cache,
+                                              deadline=deadline, stats=judge_stats)
+            failed = judge_stats.get("failed", 0)
+            # A pair the judge never answered is unchecked, not "no contradiction".
+            check_status["llm_verify"] = (
+                f"incomplete: judge failed on {failed} of {judge_stats.get('pairs', 0)} pairs"
+                if failed else "applied"
+            )
         except BudgetExhausted:
             raise
         except Exception as exc:  # fail-open — keep lexical verdicts on any error
@@ -6454,8 +6460,10 @@ def _memcheck_cache():
         from memcheck.cache import MemcheckCache
 
         path = Path(raw) if raw else MEMORY_DIR / "_memcheck_cache.sqlite"
+        retry_raw = os.environ.get("LOCI_MEMCHECK_JUDGE_RETRY_S", "").strip()
         return MemcheckCache(path, embed_model=_mc_llm._embed_model(),
-                             judge_model=_mc_llm._llm_model())
+                             judge_model=_mc_llm._llm_model(),
+                             **({"judge_retry_s": float(retry_raw)} if retry_raw else {}))
     except Exception as exc:  # fail-open: no cache only costs time
         logger.warning("memcheck cache unavailable, running uncached: %r", exc)
         return None
@@ -6500,7 +6508,9 @@ def memory_self_check(
             through if embeddings or the LLM are unavailable. Embeddings and
             judge replies are cached (``MEMORY_DIR/_memcheck_cache.sqlite``,
             ``LOCI_MEMCHECK_CACHE`` = path or ``off``), so a re-run pays only for
-            new findings.
+            new findings. A pair the judge could not answer is reported in
+            ``degraded_checks`` ("judge failed on N of M pairs") and not retried
+            for ``LOCI_MEMCHECK_JUDGE_RETRY_S`` seconds (default 6 h).
         budget_s: Wall-clock budget in seconds; 0 = none. Default
             ``LOCI_SELF_CHECK_BUDGET_S`` or 150. When it runs out the tool returns
             what it has with ``partial: true``: investigations not fully checked
