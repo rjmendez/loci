@@ -1,109 +1,116 @@
 #!/usr/bin/env python3
-"""
-Mnemosyne activity watchdog — multi-bank.
-Checks default bank (via mnemosyne CLI) and dama-gotchi bank (via SQLite).
-Outputs a line only if working_memory has grown in any bank since last check.
-Silent when idle — prevents agent cron from burning tokens.
+"""Mnemosyne activity gate for one cron job — multi-bank.
 
-A probe that could not run says so instead of reporting 0. 0 is a real
-working_memory count, and it can never exceed the stored high-water mark, so a
-broken probe reporting 0 makes this watchdog permanently silent — and silence is
-the contract above for "nothing to do".
+Prints a line when working_memory grew in any bank since this job's previous
+run, a WARNING when a bank that should be readable is not, and nothing when
+idle (the cron agent reads silence as "nothing to do" and spends no tokens).
+
+* Every observed count is stored, not only a growth. The 30-minute
+  ``mnemosyne-sleep-cli`` job drains working memory; a high-water mark kept
+  above the drained count silenced the gate for good.
+* State is per job (``<state dir>/<job>/<bank>.count``). Two jobs sharing one
+  file meant the first consumed the growth and the second never fired.
+* Banks come from ``mnemosyne_banks.py``, the list the sleep script uses.
+
+A probe that could not run says so instead of reporting 0: 0 is a real count.
+An optional bank whose DB never existed on this host is silent; one that was
+seen before and is now gone warns (the bank moved, it is not empty).
+
+Usage: mnemosyne_activity_check.py --job <name>
+Env:   MNEMOSYNE_DATA_ROOT, MNEMOSYNE_GATE_STATE_DIR (default
+       ~/.hermes/mnemosyne/gate).
 """
+from __future__ import annotations
+
+import argparse
 import os
 import re
 import sqlite3
-import subprocess
+import sys
+from pathlib import Path
 
-MNEM = os.path.expanduser("~/.hermes/hermes-agent/venv/bin/mnemosyne")
-STATE_DIR = os.path.expanduser("~/.hermes/mnemosyne")
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import mnemosyne_banks as banks  # noqa: E402
 
-STATE_FILE_DEFAULT   = os.path.join(STATE_DIR, "last_wm_count.txt")
-STATE_FILE_DAMAGOTCHI = os.path.join(STATE_DIR, "last_wm_count_dama-gotchi.txt")
-DAMA_DB = os.path.expanduser(
-    "~/.hermes/mnemosyne/data/banks/dama-gotchi/mnemosyne.db"
-)
+_JOB_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*$")
 
 
-def _read_state(path: str) -> int:
+class GateError(ValueError):
+    pass
+
+
+def state_dir(job: str) -> Path:
+    if not _JOB_RE.match(job) or job in (".", ".."):
+        raise GateError(f"invalid job name: {job!r}")
+    raw = os.environ.get("MNEMOSYNE_GATE_STATE_DIR") or "~/.hermes/mnemosyne/gate"
+    return Path(raw).expanduser() / job
+
+
+def _read_state(path: Path) -> int | None:
     try:
-        with open(path) as f:
-            return int(f.read().strip())
-    except Exception:
-        return 0
+        return int(path.read_text().strip())
+    except (OSError, ValueError):
+        return None
 
 
-def _write_state(path: str, count: int) -> None:
-    os.makedirs(os.path.dirname(path), exist_ok=True)
-    with open(path, "w") as f:
-        f.write(str(count))
+def _write_state(path: Path, count: int) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(str(count))
+    os.replace(tmp, path)
 
 
-def get_default_wm_count() -> "tuple[int | None, str | None]":
-    """working_memory count from the default bank via the mnemosyne CLI.
-
-    Returns (count, None) or (None, reason). MNEM is an absolute path into
-    another project's venv; check_output hides every symptom of it going stale.
-    """
+def wm_count(name: str) -> "tuple[int | None, str | None]":
+    """working_memory row count for a bank, or (None, reason)."""
+    db = banks.bank_db(name)
+    if not db.exists():
+        return None, f"bank DB not found: {db}"
     try:
-        out = subprocess.check_output(
-            [MNEM, "stats"], stderr=subprocess.DEVNULL, text=True, timeout=8
-        )
-    except Exception as exc:
-        return None, f"{MNEM} stats failed: {exc!r}"
-    m = re.search(r"Working memory:\s*(\d+)", out)
-    if not m:
-        return None, f"{MNEM} stats printed no 'Working memory:' line"
-    return int(m.group(1)), None
-
-
-def get_damagotchi_wm_count() -> "tuple[int | None, str | None]":
-    """working_memory count from the dama-gotchi bank via SQLite.
-
-    A missing DB is 'the bank moved', not 'the bank is empty'.
-    """
-    if not os.path.exists(DAMA_DB):
-        return None, f"bank DB not found: {DAMA_DB}"
-    try:
-        conn = sqlite3.connect(DAMA_DB)
-        count = conn.execute("SELECT COUNT(*) FROM working_memory").fetchone()[0]
-        conn.close()
-    except Exception as exc:
-        return None, f"{DAMA_DB} query failed: {exc!r}"
+        conn = sqlite3.connect(f"file:{db.as_posix()}?mode=ro", uri=True, timeout=10)
+        try:
+            count = conn.execute("SELECT COUNT(*) FROM working_memory").fetchone()[0]
+        finally:
+            conn.close()
+    except sqlite3.Error as exc:
+        return None, f"{db} query failed: {exc!r}"
     return int(count), None
 
 
-# ── check both banks ──────────────────────────────────────────────────────────
-
-BANKS = [
-    ("default",    get_default_wm_count,    STATE_FILE_DEFAULT),
-    ("dama-gotchi", get_damagotchi_wm_count, STATE_FILE_DAMAGOTCHI),
-]
-
-grew_parts = []
-blind_parts = []
-
-for bank_name, count_fn, state_file in BANKS:
-    current, err = count_fn()
-    if current is None:
-        blind_parts.append(f"{bank_name} ({err})")
-        continue
-    last = _read_state(state_file)
-
-    if current > last:
+def check(job: str) -> str:
+    sdir = state_dir(job)
+    grew, grew_names, blind = [], [], []
+    for name, _ in banks.BANKS:
+        state_file = sdir / f"{name}.count"
+        last = _read_state(state_file)
+        current, err = wm_count(name)
+        if current is None:
+            seen = last is not None
+            if name in banks.REQUIRED or seen or not err.startswith("bank DB not found"):
+                blind.append(f"{name} ({err})")
+            continue
         _write_state(state_file, current)
-        grew_parts.append(f"{bank_name}: {last}->{current} (+{current - last})")
+        base = last or 0
+        if current > base:
+            grew.append(f"{name}: {base}->{current} (+{current - base})")
+            grew_names.append(name)
 
-lines = []
-if grew_parts:
-    detail = ", ".join(grew_parts)
-    lines.append(f"working_memory grew: {detail}. Run mnemosyne_sleep now.")
-if blind_parts:
-    lines.append(
-        "WARNING: working_memory could not be read for " + ", ".join(blind_parts)
-        + ". This is NOT idle — that bank is unmonitored until the probe is fixed."
-    )
+    lines = []
+    if grew:
+        lines.append(f"working_memory grew: {', '.join(grew)}. "
+                     f"Run mnemosyne_sleep now for bank(s): {', '.join(grew_names)}.")
+    if blind:
+        lines.append("WARNING: working_memory could not be read for " + ", ".join(blind)
+                     + ". This is NOT idle -- that bank is unmonitored until the probe is fixed.")
+    return "".join(line + "\n" for line in lines)
 
-if lines:
-    print("\n".join(lines))
-# else: silent — cron agent won't fire tokens
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--job", required=True, help="cron job name (state key)")
+    args = parser.parse_args(argv)
+    sys.stdout.write(check(args.job))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

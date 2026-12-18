@@ -1,20 +1,24 @@
 #!/bin/bash
 # Mnemosyne sleep across all banks via CLI.
 # Silent if nothing to consolidate. Outputs a line only when episodic memories are written.
-# Uses MNEMOSYNE_DATA_DIR override to target each bank's separate DB.
+# Banks come from mnemosyne_banks.py (the list the 20-minute gate watches);
+# MNEMOSYNE_DATA_DIR targets each bank's separate DB. Missing bank DBs are skipped.
 
 export MNEMOSYNE_LLM_BASE_URL="http://localhost:11434/v1"
 export MNEMOSYNE_LLM_MODEL="${MNEMOSYNE_LLM_MODEL:-llama3.2:latest}"
 MNEM="$HOME/.hermes/hermes-agent/venv/bin/mnemosyne"
-BASE="$HOME/.hermes/mnemosyne/data"
+PY="${LOCI_PY:-python3}"
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
-declare -A BANK_PATHS
-BANK_PATHS["default"]="$BASE"
-BANK_PATHS["dama-gotchi"]="$BASE/banks/dama-gotchi"
-BANK_PATHS["deep_think"]="$BASE/banks/deep_think"
+bank_list=$(MNEMOSYNE_DATA_ROOT="${MNEMOSYNE_DATA_ROOT:-$HOME/.hermes/mnemosyne/data}" \
+    "$PY" "$HERE/mnemosyne_banks.py" --paths) || {
+    echo "mnemosyne_sleep_all: could not read bank list from $HERE/mnemosyne_banks.py" >&2
+    exit 1
+}
 
-for bank in default dama-gotchi deep_think; do
-    db_dir="${BANK_PATHS[$bank]}"
+while IFS=$'\t' read -r bank db_dir; do
+    db_dir="${db_dir%$'\r'}"
+    [ -z "$bank" ] && continue
     if [ ! -f "$db_dir/mnemosyne.db" ]; then
         continue
     fi
@@ -22,4 +26,4 @@ for bank in default dama-gotchi deep_think; do
     if echo "$out" | grep -qiE 'summaries_created.: [1-9]|episodic.*[1-9]'; then
         echo "[$(date +%H:%M)] sleep $bank: $out"
     fi
-done
+done <<< "$bank_list"

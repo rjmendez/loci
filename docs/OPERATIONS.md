@@ -443,8 +443,8 @@ Reference crontab line for the live profile copy:
 
 | ID | Name | Interval | Script |
 |---|---|---|---|
-| `5872853d8b28` | mnemosyne-consolidation | 20m | `mnemosyne_activity_check.py` |
-| `65355f0c518f` | mnemosyne-session-summarizer | 20m | `mnemosyne_activity_check.py` |
+| `5872853d8b28` | mnemosyne-consolidation | 20m | `mnemosyne_gate_consolidation.py` |
+| `65355f0c518f` | mnemosyne-session-summarizer | 20m | `mnemosyne_gate_session_summarizer.py` |
 | `b40ae8101c2a` | mnemosyne-sleep-cli | 30m | `mnemosyne_sleep_all.sh` |
 | `c857cd706f67` | mnemosyne-qdrant-sync | 30m | `mnemosyne_qdrant_sync.py` |
 | `a9fc1ea0886a` | state-db-qdrant-sync | 5m | `state_db_qdrant_sync.py` |
@@ -454,8 +454,13 @@ Reference crontab line for the live profile copy:
 segments, and any resolved script outside `<root>/scripts`; invalid job entries are
 persisted as `last_status=error` with reason instead of being executed.
 
-**mnemosyne-consolidation** and **mnemosyne-session-summarizer** both use
-`mnemosyne_activity_check.py` as the pre-flight gate script. They differ in the
+**mnemosyne-consolidation** and **mnemosyne-session-summarizer** each run their own
+wrapper around `mnemosyne_activity_check.py --job <name>` as the pre-flight gate, so
+each job keeps its own last-seen count per bank (`~/.hermes/mnemosyne/gate/<job>/<bank>.count`,
+override `MNEMOSYNE_GATE_STATE_DIR`). Every observed count is stored, so a drain by
+`mnemosyne-sleep-cli` resets the baseline instead of silencing the gate. Bank names and
+paths come from `scripts/mnemosyne_banks.py`, the same list `mnemosyne_sleep_all.sh`
+iterates; the prompts sleep exactly the banks the gate names. They differ in the
 agent prompt: consolidation runs a lightweight `mnemosyne_sleep` pass, while the
 session-summarizer archives structured session facts, triples, and scratchpad state.
 
