@@ -69,7 +69,19 @@ def _backends_model(resolver: str, fallback: str = _ONE_GPU_FALLBACK_MODEL) -> s
 # -> gen_model -> a one-GPU fallback (the per-chain LOCI_LOCAL_DEEP_THINK_*_MODEL env and
 # [ollama].deep_think_*_model keys still win, see _resolve_model_input). These used to be
 # a literal qwen3.8:latest (17.7 GB), which splits across two GPUs and times out loading.
-_DEFAULT_VERIFY_MODEL = _backends_model("ollama_verify_model")
+def default_verify_model() -> str:
+    """verify/synthesize/self-reflect default, resolved now through backends.ollama_verify_model()."""
+    return _backends_model("ollama_verify_model")
+
+
+def tier_verify_model() -> str:
+    """The safety_check tier model, resolved now: backends.ollama_redteam_model(), else the 8B heretic."""
+    return _backends_model("ollama_redteam_model", _ONE_GPU_REDTEAM_FALLBACK_MODEL)
+
+
+# Import-time snapshot of the functions above, kept for --help text and callers that read the names; the config
+# paths below call the functions so a long-lived importer sees backends.toml edits.
+_DEFAULT_VERIFY_MODEL = default_verify_model()
 _DEFAULT_SYNTH_MODEL = _DEFAULT_VERIFY_MODEL
 _DEFAULT_REFLECT_MODEL = _DEFAULT_VERIFY_MODEL
 _DEFAULT_IDEATE_MODELS = ",".join(dict.fromkeys(
@@ -82,7 +94,7 @@ _DEFAULT_IDEATE_MODELS = ",".join(dict.fromkeys(
 # heretic build (17.2 GB) until 2026-09-26; that does not fit one GPU.
 # Since 2026-12-18 the tier follows the redteam role (proxy -> pool -> installed heretic/abliterated tag); the
 # benchmarked 8B heretic is only the last resort when nothing is configured.
-_TIER_VERIFY_MODEL = _backends_model("ollama_redteam_model", _ONE_GPU_REDTEAM_FALLBACK_MODEL)
+_TIER_VERIFY_MODEL = tier_verify_model()
 _TIER_SYNTH_MODEL = _TIER_VERIFY_MODEL
 _TIER_REFLECT_MODEL = _TIER_VERIFY_MODEL
 _TIER_REDTEAM_MAX_TOKENS = 1600
@@ -129,12 +141,13 @@ class ChainConfig:
         # Opt-in tier upgrade: only takes effect once safety_check=True, and only for
         # fields still at their un-overridden default (an explicit --verify-model/
         # --synthesize-model/etc. always wins).
-        if not self.verify_model_explicit and self.verify_model == _DEFAULT_VERIFY_MODEL:
-            self.verify_model = _TIER_VERIFY_MODEL
-        if not self.synthesize_model_explicit and self.synthesize_model == _DEFAULT_SYNTH_MODEL:
-            self.synthesize_model = _TIER_SYNTH_MODEL
-        if not self.self_reflect_model_explicit and self.self_reflect_model == _DEFAULT_REFLECT_MODEL:
-            self.self_reflect_model = _TIER_REFLECT_MODEL
+        default, tier = default_verify_model(), tier_verify_model()
+        if not self.verify_model_explicit and self.verify_model == default:
+            self.verify_model = tier
+        if not self.synthesize_model_explicit and self.synthesize_model == default:
+            self.synthesize_model = tier
+        if not self.self_reflect_model_explicit and self.self_reflect_model == default:
+            self.self_reflect_model = tier
         if self.redteam_max_tokens == 900:
             self.redteam_max_tokens = _TIER_REDTEAM_MAX_TOKENS
         if self.self_reflect_revise_max_tokens == 1400:
@@ -263,19 +276,19 @@ def _resolve_models(args: argparse.Namespace) -> ChainConfig:
         args.verify_model,
         env_name="LOCI_LOCAL_DEEP_THINK_VERIFY_MODEL",
         cfg_key="deep_think_verify_model",
-        default=_DEFAULT_VERIFY_MODEL,
+        default=default_verify_model(),
     )
     synthesize_model, synthesize_model_explicit = _resolve_model_input(
         args.synthesize_model,
         env_name="LOCI_LOCAL_DEEP_THINK_SYNTHESIZE_MODEL",
         cfg_key="deep_think_synthesize_model",
-        default=_DEFAULT_SYNTH_MODEL,
+        default=default_verify_model(),
     )
     self_reflect_model, self_reflect_model_explicit = _resolve_model_input(
         args.self_reflect_model,
         env_name="LOCI_LOCAL_DEEP_THINK_SELF_REFLECT_MODEL",
         cfg_key="deep_think_self_reflect_model",
-        default=_DEFAULT_REFLECT_MODEL,
+        default=default_verify_model(),
     )
     try:
         redteam_model = (

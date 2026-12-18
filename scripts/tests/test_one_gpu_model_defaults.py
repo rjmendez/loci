@@ -267,3 +267,121 @@ def test_swarm_cheap_model_env_still_wins(live_pool, monkeypatch):
     monkeypatch.setenv("LOCI_SWARM_CHEAP_MODEL", "env-cheap:1b")
     swarm = importlib.reload(importlib.import_module("swarm_escalate"))
     assert swarm._DEFAULT_CHEAP_MODEL == "env-cheap:1b"
+
+
+# --- Per-call resolution (review of #573) -----------------------------------------------------------------------
+# The MCP server loads swarm_escalate once (llm_tools._SWARM_MODULE) and keeps it for the life of the process. Models
+# resolved at import froze there: a backends.toml edit was never seen, and a pool/Ollama that was unreachable at the
+# first call pinned the cheap tier to the qwen2.5:3b literal until a restart.
+
+# The operator's edit: a different gen pick and a different redteam pick, both installed (_INSTALLED).
+_EDITED_POOL = '''
+[models]
+max_vram_gb = 10
+
+[[models.pool]]
+name = "Qwen/Qwen3-4B-Instruct-2507:latest"
+roles = ["gen", "verify"]
+rank = 1
+vram_gb = 6.8
+
+[[models.pool]]
+name = "abliterated-qwen:7b"
+roles = ["redteam"]
+rank = 1
+vram_gb = 6.0
+'''
+
+
+def _resolved(swarm, deep):
+    return (swarm.default_cheap_model(), swarm.default_escalate_model(), swarm.tier_escalate_model(),
+            swarm.tier_synthesize_model(), deep.tier_verify_model())
+
+
+def _edit_config(text):
+    backends = importlib.import_module("backends")
+    pathlib.Path(backends._CONFIG_PATH).write_text(text)
+    backends._reset_cache()
+
+
+def test_swarm_models_follow_a_backends_edit_between_calls(live_pool):
+    swarm, deep, _ = live_pool(proxy=False)
+    assert _resolved(swarm, deep) == ("gemma4-e4b-hermes:16k", "gemma4-e4b-hermes:16k", "gemma4-12b-heretic:Q4_K_M",
+                                      "gemma4-12b-heretic:Q4_K_M", "gemma4-12b-heretic:Q4_K_M")
+    _edit_config(_EDITED_POOL)
+    assert _resolved(swarm, deep) == ("Qwen/Qwen3-4B-Instruct-2507:latest", "Qwen/Qwen3-4B-Instruct-2507:latest",
+                                      "abliterated-qwen:7b", "abliterated-qwen:7b", "abliterated-qwen:7b")
+
+
+def test_swarm_models_unchanged_between_calls_without_an_edit(live_pool):
+    """Twin: the same config twice resolves the same models twice (the resolver is not just returning something new)."""
+    swarm, deep, _ = live_pool(proxy=False)
+    first = _resolved(swarm, deep)
+    importlib.import_module("backends")._reset_cache()
+    assert _resolved(swarm, deep) == first == (
+        "gemma4-e4b-hermes:16k", "gemma4-e4b-hermes:16k", "gemma4-12b-heretic:Q4_K_M",
+        "gemma4-12b-heretic:Q4_K_M", "gemma4-12b-heretic:Q4_K_M")
+
+
+def test_cheap_tier_recovers_when_the_pool_appears_after_the_first_call(live_pool):
+    """No config at the first call -> the literal; the config appears -> the next call picks the pool's gen model."""
+    swarm, deep, _ = live_pool(proxy=False)
+    pathlib.Path(importlib.import_module("backends")._CONFIG_PATH).unlink()
+    importlib.import_module("backends")._reset_cache()
+    assert swarm.default_cheap_model() == "qwen2.5:3b"
+    _edit_config(_LIVE_POOL)
+    assert swarm.default_cheap_model() == "gemma4-e4b-hermes:16k"
+
+
+def _swarm_reason_models(swarm, monkeypatch, **kwargs):
+    """Run the MCP tool against the real (cached) swarm module; record the SwarmConfig it builds."""
+    import llm_tools
+
+    seen = []
+
+    def fake_run_swarm(config, deps=None):
+        seen.append(config)
+        return {"schema_version": 1, "topic": config.topic, "findings": [], "summary": "ok",
+                "stats": {"fanout_count": 0, "escalated_count": 0, "escalation_rate": 0.0}, "degraded": False}
+
+    monkeypatch.setattr(llm_tools, "_load_swarm_escalate", lambda: swarm)
+    monkeypatch.setattr(swarm, "run_swarm", fake_run_swarm)
+    monkeypatch.setattr(swarm, "validate_swarm_result", lambda result: [])
+    llm_tools.swarm_reason("topic", **kwargs)
+    assert len(seen) == 1
+    return seen[0].cheap_model, seen[0].escalate_model, seen[0].synthesize_model
+
+
+def test_swarm_reason_tool_sees_a_backends_edit_without_a_restart(live_pool, monkeypatch):
+    swarm, _, _ = live_pool(proxy=False)
+    assert _swarm_reason_models(swarm, monkeypatch, seeds=2) == (
+        "gemma4-e4b-hermes:16k", "gemma4-12b-heretic:Q4_K_M", "gemma4-12b-heretic:Q4_K_M")
+    _edit_config(_EDITED_POOL)
+    assert _swarm_reason_models(swarm, monkeypatch, seeds=2) == (
+        "Qwen/Qwen3-4B-Instruct-2507:latest", "abliterated-qwen:7b", "abliterated-qwen:7b")
+    assert _swarm_reason_models(swarm, monkeypatch) == (
+        "Qwen/Qwen3-4B-Instruct-2507:latest", "Qwen/Qwen3-4B-Instruct-2507:latest",
+        "Qwen/Qwen3-4B-Instruct-2507:latest")
+
+
+def test_swarm_reason_tool_explicit_models_still_win_after_an_edit(live_pool, monkeypatch):
+    """Twin: an explicit caller model is not replaced by the per-call resolution."""
+    swarm, _, _ = live_pool(proxy=False)
+    _edit_config(_EDITED_POOL)
+    assert _swarm_reason_models(swarm, monkeypatch, seeds=2, cheap_model="c:1b", escalate_model="e:1b",
+                                synthesize_model="s:1b") == ("c:1b", "e:1b", "s:1b")
+
+
+def test_deep_think_config_follows_a_backends_edit_between_calls(live_pool, monkeypatch):
+    monkeypatch.delenv("LOCI_LOCAL_DEEP_THINK_SAFETY_CHECK", raising=False)
+    _, deep, _ = live_pool(proxy=False)
+
+    def models(*argv):
+        c = deep._resolve_models(deep.parse_args(["topic", *argv]))
+        return c.verify_model, c.synthesize_model, c.self_reflect_model
+
+    assert models("--safety-check") == ("gemma4-12b-heretic:Q4_K_M",) * 3
+    assert models() == ("gemma4-e4b-hermes:16k",) * 3
+    _edit_config(_EDITED_POOL)
+    assert models("--safety-check") == ("abliterated-qwen:7b",) * 3
+    assert models() == ("Qwen/Qwen3-4B-Instruct-2507:latest",) * 3

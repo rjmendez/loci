@@ -45,6 +45,11 @@ def test_swarm_reason_delegates_and_serializes(monkeypatch):
         _DEFAULT_SYNTHESIZE_MODEL="synthesize-default",
         _TIER_ESCALATE_MODEL="tier-escalate",
         _TIER_SYNTHESIZE_MODEL="tier-synthesize",
+        default_cheap_model=lambda: "cheap-default",
+        default_escalate_model=lambda: "escalate-default",
+        default_synthesize_model=lambda: "synthesize-default",
+        tier_escalate_model=lambda: "tier-escalate",
+        tier_synthesize_model=lambda: "tier-synthesize",
     )
     monkeypatch.setattr(llm_tools, "_load_swarm_escalate", lambda: fake_module)
 
@@ -137,6 +142,11 @@ def test_swarm_reason_caps_resource_heavy_inputs_and_reports_limits(monkeypatch)
         _DEFAULT_SYNTHESIZE_MODEL="synthesize-default",
         _TIER_ESCALATE_MODEL="tier-escalate",
         _TIER_SYNTHESIZE_MODEL="tier-synthesize",
+        default_cheap_model=lambda: "cheap-default",
+        default_escalate_model=lambda: "escalate-default",
+        default_synthesize_model=lambda: "synthesize-default",
+        tier_escalate_model=lambda: "tier-escalate",
+        tier_synthesize_model=lambda: "tier-synthesize",
     )
     monkeypatch.setattr(llm_tools, "_load_swarm_escalate", lambda: fake_module)
 

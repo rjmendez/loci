@@ -509,6 +509,8 @@ def swarm_reason(topic: str,
             bool(safety_check) if safety_check is not None
             else _env_bool("LOCI_SWARM_SAFETY_CHECK")
         )
+        # Models are resolved per call (swarm.*_model()), never read from the module's import-time snapshot: this
+        # module object lives as long as the server, so a backends.toml edit must show up on the next call.
         # Tier gating mirrors scripts/swarm_escalate.py's _resolve_config: the 8B tier
         # model only replaces the config-resolved default (backends.swarm_escalate_model /
         # swarm_synthesize_model) when the caller opts into one of the new tier knobs, and
@@ -523,14 +525,14 @@ def swarm_reason(topic: str,
             or resolved_prior_context
         )
         resolved_escalate_model = str(escalate_model or "").strip() or (
-            swarm._TIER_ESCALATE_MODEL if tier_active else swarm._DEFAULT_ESCALATE_MODEL
+            swarm.tier_escalate_model() if tier_active else swarm.default_escalate_model()
         )
         resolved_synthesize_model = str(synthesize_model or "").strip() or (
-            swarm._TIER_SYNTHESIZE_MODEL if tier_active else swarm._DEFAULT_SYNTHESIZE_MODEL
+            swarm.tier_synthesize_model() if tier_active else swarm.default_synthesize_model()
         )
         kwargs = dict(
             topic=str(topic or "").strip(),
-            cheap_model=str(cheap_model or "") or swarm._DEFAULT_CHEAP_MODEL,
+            cheap_model=str(cheap_model or "") or swarm.default_cheap_model(),
             escalate_model=resolved_escalate_model,
             synthesize_model=resolved_synthesize_model,
             decompose_model=str(decompose_model or ""),

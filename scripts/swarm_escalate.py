@@ -70,13 +70,32 @@ def _backends_model(resolver: str, fallback: str = _ONE_GPU_FALLBACK_MODEL) -> s
 # The cheap fan-out tier is the generation role: through the resident proxy when one is configured, else the
 # pool's gen pick. A literal here loaded a second model next to the resident one on every swarm call (2026-12-18:
 # qwen2.5:3b and the 8B heretic evicted each other ~200 times a day).
-_DEFAULT_CHEAP_MODEL = os.environ.get("LOCI_SWARM_CHEAP_MODEL") or _backends_model("ollama_gen_model")
+def default_cheap_model() -> str:
+    """The cheap tier, resolved now: env LOCI_SWARM_CHEAP_MODEL -> backends.ollama_gen_model()."""
+    return os.environ.get("LOCI_SWARM_CHEAP_MODEL") or _backends_model("ollama_gen_model")
+
+
+def default_escalate_model() -> str:
+    """The default (non-tier) escalation model, resolved now through backends.swarm_escalate_model()."""
+    return _backends_model("swarm_escalate_model")
+
+
+def default_synthesize_model() -> str:
+    """The default (non-tier) synthesis model, resolved now through backends.swarm_synthesize_model()."""
+    return _backends_model("swarm_synthesize_model")
+
+
+# Every model default is resolved per call through the functions above and below: the MCP server loads this module
+# once (mcp/llm_tools.py _SWARM_MODULE), so a value fixed at import never saw a backends.toml edit, and a pool that
+# was unreachable at the first call pinned the literal fallback until a restart. The _DEFAULT_* / _TIER_* names are
+# the import-time snapshot, kept for the CLI's --help text and for callers that read them.
+_DEFAULT_CHEAP_MODEL = default_cheap_model()
 # Existing/default code path (no opt-in tier flags set). Resolved env
 # LOCI_SWARM_{ESCALATE,SYNTHESIZE}_MODEL -> [ollama].swarm_{escalate,synthesize}_model
 # -> [ollama].verify_model / gen_model -> a one-GPU fallback. These used to be a literal
 # qwen3.8:latest (17.7 GB), which splits across two GPUs and times out loading.
-_DEFAULT_ESCALATE_MODEL = _backends_model("swarm_escalate_model")
-_DEFAULT_SYNTHESIZE_MODEL = _backends_model("swarm_synthesize_model")
+_DEFAULT_ESCALATE_MODEL = default_escalate_model()
+_DEFAULT_SYNTHESIZE_MODEL = default_synthesize_model()
 _DEFAULT_DECOMPOSE_MODEL = os.environ.get("LOCI_SWARM_DECOMPOSE_MODEL", "")
 _DEFAULT_STIGMERGIC_CONSENSUS = os.environ.get("LOCI_SWARM_STIGMERGIC_CONSENSUS", "").strip().lower() in {"1", "true", "yes", "on"}
 # Opt-in tier: chosen from a live 12-model / 4-task (code, math, JSON, security) benchmark
@@ -93,7 +112,19 @@ _DEFAULT_STIGMERGIC_CONSENSUS = os.environ.get("LOCI_SWARM_STIGMERGIC_CONSENSUS"
 # Since 2026-12-18 the tier follows the redteam role (proxy -> pool -> installed heretic/abliterated tag); the
 # benchmarked 8B heretic is only the last resort when nothing is configured.
 _ONE_GPU_REDTEAM_FALLBACK_MODEL = "heretic-llama31-8b-instruct:latest"
-_TIER_ESCALATE_MODEL = _backends_model("ollama_redteam_model", _ONE_GPU_REDTEAM_FALLBACK_MODEL)
+
+
+def tier_escalate_model() -> str:
+    """The opt-in tier's escalation model, resolved now: backends.ollama_redteam_model(), else the 8B heretic."""
+    return _backends_model("ollama_redteam_model", _ONE_GPU_REDTEAM_FALLBACK_MODEL)
+
+
+def tier_synthesize_model() -> str:
+    """The opt-in tier's synthesis model: the same redteam pick as tier_escalate_model(), resolved now."""
+    return tier_escalate_model()
+
+
+_TIER_ESCALATE_MODEL = tier_escalate_model()
 _TIER_SYNTHESIZE_MODEL = _TIER_ESCALATE_MODEL
 _TIER_DECOMPOSE_MAX_TOKENS = 2200
 _TIER_SYNTHESIZE_MAX_TOKENS = 2200
@@ -136,10 +167,10 @@ def resolve_tier_models(*, escalate_model: Optional[str], synthesize_model: Opti
     or empty) caller input plus tier_active. An explicit, non-empty value always wins
     -- even if it equals the legacy default -- so it is never silently upgraded."""
     resolved_escalate = str(escalate_model or "").strip() or (
-        _TIER_ESCALATE_MODEL if tier_active else _DEFAULT_ESCALATE_MODEL
+        tier_escalate_model() if tier_active else default_escalate_model()
     )
     resolved_synthesize = str(synthesize_model or "").strip() or (
-        _TIER_SYNTHESIZE_MODEL if tier_active else _DEFAULT_SYNTHESIZE_MODEL
+        tier_synthesize_model() if tier_active else default_synthesize_model()
     )
     return resolved_escalate, resolved_synthesize
 
@@ -147,9 +178,9 @@ def resolve_tier_models(*, escalate_model: Optional[str], synthesize_model: Opti
 @dataclass
 class SwarmConfig:
     topic: str
-    cheap_model: str = _DEFAULT_CHEAP_MODEL
-    escalate_model: str = _DEFAULT_ESCALATE_MODEL
-    synthesize_model: str = _DEFAULT_SYNTHESIZE_MODEL
+    cheap_model: str = field(default_factory=default_cheap_model)
+    escalate_model: str = field(default_factory=default_escalate_model)
+    synthesize_model: str = field(default_factory=default_synthesize_model)
     decompose_model: str = _DEFAULT_DECOMPOSE_MODEL
     escalate_model_explicit: bool = False
     synthesize_model_explicit: bool = False
@@ -210,10 +241,10 @@ class SwarmConfig:
         )
         if not tier_active:
             return
-        if not self.escalate_model_explicit and self.escalate_model == _DEFAULT_ESCALATE_MODEL:
-            self.escalate_model = _TIER_ESCALATE_MODEL
-        if not self.synthesize_model_explicit and self.synthesize_model == _DEFAULT_SYNTHESIZE_MODEL:
-            self.synthesize_model = _TIER_SYNTHESIZE_MODEL
+        if not self.escalate_model_explicit and self.escalate_model == default_escalate_model():
+            self.escalate_model = tier_escalate_model()
+        if not self.synthesize_model_explicit and self.synthesize_model == default_synthesize_model():
+            self.synthesize_model = tier_synthesize_model()
         if self.decompose_max_tokens == 1200:
             self.decompose_max_tokens = _TIER_DECOMPOSE_MAX_TOKENS
         if self.synthesize_max_tokens == 1400:
