@@ -17,16 +17,28 @@ Two counters (``--count``; the job name picks the default):
   ``MNEMOSYNE_GATE_REFIRE_MIN`` (default 1) without a rise for
   ``MNEMOSYNE_GATE_REFIRE_HOURS`` (default 6) since the last fire: a sleep that
   was skipped or failed is asked for again, at most once per cooldown.
-* ``new`` (``mnemosyne-session-summarizer``): every working_memory row, any age,
-  consolidated or not. Rows only accumulate, so a rise is exactly the rows
-  written since the last look. Counting ``eligible`` here made the summarizer
-  wait until rows were ~84 h old.
+* ``new`` (``mnemosyne-session-summarizer``): a ``MAX(rowid)`` watermark
+  (``<bank>.rowid``). It fires when rows not written by the summarizer appear
+  above the watermark, any age, consolidated or not, and reports how many.
+  A ``COUNT(*)`` let trim deletes or a dedup that rewrites a row's source mask
+  new rows; counting ``eligible`` made the summarizer wait until rows were
+  ~84 h old. First run after upgrading from the count-based state (a
+  ``<bank>.count`` and no ``<bank>.rowid``): the watermark starts at the
+  current maximum without firing, so the upgrade is not one huge jump. If the
+  maximum falls below the watermark (rows deleted at the top) it is reset
+  there without firing.
 
 Both exclude rows with source ``session-summary`` (what the summarizer writes
 itself), so the jobs do not re-fire on their own output.
 
 * Every observed count is stored, so a drop resets the baseline instead of
   silencing the gate.
+* A state file that cannot be written makes that bank ``blind`` (WARNING) and
+  leaves no ``.tmp`` behind; the other banks are still reported. ``.fired`` is
+  written before ``.count``, so a failed write never consumes growth that was
+  not reported: the next run sees the same growth again.
+* Bad ``MNEMOSYNE_GATE_REFIRE_MIN`` (integer >= 1) or ``..._HOURS`` (> 0) fall
+  back to the defaults with a note on stderr (stdout is what the agent reads).
 * State is per job (``<state dir>/<job>/<bank>.count``, and ``<bank>.fired``
   with the last fire time). Two jobs sharing one file meant the first consumed
   the growth and the second never fired.
@@ -104,9 +116,33 @@ def _utc_naive(now: datetime) -> datetime:
     return now.astimezone(timezone.utc).replace(tzinfo=None)
 
 
+DEFAULT_REFIRE_MIN = 1
+DEFAULT_REFIRE_HOURS = 6.0
+
+
 def _refire_rules() -> "tuple[int, timedelta]":
-    return (int(os.environ.get("MNEMOSYNE_GATE_REFIRE_MIN") or "1"),
-            timedelta(hours=float(os.environ.get("MNEMOSYNE_GATE_REFIRE_HOURS") or "6")))
+    raw_min = os.environ.get("MNEMOSYNE_GATE_REFIRE_MIN") or ""
+    raw_hours = os.environ.get("MNEMOSYNE_GATE_REFIRE_HOURS") or ""
+    refire_min, hours = DEFAULT_REFIRE_MIN, DEFAULT_REFIRE_HOURS
+    if raw_min.strip():
+        try:
+            refire_min = int(raw_min)
+            if refire_min < 1:
+                raise ValueError
+        except ValueError:
+            refire_min = DEFAULT_REFIRE_MIN
+            sys.stderr.write(f"note: MNEMOSYNE_GATE_REFIRE_MIN={raw_min!r} is not an integer "
+                             f">= 1; using {DEFAULT_REFIRE_MIN}\n")
+    if raw_hours.strip():
+        try:
+            hours = float(raw_hours)
+            if not hours > 0 or hours == float("inf"):
+                raise ValueError
+        except ValueError:
+            hours = DEFAULT_REFIRE_HOURS
+            sys.stderr.write(f"note: MNEMOSYNE_GATE_REFIRE_HOURS={raw_hours!r} is not a number "
+                             f"> 0; using {DEFAULT_REFIRE_HOURS:g}\n")
+    return refire_min, timedelta(hours=hours)
 
 
 def state_dir(job: str) -> Path:
@@ -131,10 +167,18 @@ def _read_fired(path: Path) -> "datetime | None":
 
 
 def _write_state(path: Path, value: "int | str") -> None:
+    """Atomic write; on failure the ``.tmp`` is removed and the OSError raised."""
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_suffix(path.suffix + ".tmp")
-    tmp.write_text(str(value))
-    os.replace(tmp, path)
+    try:
+        tmp.write_text(str(value))
+        os.replace(tmp, path)
+    except OSError:
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+        raise
 
 
 def _ro_uri(db: Path) -> str:
@@ -170,14 +214,35 @@ def eligible_count(name: str, now: datetime | None = None,
                   f"AND superseded_by IS NULL AND ", (cutoff,))
 
 
-def new_count(name: str) -> "tuple[int | None, str | None]":
-    """All working_memory rows not written by the summarizer, or (None, reason)."""
-    return _count(name, "", ())
+def new_rows_since(name: str, watermark: int) -> "tuple[tuple[int, int] | None, str | None]":
+    """(MAX(rowid) over all rows, rows above ``watermark`` not written by the
+    summarizer), or (None, reason)."""
+    db = banks.bank_db(name)
+    if not db.exists():
+        return None, f"bank DB not found: {db}"
+    marks = ",".join("?" * len(SELF_SOURCES))
+    try:
+        conn = sqlite3.connect(_ro_uri(db), uri=True, timeout=10)
+        try:
+            top = conn.execute("SELECT COALESCE(MAX(rowid), 0) FROM working_memory").fetchone()[0]
+            new = conn.execute(
+                f"SELECT COUNT(*) FROM working_memory WHERE rowid > ? "
+                f"AND COALESCE(source, '') NOT IN ({marks})", (watermark, *SELF_SOURCES)).fetchone()[0]
+        finally:
+            conn.close()
+    except sqlite3.Error as exc:
+        return None, f"{db} query failed: {exc!r}"
+    return (int(top), int(new)), None
+
+
+def _state_error(path: Path, exc: OSError) -> str:
+    return f"gate state not writable: {path} ({type(exc).__name__})"
 
 
 def evaluate(job: str, now: datetime | None = None, counter: str | None = None) -> dict:
-    """One gate pass: {"grew": [(bank, last, current)],
-    "pending": [(bank, current, last fire or None)], "blind": [(bank, reason)]}."""
+    """One gate pass: {"grew": [(bank, last, current)] ("new": (bank, watermark,
+    max rowid, new rows)), "pending": [(bank, current, last fire or None)],
+    "blind": [(bank, reason)]}."""
     sdir = state_dir(job)
     counter = counter or JOB_COUNTERS.get(job, "eligible")
     if counter not in COUNTERS:
@@ -188,39 +253,88 @@ def evaluate(job: str, now: datetime | None = None, counter: str | None = None) 
     refire_min, cooldown = _refire_rules()
     grew, pending, blind = [], [], []
     for name, _ in banks.BANKS:
-        state_file = sdir / f"{name}.count"
-        fired_file = sdir / f"{name}.fired"
-        last = _read_state(state_file)
-        if counter == "new":
-            current, err = new_count(name)
-        else:
-            current, err = eligible_count(name, now, rules)
-        if current is None:
-            seen = last is not None
-            if name in banks.REQUIRED or seen or not err.startswith("bank DB not found"):
-                blind.append((name, err))
-            continue
-        _write_state(state_file, current)
-        base = last or 0
-        if current > base:
-            grew.append((name, base, current))
-            _write_state(fired_file, stamp.strftime(_TS_FMT))
-        elif counter == "eligible" and current >= refire_min:
-            fired = _read_fired(fired_file)
-            if fired is None or stamp - fired >= cooldown:
-                pending.append((name, current, fired))
-                _write_state(fired_file, stamp.strftime(_TS_FMT))
+        try:
+            if counter == "new":
+                _evaluate_new(sdir, name, grew, blind)
+            else:
+                _evaluate_eligible(sdir, name, now, stamp, rules, refire_min, cooldown,
+                                   grew, pending, blind)
+        except _StateWriteError as exc:
+            blind.append((name, str(exc)))
     return {"grew": grew, "pending": pending, "blind": blind, "counter": counter}
+
+
+class _StateWriteError(Exception):
+    pass
+
+
+def _write(path: Path, value: "int | str") -> None:
+    try:
+        _write_state(path, value)
+    except OSError as exc:
+        raise _StateWriteError(_state_error(path, exc)) from exc
+
+
+def _missing_is_silent(name: str, seen: bool, err: str) -> bool:
+    return not (name in banks.REQUIRED or seen or not err.startswith("bank DB not found"))
+
+
+def _evaluate_eligible(sdir, name, now, stamp, rules, refire_min, cooldown,
+                       grew, pending, blind) -> None:
+    state_file = sdir / f"{name}.count"
+    fired_file = sdir / f"{name}.fired"
+    last = _read_state(state_file)
+    current, err = eligible_count(name, now, rules)
+    if current is None:
+        if not _missing_is_silent(name, last is not None, err):
+            blind.append((name, err))
+        return
+    base = last or 0
+    if current > base:
+        _write(fired_file, stamp.strftime(_TS_FMT))     # before the count: see docstring
+        _write(state_file, current)
+        grew.append((name, base, current))
+        return
+    if current >= refire_min:
+        fired = _read_fired(fired_file)
+        if fired is None or stamp - fired >= cooldown:
+            _write(fired_file, stamp.strftime(_TS_FMT))
+            _write(state_file, current)
+            pending.append((name, current, fired))
+            return
+    _write(state_file, current)
+
+
+def _evaluate_new(sdir, name, grew, blind) -> None:
+    mark_file = sdir / f"{name}.rowid"
+    mark = _read_state(mark_file)
+    legacy = mark is None and _read_state(sdir / f"{name}.count") is not None
+    got, err = new_rows_since(name, mark or 0)
+    if got is None:
+        if not _missing_is_silent(name, mark is not None or legacy, err):
+            blind.append((name, err))
+        return
+    top, new = got
+    # Always move to the current maximum: past the summarizer's own rows, and
+    # back down when rows were deleted at the top (nothing above it is new).
+    _write(mark_file, top)
+    if legacy:                          # upgrade from .count: baseline, no fire
+        return
+    if new > 0:
+        grew.append((name, mark or 0, top, new))
 
 
 def check(job: str, now: datetime | None = None, counter: str | None = None) -> str:
     result = evaluate(job, now, counter)
     lines = []
     if result["grew"]:
-        detail = ", ".join(f"{n}: {b}->{c} (+{c - b})" for n, b, c in result["grew"])
-        names = ", ".join(n for n, _, _ in result["grew"])
-        head = ("working_memory grew (new rows since last fire)" if result["counter"] == "new"
-                else "consolidatable working_memory grew")
+        if result["counter"] == "new":
+            detail = ", ".join(f"{g[0]}: +{g[3]} (rowid {g[1]}->{g[2]})" for g in result["grew"])
+            head = "working_memory grew (new rows since last fire)"
+        else:
+            detail = ", ".join(f"{g[0]}: {g[1]}->{g[2]} (+{g[2] - g[1]})" for g in result["grew"])
+            head = "consolidatable working_memory grew"
+        names = ", ".join(g[0] for g in result["grew"])
         lines.append(f"{head}: {detail}. Run mnemosyne_sleep now for bank(s): {names}.")
     if result["pending"]:
         detail = ", ".join(f"{n}: {c} eligible" for n, c, _ in result["pending"])
