@@ -8,7 +8,10 @@ Keys are sha256 over the model and the exact input (the text, or the full judge
 prompt), so a changed finding, prompt or model is a miss. The judge "model" is the
 whole provider chain call_llm would try (``memcheck.llm.judge_chain``), because the
 reply may come from any provider in it; each judge row also stores ``answered_by``,
-the provider and model that wrote it. Stdlib sqlite3. Fail-open: any cache error,
+the provider and model that wrote it. The key cannot see a LiteLLM proxy remapping
+an alias (e.g. ``loci-local``) to another model behind it: the chain names the alias.
+A reply from llm_gateway's direct-Ollama fallback (proxy unreachable) is therefore
+never cached (contradiction_llm skips it). Stdlib sqlite3. Fail-open: any cache error,
 or a row that does not decode, reads as a miss; a bad row is deleted and a failed
 write is dropped.
 """
@@ -90,6 +93,8 @@ class MemcheckCache:
                     vec = array("d", blob).tolist()
                 except (TypeError, ValueError) as exc:
                     _log.warning("memcheck cache: corrupt embedding row, treating as miss: %r", exc)
+                    bad.append((k,))
+                if vec == []:          # an empty blob decodes, but is no vector: a bad row
                     bad.append((k,))
             out.append(vec or None)
         self._write("DELETE FROM emb WHERE k = ?", bad)

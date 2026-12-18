@@ -730,3 +730,179 @@ def test_investigation_directory_is_found(monkeypatch, tmp_path):
     out = json.loads(server.memory_self_check(investigation_id="inv-a", record=False))
     assert out["investigation_id"] == "inv-a"
     assert out["counts"]["unsupported_observed"] == 3
+
+
+# --------------------------------------------------------------------------- #
+# review fixes 2 (PR #572): proxy-alias fallback, forced provider, budget env, empty blob
+# --------------------------------------------------------------------------- #
+import urllib.error  # noqa: E402
+
+import llm_gateway  # noqa: E402
+from loci.litellm_client import LiteLLMResponse  # noqa: E402
+
+PROXY = "http://proxy.invalid:4000"
+OLLAMA = "http://ollama.invalid:11434"
+FALLBACK_TAG = "gemma-local:4b"
+
+
+def _proxy_alias(monkeypatch, rig, proxy_up):
+    """The local tier is a proxy alias ("fake-judge") with a direct-Ollama fallback; only the transport is faked."""
+    sends = []
+
+    def target(model, ollama_base=None):
+        return llm_gateway.Target(PROXY, model, "k", True,
+                                  fallback=lambda: llm_gateway.Target(OLLAMA, FALLBACK_TAG))
+
+    def send(model, messages, *, base_url=None, **kw):
+        sends.append((base_url, model))
+        if base_url == PROXY and not proxy_up:
+            raise urllib.error.URLError(ConnectionRefusedError(10061, "refused"))
+        rig.now += STEP_S
+        return LiteLLMResponse(model=model, content=CONTRADICT, prompt_tokens=10, completion_tokens=5,
+                               total_tokens=15, latency_ms=1.0, raw={})
+    monkeypatch.setattr(mllm, "call_llm", _REAL_CALL_LLM)
+    monkeypatch.setattr(llm_gateway, "chat_target", target)
+    monkeypatch.setattr(llm_gateway.litellm_client, "call_litellm_proxy", send)
+    return sends
+
+
+def test_proxy_down_fallback_reports_the_ollama_tag(monkeypatch, tmp_path):
+    rig = Rig(monkeypatch, tmp_path)
+    sends = _proxy_alias(monkeypatch, rig, proxy_up=False)
+    report: dict = {}
+    assert _REAL_CALL_LLM("judge this", report=report) == CONTRADICT
+    assert sends == [(PROXY, "fake-judge"), (OLLAMA, FALLBACK_TAG)]
+    assert report == {"provider": "ollama", "model": FALLBACK_TAG, "fallback": True}
+
+
+def test_proxy_up_reports_the_alias(monkeypatch, tmp_path):
+    """Twin: the proxy answers; the report names the alias and no fallback."""
+    rig = Rig(monkeypatch, tmp_path)
+    sends = _proxy_alias(monkeypatch, rig, proxy_up=True)
+    report: dict = {}
+    assert _REAL_CALL_LLM("judge this", report=report) == CONTRADICT
+    assert sends == [(PROXY, "fake-judge")]
+    assert report == {"provider": "ollama", "model": "fake-judge"}
+
+
+def test_proxy_down_fallback_verdicts_are_not_cached(monkeypatch, tmp_path):
+    rig = Rig(monkeypatch, tmp_path)
+    sends = _proxy_alias(monkeypatch, rig, proxy_up=False)
+    out = rig.run(budget_s=0, record=False)
+    assert out["counts"]["contradiction"] == 9
+    assert sends.count((OLLAMA, FALLBACK_TAG)) == 9
+    assert _judge_rows(rig) == []
+    sends.clear()
+    rig.run(budget_s=0, record=False)
+    assert sends.count((OLLAMA, FALLBACK_TAG)) == 9      # judged again: nothing was served from the cache
+
+
+def test_proxy_up_verdicts_are_cached_with_the_alias(monkeypatch, tmp_path):
+    """Twin: the proxy answers; the verdicts are cached, named by the alias, and the re-run is free."""
+    rig = Rig(monkeypatch, tmp_path)
+    sends = _proxy_alias(monkeypatch, rig, proxy_up=True)
+    rig.run(budget_s=0, record=False)
+    assert [r["answered_by"] for r in _judge_rows(rig)] == [{"provider": "ollama", "model": "fake-judge"}] * 9
+    sends.clear()
+    rig.run(budget_s=0, record=False)
+    assert sends == []
+
+
+def test_fallback_judge_reply_names_the_tag(monkeypatch, tmp_path):
+    from memcheck.checks import contradiction_llm
+    rig = Rig(monkeypatch, tmp_path)
+    _proxy_alias(monkeypatch, rig, proxy_up=False)
+    reply = contradiction_llm._default_judge("judge this")
+    assert (str(reply), reply.answered_by) == (
+        CONTRADICT, {"provider": "ollama", "model": FALLBACK_TAG, "fallback": True})
+
+
+# --- MEMCHECK_LLM_PROVIDER forces the order ---
+def test_forced_provider_goes_first(monkeypatch, tmp_path):
+    Rig(monkeypatch, tmp_path)
+    _use_anthropic(monkeypatch, "claude-x")
+    monkeypatch.setenv("MEMCHECK_LLM_PROVIDER", "anthropic")
+    calls = []
+    monkeypatch.setattr(mllm, "_call_ollama", lambda *a, **k: calls.append("ollama") or "from-ollama")
+    monkeypatch.setattr(mllm, "_call_anthropic", lambda *a: calls.append("anthropic") or "from-anthropic")
+    report: dict = {}
+    assert _REAL_CALL_LLM("judge this", report=report) == "from-anthropic"
+    assert calls == ["anthropic"]
+    assert report == {"provider": "anthropic", "model": "claude-x"}
+    assert mllm.judge_chain() == [("anthropic", "claude-x"), ("ollama", "fake-judge")]
+
+
+def test_unforced_order_starts_with_ollama(monkeypatch, tmp_path):
+    """Twin: same keys, no MEMCHECK_LLM_PROVIDER: Ollama is tried first."""
+    Rig(monkeypatch, tmp_path)
+    _use_anthropic(monkeypatch, "claude-x")
+    calls = []
+    monkeypatch.setattr(mllm, "_call_ollama", lambda *a, **k: calls.append("ollama") or "from-ollama")
+    monkeypatch.setattr(mllm, "_call_anthropic", lambda *a: calls.append("anthropic") or "from-anthropic")
+    report: dict = {}
+    assert _REAL_CALL_LLM("judge this", report=report) == "from-ollama"
+    assert calls == ["ollama"]
+    assert mllm.judge_chain() == [("ollama", "fake-judge"), ("anthropic", "claude-x")]
+
+
+def test_forced_unknown_provider_maps_to_the_local_tier(monkeypatch, tmp_path):
+    Rig(monkeypatch, tmp_path)
+    _use_anthropic(monkeypatch, "claude-x")
+    monkeypatch.setenv("MEMCHECK_LLM_PROVIDER", "LMStudio")
+    calls = []
+    monkeypatch.setattr(mllm, "_call_ollama", lambda *a, **k: calls.append("local") or "from-local")
+    monkeypatch.setattr(mllm, "_call_anthropic", lambda *a: calls.append("anthropic") or "from-anthropic")
+    report: dict = {}
+    assert _REAL_CALL_LLM("judge this", report=report) == "from-local"
+    assert calls == ["local"]
+    assert report == {"provider": "lmstudio", "model": "fake-judge"}
+    assert mllm.judge_chain() == [("lmstudio", "fake-judge"), ("ollama", "fake-judge"),
+                                  ("anthropic", "claude-x")]
+
+
+# --- LOCI_SELF_CHECK_BUDGET_S: nan / inf / negative fall back to the default ---
+@pytest.mark.parametrize("raw", ["nan", "inf", "-1"])
+def test_unusable_budget_env_falls_back_to_default(monkeypatch, tmp_path, raw):
+    rig = Rig(monkeypatch, tmp_path)
+    monkeypatch.setenv("LOCI_SELF_CHECK_BUDGET_S", raw)
+    out = rig.run()
+    assert "error" not in out
+    assert out["budget"]["budget_s"] == 150.0
+    assert out["degraded"] is True
+    assert out["degraded_checks"] == [
+        f"budget: LOCI_SELF_CHECK_BUDGET_S={raw!r} is not a finite number >= 0; used the default 150 s"]
+
+
+@pytest.mark.parametrize("raw, used", [("0", None), ("7.5", 7.5)])
+def test_usable_budget_env_is_used(monkeypatch, tmp_path, raw, used):
+    """Twin: zero (no budget) and a finite positive value are taken as given, with no note."""
+    rig = Rig(monkeypatch, tmp_path)
+    monkeypatch.setenv("LOCI_SELF_CHECK_BUDGET_S", raw)
+    out = rig.run()
+    assert out["budget"]["budget_s"] == used
+    assert out["degraded_checks"] == []
+
+
+@pytest.mark.parametrize("value", [float("nan"), float("inf")])
+def test_non_finite_budget_argument_is_rejected(monkeypatch, tmp_path, value):
+    Rig(monkeypatch, tmp_path)
+    out = json.loads(server.memory_self_check(record=False, budget_s=value))
+    assert out == {"error": f"budget_s must be a finite number >= 0 (0 = no budget), got {value:g}"}
+
+
+# --- an empty embedding blob is a miss and is deleted ---
+def test_empty_embedding_blob_is_deleted(tmp_path):
+    cache = MemcheckCache(tmp_path / "c.sqlite", embed_model="e", judge_model="j")
+    cache.put_vectors(["t", "u"], [[1.0, 2.0], [3.0]])
+    cache.close()
+    db = sqlite3.connect(str(tmp_path / "c.sqlite"))
+    db.execute("UPDATE emb SET v = ? WHERE v = ?", (b"", __import__("array").array("d", [1.0, 2.0]).tobytes()))
+    db.commit()
+    db.close()
+    assert cache.get_vectors(["t", "u"]) == [None, [3.0]]
+    cache.close()
+    db = sqlite3.connect(str(tmp_path / "c.sqlite"))
+    try:
+        assert db.execute("SELECT COUNT(*) FROM emb").fetchone()[0] == 1
+    finally:
+        db.close()

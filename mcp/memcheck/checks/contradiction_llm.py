@@ -94,6 +94,8 @@ def _default_judge(prompt: str):
     reply = JudgeReply(out)
     if report.get("provider"):
         reply.answered_by = {"provider": report["provider"], "model": report.get("model")}
+        if report.get("fallback"):
+            reply.answered_by["fallback"] = True
     return reply
 
 
@@ -265,7 +267,10 @@ def _gate_and_judge(
             answered_by = getattr(reply, "answered_by", None)
             if answered_by:
                 parsed = {**parsed, "answered_by": answered_by}
-            if cache is not None:
+            # A reply from llm_gateway's direct-Ollama fallback (the proxy alias was
+            # unreachable) is not cached: the cache key names the alias's chain, not
+            # the tag that answered, so it would be served as the alias's verdict.
+            if cache is not None and not (answered_by or {}).get("fallback"):
                 cache.put_judgement(prompt, parsed)
         if not bool(parsed.get("contradict")):
             continue

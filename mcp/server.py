@@ -6468,24 +6468,35 @@ _self_check_clock = time.monotonic
 
 
 def _self_check_budget(budget_s: Optional[float], notes: Optional[list] = None) -> Optional[float]:
-    """Seconds of budget, or None for no budget. Raises ValueError on a negative value.
+    """Seconds of budget, or None for no budget. Raises ValueError on a negative or
+    non-finite ``budget_s`` argument.
 
-    A non-numeric LOCI_SELF_CHECK_BUDGET_S falls back to the default and appends a
-    degraded note to ``notes``: a typo in the env must not disable the tool.
+    A LOCI_SELF_CHECK_BUDGET_S that is not a number, or is nan, inf or negative, falls
+    back to the default and appends a degraded note to ``notes``: a typo in the env must
+    not disable the tool (nan meant no budget, -1 an error on every call).
     """
     if budget_s is None:
         raw = os.environ.get("LOCI_SELF_CHECK_BUDGET_S", "").strip()
         budget_s = _SELF_CHECK_DEFAULT_BUDGET_S
         if raw:
+            why = None
             try:
-                budget_s = float(raw)
+                value = float(raw)
             except ValueError:
-                if notes is not None:
-                    notes.append(f"budget: LOCI_SELF_CHECK_BUDGET_S={raw!r} is not a number; "
-                                 f"used the default {_SELF_CHECK_DEFAULT_BUDGET_S:g} s")
+                why = "is not a number"
+            else:
+                if math.isfinite(value) and value >= 0:
+                    budget_s = value
+                else:
+                    why = "is not a finite number >= 0"
+            if why and notes is not None:
+                notes.append(f"budget: LOCI_SELF_CHECK_BUDGET_S={raw!r} {why}; "
+                             f"used the default {_SELF_CHECK_DEFAULT_BUDGET_S:g} s")
     budget_s = float(budget_s)
     if budget_s < 0:
         raise ValueError(f"budget_s must be >= 0 (0 = no budget), got {budget_s:g}")
+    if not math.isfinite(budget_s):
+        raise ValueError(f"budget_s must be a finite number >= 0 (0 = no budget), got {budget_s:g}")
     return budget_s or None
 
 

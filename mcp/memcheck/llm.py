@@ -311,8 +311,8 @@ def call_llm(
                 out = _call_openrouter(prompt, json_mode, timeout, max_tokens, answered=answered)
                 answered_model = answered.get("model") or _openrouter_models()
             else:
-                out = _call_ollama(prompt, json_mode, timeout, model=model)
-                answered_model = model or _llm_model()
+                out = _call_ollama(prompt, json_mode, timeout, model=model, answered=answered)
+                answered_model = answered.get("model") or model or _llm_model()
         except Exception as exc:  # noqa: BLE001 — fail-open, but say which one
             _log.warning("call_llm provider=%s raised, trying next: %r", provider, exc)
             continue
@@ -320,6 +320,8 @@ def call_llm(
             if report is not None:
                 report["provider"] = provider
                 report["model"] = answered_model
+                if answered.get("fallback"):
+                    report["fallback"] = True
             return out
         _log.warning("call_llm provider=%s returned nothing, trying next", provider)
     _log.warning("call_llm: every provider failed (tried %s)", ", ".join(order))
@@ -327,8 +329,13 @@ def call_llm(
 
 
 def _call_ollama(prompt: str, json_mode: bool, timeout: float,
-                 model: str | None = None) -> str | None:
-    """The local tier: the proxy's local model, else an Ollama tag."""
+                 model: str | None = None, answered: dict | None = None) -> str | None:
+    """The local tier: the proxy's local model, else an Ollama tag.
+
+    When the model is a proxy alias and the proxy cannot be connected to, llm_gateway
+    answers from a direct Ollama tag and marks ``raw["loci_fallback_model"]``. That tag,
+    not the alias, answered: ``answered`` gets ``{"model": <tag>, "fallback": True}`` so
+    the caller can report it and not cache the reply under the alias's chain."""
     model = model or _llm_model()
     target = llm_gateway.chat_target(model, _ollama_gen_base)
     try:
@@ -339,6 +346,10 @@ def _call_ollama(prompt: str, json_mode: bool, timeout: float,
         _log.debug("local llm call to %s failed, degrading to None: %r", target.base, exc)
         return None
     _warn_if_truncated(prompt, resp.prompt_tokens, model)
+    fallback = (resp.raw or {}).get("loci_fallback_model") if isinstance(resp.raw, dict) else None
+    if fallback and answered is not None:
+        answered["model"] = str(fallback)
+        answered["fallback"] = True
     return resp.content.strip() or None
 
 
