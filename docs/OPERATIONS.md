@@ -463,9 +463,13 @@ source `session-summary`); sleep stamps `consolidated_at` rather than deleting, 
 count drops after a sleep. It fires on a rise, and again while the count stays at or
 above `MNEMOSYNE_GATE_REFIRE_MIN` (default 1) with no rise for
 `MNEMOSYNE_GATE_REFIRE_HOURS` (default 6) since its last fire (`<bank>.fired`), so a
-skipped or failed sleep is asked for again. The summarizer gate counts every
-working_memory row not written by itself, any age, so it fires on the rows written since
-its last look instead of waiting ~84 h for them to pass the sleep cutoff. Every observed
+skipped or failed sleep is asked for again. The summarizer gate keeps a `MAX(rowid)`
+watermark (`<bank>.rowid`) and fires on rows above it not written by itself, any age, so
+it fires on the rows written since its last look instead of waiting ~84 h for them to
+pass the sleep cutoff, and trims or source rewrites cannot mask new rows (the first run
+after upgrading from `<bank>.count` starts the watermark silently). A state file that
+cannot be written reports that bank as a WARNING; bad `MNEMOSYNE_GATE_REFIRE_*` values
+fall back to the defaults with a note on stderr. Every observed
 count is stored, so a drop resets the baseline. Bank names and
 paths come from `scripts/mnemosyne_banks.py`, the same list `mnemosyne_sleep_all.sh`
 iterates; the prompts sleep exactly the banks the gate names. They differ in the

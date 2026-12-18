@@ -205,12 +205,13 @@ def test_a_sleep_rewrites_the_stored_count(env):
 
 
 def test_the_summarizers_own_writes_do_not_refire_the_gate(env):
-    data, _ = env
+    data, state = env
     _add(data, "default", 6)
-    assert run_gate(JOB_B) == new_rows("default: 0->6 (+6)", "default")
+    assert run_gate(JOB_B) == new_rows("default: +6 (rowid 0->6)", "default")
     _add(data, "default", 4, source="session-summary", prefix="sum")
     _add(data, "default", 2, ts=_recent(), source="session-summary", prefix="sumnew")
     assert run_gate(JOB_B) == ""
+    assert (state / JOB_B / "default.rowid").read_text() == "12"   # watermark passes them
 
 
 def test_other_new_rows_do_refire_the_gate(env):
@@ -220,7 +221,7 @@ def test_other_new_rows_do_refire_the_gate(env):
     run_gate(JOB_B)
     _add(data, "default", 4, source="loci-mcp", prefix="more")
     _add(data, "default", 2, ts=_recent(), source="loci-mcp", prefix="morenew")
-    assert run_gate(JOB_B) == new_rows("default: 6->12 (+6)", "default")
+    assert run_gate(JOB_B) == new_rows("default: +6 (rowid 6->12)", "default")
 
 
 # ── one state per job ────────────────────────────────────────────────────────
@@ -230,7 +231,7 @@ def test_two_jobs_do_not_share_state(env):
     data, state = env
     _add(data, "default", 12)
     assert run_gate(JOB_A) == grew("default: 0->12 (+12)", "default")
-    assert run_gate(JOB_B) == new_rows("default: 0->12 (+12)", "default")
+    assert run_gate(JOB_B) == new_rows("default: +12 (rowid 0->12)", "default")
     assert run_gate(JOB_A) == ""
     assert run_gate(JOB_B) == ""
     assert sorted(p.name for p in state.iterdir()) == sorted([JOB_A, JOB_B])
@@ -337,36 +338,35 @@ def test_summarizer_fires_on_rows_younger_than_the_sleep_cutoff(env):
     data, state = env
     _add(data, "default", 3, ts=_recent(), prefix="new")
     assert run_gate(JOB_A) == ""
-    assert run_gate(JOB_B) == new_rows("default: 0->3 (+3)", "default")
+    assert run_gate(JOB_B) == new_rows("default: +3 (rowid 0->3)", "default")
     assert (state / JOB_A / "default.count").read_text() == "0"
-    assert (state / JOB_B / "default.count").read_text() == "3"
+    assert (state / JOB_B / "default.rowid").read_text() == "3"
 
 
 def test_summarizer_count_ignores_a_sleep_and_counts_only_later_rows(env):
     data, state = env
     _add(data, "default", 6)
-    assert run_gate(JOB_B) == new_rows("default: 0->6 (+6)", "default")
+    assert run_gate(JOB_B) == new_rows("default: +6 (rowid 0->6)", "default")
     _sleep_consolidates(data, "default", 6)
     assert run_gate(JOB_B) == ""
     _add(data, "default", 2, ts=_recent(), prefix="later")
-    assert run_gate(JOB_B) == new_rows("default: 6->8 (+2)", "default")
-    assert (state / JOB_B / "default.count").read_text() == "8"
+    assert run_gate(JOB_B) == new_rows("default: +2 (rowid 6->8)", "default")
+    assert (state / JOB_B / "default.rowid").read_text() == "8"
 
 
 def test_summarizer_does_not_refire_without_new_rows(env):
     data, _ = env
     _add(data, "default", 6)
-    assert gate.check(JOB_B, T0) == new_rows("default: 0->6 (+6)", "default")
+    assert gate.check(JOB_B, T0) == new_rows("default: +6 (rowid 0->6)", "default")
     assert gate.check(JOB_B, T0 + timedelta(hours=7)) == ""
     _add(data, "default", 1, prefix="more")
-    assert gate.check(JOB_B, T0 + timedelta(hours=8)) == new_rows("default: 6->7 (+1)", "default")
+    assert gate.check(JOB_B, T0 + timedelta(hours=8)) == new_rows("default: +1 (rowid 6->7)", "default")
 
 
 def test_count_flag_overrides_the_jobs_default_counter(env):
     data, _ = env
     _add(data, "default", 2, ts=_recent(), prefix="new")
-    assert run_gate_args(["--job", "custom", "--count", "new"]) == new_rows(
-        "default: 0->2 (+2)", "default")
+    assert run_gate_args(["--job", "custom", "--count", "new"]) == new_rows("default: +2 (rowid 0->2)", "default")
     assert run_gate_args(["--job", "custom2", "--count", "eligible"]) == ""
 
 
@@ -449,12 +449,181 @@ def test_growth_and_pending_in_different_banks_both_print(env):
         + pending("default: 4 eligible", "2026-12-17 12:00:00", "default"))
 
 
+# ── review fixes 2: state writes, env fallbacks, rowid watermark ─────────────
+
+def _replace_onto_dir_error(tmp_path) -> str:
+    """The OSError class this platform raises for os.replace(file, directory)."""
+    d = tmp_path / "probe-dir"
+    d.mkdir()
+    f = tmp_path / "probe-file"
+    f.write_text("x")
+    try:
+        os.replace(f, d)
+    except OSError as exc:
+        return type(exc).__name__
+    raise AssertionError("os.replace onto a directory succeeded")
+
+
+def _tmp_files(state):
+    return sorted(p.name for p in state.rglob("*.tmp"))
+
+
+def test_an_unwritable_state_file_blinds_only_that_bank(env, tmp_path):
+    """default.fired cannot be written: default is reported blind, dama-gotchi
+    still fires, no .tmp is left, and default's growth is not consumed."""
+    data, state = env
+    exc_name = _replace_onto_dir_error(tmp_path)
+    _add(data, "default", 5)
+    _add(data, "dama-gotchi", 3)
+    fired = state / JOB_A / "default.fired"
+    fired.mkdir(parents=True)
+    assert run_gate(JOB_A) == (
+        grew("dama-gotchi: 0->3 (+3)", "dama-gotchi")
+        + f"WARNING: working_memory could not be read for default (gate state not writable: "
+          f"{fired} ({exc_name})). This is NOT idle -- that bank is unmonitored until the "
+          "probe is fixed.\n")
+    assert _tmp_files(state) == []
+    assert not (state / JOB_A / "default.count").exists()
+    fired.rmdir()
+    assert run_gate(JOB_A) == grew("default: 0->5 (+5)", "default")
+
+
+def test_writable_state_reports_both_banks(env):
+    """Twin: the same fixture with writable state."""
+    data, state = env
+    _add(data, "default", 5)
+    _add(data, "dama-gotchi", 3)
+    assert run_gate(JOB_A) == grew("default: 0->5 (+5), dama-gotchi: 0->3 (+3)",
+                                   "default, dama-gotchi")
+    assert _tmp_files(state) == []
+
+
+def test_an_unwritable_watermark_blinds_the_summarizer_bank(env, tmp_path):
+    data, state = env
+    exc_name = _replace_onto_dir_error(tmp_path)
+    _add(data, "default", 4)
+    mark = state / JOB_B / "default.rowid"
+    mark.mkdir(parents=True)
+    assert run_gate(JOB_B) == (
+        f"WARNING: working_memory could not be read for default (gate state not writable: "
+        f"{mark} ({exc_name})). This is NOT idle -- that bank is unmonitored until the "
+        "probe is fixed.\n")
+    mark.rmdir()
+    assert run_gate(JOB_B) == new_rows("default: +4 (rowid 0->4)", "default")
+
+
+@pytest.mark.parametrize("raw_min,raw_hours,notes", [
+    ("0", "0", ["note: MNEMOSYNE_GATE_REFIRE_MIN='0' is not an integer >= 1; using 1",
+                "note: MNEMOSYNE_GATE_REFIRE_HOURS='0' is not a number > 0; using 6"]),
+    ("many", "-2", ["note: MNEMOSYNE_GATE_REFIRE_MIN='many' is not an integer >= 1; using 1",
+                    "note: MNEMOSYNE_GATE_REFIRE_HOURS='-2' is not a number > 0; using 6"]),
+    ("1.5", "nan", ["note: MNEMOSYNE_GATE_REFIRE_MIN='1.5' is not an integer >= 1; using 1",
+                    "note: MNEMOSYNE_GATE_REFIRE_HOURS='nan' is not a number > 0; using 6"]),
+])
+def test_bad_refire_settings_fall_back_to_the_defaults_with_a_note(env, monkeypatch,
+                                                                    raw_min, raw_hours, notes):
+    monkeypatch.setenv("MNEMOSYNE_GATE_REFIRE_MIN", raw_min)
+    monkeypatch.setenv("MNEMOSYNE_GATE_REFIRE_HOURS", raw_hours)
+    data, _ = env
+    _add(data, "default", 3)
+    err = io.StringIO()
+    with contextlib.redirect_stderr(err):
+        assert gate.check(JOB_A, T0) == grew("default: 0->3 (+3)", "default")
+        assert gate.check(JOB_A, T0 + timedelta(hours=5, minutes=59)) == ""
+        assert gate.check(JOB_A, T0 + timedelta(hours=6)) == pending(
+            "default: 3 eligible", "2026-12-17 12:00:00", "default")
+    assert err.getvalue().splitlines() == notes * 3
+
+
+def test_good_refire_settings_are_used_without_a_note(env, monkeypatch):
+    """Twin: valid values apply (1 h cooldown) and print nothing to stderr."""
+    monkeypatch.setenv("MNEMOSYNE_GATE_REFIRE_MIN", "1")
+    monkeypatch.setenv("MNEMOSYNE_GATE_REFIRE_HOURS", "0.5")
+    data, _ = env
+    _add(data, "default", 3)
+    err = io.StringIO()
+    with contextlib.redirect_stderr(err):
+        assert gate.check(JOB_A, T0) == grew("default: 0->3 (+3)", "default")
+        assert gate.check(JOB_A, T0 + timedelta(minutes=30)) == pending(
+            "default: 3 eligible", "2026-12-17 12:00:00", "default")
+    assert err.getvalue() == ""
+
+
+def _sql(data, bank, stmt, args=()):
+    conn = sqlite3.connect(_db(data, bank))
+    conn.execute(stmt, args)
+    conn.commit()
+    conn.close()
+
+
+def test_new_rows_are_seen_when_a_trim_deletes_older_rows(env):
+    """6 rows, then 3 old rows trimmed and 2 written: COUNT(*) went 6 -> 5 and
+    masked the 2 new rows; the watermark sees them."""
+    data, _ = env
+    _add(data, "default", 6)
+    assert run_gate(JOB_B) == new_rows("default: +6 (rowid 0->6)", "default")
+    _sql(data, "default", "DELETE FROM working_memory WHERE rowid <= 3")
+    _add(data, "default", 2, ts=_recent(), prefix="new")
+    assert run_gate(JOB_B) == new_rows("default: +2 (rowid 6->8)", "default")
+
+
+def test_new_rows_are_seen_when_a_dedup_rewrites_a_source(env):
+    data, _ = env
+    _add(data, "default", 6)
+    run_gate(JOB_B)
+    _sql(data, "default", "UPDATE working_memory SET source = 'session-summary' WHERE rowid = 2")
+    _add(data, "default", 1, ts=_recent(), prefix="new")
+    assert run_gate(JOB_B) == new_rows("default: +1 (rowid 6->7)", "default")
+
+
+def test_a_trim_alone_does_not_fire(env):
+    """Twin of the two above: deletions and rewrites without new rows are silent."""
+    data, state = env
+    _add(data, "default", 6)
+    run_gate(JOB_B)
+    _sql(data, "default", "DELETE FROM working_memory WHERE rowid <= 3")
+    _sql(data, "default", "UPDATE working_memory SET source = 'session-summary' WHERE rowid = 4")
+    assert run_gate(JOB_B) == ""
+    assert (state / JOB_B / "default.rowid").read_text() == "6"
+
+
+def test_rows_deleted_at_the_top_reset_the_watermark_without_firing(env):
+    data, state = env
+    _add(data, "default", 6)
+    run_gate(JOB_B)
+    _sql(data, "default", "DELETE FROM working_memory WHERE rowid >= 5")
+    assert run_gate(JOB_B) == ""
+    assert (state / JOB_B / "default.rowid").read_text() == "4"
+    _add(data, "default", 1, prefix="new")
+    assert run_gate(JOB_B) == new_rows("default: +1 (rowid 4->5)", "default")
+
+
+def test_upgrade_from_the_count_state_does_not_fire_one_big_jump(env):
+    """The count-based gate left default.count; the first watermark run starts
+    at the current maximum silently, later rows fire normally."""
+    data, state = env
+    _add(data, "default", 8)
+    (state / JOB_B).mkdir(parents=True)
+    (state / JOB_B / "default.count").write_text("6")
+    assert run_gate(JOB_B) == ""
+    assert (state / JOB_B / "default.rowid").read_text() == "8"
+    _add(data, "default", 1, prefix="new")
+    assert run_gate(JOB_B) == new_rows("default: +1 (rowid 8->9)", "default")
+
+
+def test_a_fresh_install_fires_on_every_existing_row(env):
+    """Twin: no state at all (not an upgrade) reports the rows already there."""
+    data, state = env
+    _add(data, "default", 8)
+    assert run_gate(JOB_B) == new_rows("default: +8 (rowid 0->8)", "default")
+
+
 # ── wrappers and the jobs file ───────────────────────────────────────────────
 
 @pytest.mark.parametrize("wrapper,job,expected", [
     ("mnemosyne_gate_consolidation.py", JOB_A, grew("default: 0->5 (+5)", "default")),
     ("mnemosyne_gate_session_summarizer.py", JOB_B,
-     new_rows("default: 0->8 (+8)", "default")),
+     new_rows("default: +8 (rowid 0->8)", "default")),
 ])
 def test_wrapper_uses_its_own_job_state(env, wrapper, job, expected):
     """5 old rows + 3 written in the last hour: consolidation counts the 5 a sleep
