@@ -86,10 +86,14 @@ _SECRET_KEY_RE = re.compile(
 # is taken whole, '"' included ({a" b}). A brace closed by '}' then ';' is an ODBC value even across a '", "'
 # ({a", "b};Uid=x). Otherwise it never crosses a JSON boundary -- '", "', '": "', or a '"}' followed by , ] } or the
 # end of the text -- so an unterminated brace inside a JSON string stops there. At the end of the text that makes
-# Pwd={a"} keep its last '"' and Pwd={a", "b} keep its tail: both read exactly like JSON closing, and JSON wins.
-# In an unquoted value a '"' followed by whitespace , ; } ] ends the token: it closes the JSON string the pair sits
-# in. Any other '"' is part of the secret (hun"ter2).
-_MID_QUOTE = r"\"(?=[^\s,;}\]])"
+# Pwd={a"} keep its last '"' and Pwd={a", "b} keep its tail: both read exactly like JSON closing, and JSON wins;
+# Pwd={a"},Uid=x keeps '"},' too (ODBC separates pairs with ';'). The ';'-closed form may cross JSON strings
+# ({"a": "pwd={x", "b": "y};z"} -> {"a": "pwd=<redacted>;z"}): excluding '", "' there would leak the tail of
+# Pwd={a", "b};Uid=x, and over-redaction shows no secret.
+# In an unquoted value a '"' -- alone or with a following ] or } -- ends the token when whitespace , ; } ] or the
+# end of the text comes next: it closes the JSON string (and array or object) the pair sits in. Otherwise it is part
+# of the secret (hun"ter2, ab"]cd, ab"}cd). So pwd=a"] at the end of the text keeps '"]', exactly like ["pwd=a"].
+_MID_QUOTE = r"\"[}\]]?(?=[^\s,;}\]])"
 _JSON_BOUNDARY = r"\"\s*(?:[,:]\s*\"|\}\s*(?:[,\]}]|$))"
 # A braced value longer than this falls back to the unquoted form: the cap keeps a text full of unterminated '{'
 # linear (each '{' would otherwise scan to the end of the text).
