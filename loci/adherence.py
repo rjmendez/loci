@@ -152,8 +152,9 @@ def _rotated_governed_calls(rotated: Path) -> Optional[frozenset]:
             calls.add(rec.call_id)
     if len(_ROTATED_CALLS) >= _ROTATED_CALLS_MAX:
         _ROTATED_CALLS.clear()
-    _ROTATED_CALLS[key] = frozenset(calls)
-    return _ROTATED_CALLS[key]
+    found = frozenset(calls)
+    _ROTATED_CALLS[key] = found
+    return found          # not _ROTATED_CALLS[key]: another thread's clear() may run in between
 
 
 def rotated_out_call(adherence_dir: Path, policy_id: str, call_id: str) -> bool:

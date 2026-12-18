@@ -54,22 +54,58 @@ def _grade(response: Any, content: Any, response_format: Optional[Dict[str, Any]
     return "ok"
 
 
-#: Phrases a provider (or LiteLLM's ContextWindowExceededError) uses when the prompt does not fit the model.
-_CONTEXT_WINDOW_MARKERS = ("contextwindowexceeded", "context_length_exceeded", "maximum context length",
-                           "context window", "context length", "prompt is too long", "input is too long",
-                           "too many tokens", "reduce the length")
+#: The largest caller max_tokens under which a context-window rejection is still the policy's failure: above it
+#: the caller's completion budget, not the policy's context, can be what overflowed the window.
+GRADED_MAX_TOKENS_CEILING = 8192
+_WINDOW_CODE = "context_length_exceeded"                       # OpenAI-style error.code
+_WINDOW_CLASS_PREFIX = "litellm.contextwindowexceedederror"   # LiteLLM's error.message starts with its class name
 
 
-def _failure_outcome(exc: BaseException) -> str:
-    """The outcome of a call that raised.  "context_window_exceeded" (graded 0.0) when the provider rejected the
-    context: the policy let it through (its max_context_chars) and chose the model, so it is the policy's failure.
-    Everything else is the ungraded "error": the proxy unreachable or down (connection errors, 5xx, auth) or a
-    caller parameter the provider refused (other 4xx, or a request that could not be built)."""
-    if isinstance(exc, LLMHTTPError):
-        detail = str(exc).lower()
-        if exc.status_code == 413 or any(m in detail for m in _CONTEXT_WINDOW_MARKERS):
-            return "context_window_exceeded"
-    return "error"
+def _all_text(messages: List[Dict[str, Any]]) -> bool:
+    """Is every message part text?  _context_chars counts only text, so an image part makes the count a lie."""
+    for msg in messages or []:
+        content = msg.get("content") if isinstance(msg, dict) else None
+        if isinstance(content, list):
+            if not all(isinstance(p, dict) and p.get("type") == "text" for p in content):
+                return False
+        elif content is not None and not isinstance(content, str):
+            return False
+    return True
+
+
+def _structured_window_rejection(exc: BaseException) -> bool:
+    """A 400 (or 413) whose JSON body is LiteLLM's ContextWindowExceededError or carries the
+    ``context_length_exceeded`` code.  Free text is not read: the body can echo caller values."""
+    if not isinstance(exc, LLMHTTPError) or exc.status_code not in (400, 413):
+        return False
+    try:
+        err = json.loads(getattr(exc, "detail", "") or "").get("error")
+    except (ValueError, AttributeError):
+        return False
+    if not isinstance(err, dict):
+        return False
+    if err.get("code") == _WINDOW_CODE or err.get("type") == _WINDOW_CODE:
+        return True
+    message = err.get("message")
+    return exc.status_code == 400 and isinstance(message, str) and message.lower().startswith(_WINDOW_CLASS_PREFIX)
+
+
+def _failure_outcome(exc: BaseException, *, limit: Optional[int], messages: List[Dict[str, Any]],
+                     max_tokens: Optional[int]) -> str:
+    """The outcome of a call that raised.  "context_window_exceeded" (graded 0.0) only when the policy owns the
+    rejection: a structured window rejection (_structured_window_rejection) of a request whose counted context the
+    policy's max_context_chars allowed, made of text only, with max_tokens at most GRADED_MAX_TOKENS_CEILING.
+    Everything else is the ungraded "error": the proxy unreachable or down (connection errors, 5xx, auth, a plain
+    413), a caller parameter the provider refused, or a rejection the caller could have caused (a huge max_tokens,
+    image parts the char count does not see) -- litellm_call does not check who owns policy_id, so a failure any
+    caller can provoke must not demote."""
+    if not _structured_window_rejection(exc):
+        return "error"
+    if not limit or _context_chars(messages) > limit or not _all_text(messages):
+        return "error"
+    if max_tokens is None or max_tokens > GRADED_MAX_TOKENS_CEILING:
+        return "error"
+    return "context_window_exceeded"
 
 
 def _record(policy_id: str, call_id: str, tier: str, requested: str, used: str, downgraded: bool, applied: bool,
@@ -111,8 +147,8 @@ def register(mcp_server):
         nightly policy evolution reads. An unknown policy_id is refused without calling the model.
         A demoted policy is still applied to a small share of calls (probation, LOCI_POLICY_PROBATION_SHARE,
         default 0.1) so it can earn its way back. The row's r_cor is 1.0 only when the call returned complete text
-        (and valid JSON when ``response_format`` asks for JSON); a provider rejecting the context as too long for the
-        model is graded 0.0 (the policy's limit let it through); an unreachable or failing proxy, a caller parameter
+        (and valid JSON when ``response_format`` asks for JSON); a provider's structured context-window rejection of a
+        text-only context the policy's limit let through, with ``max_tokens`` <= 8192, is graded 0.0; an unreachable or failing proxy, a caller parameter
         the provider refused, or a failure with ``max_tokens`` below 256, is recorded but not graded. ``policy.call_id`` in the result names the row;
         ``policy_adherence_record`` with that call_id relabels its r_cor.
         """
@@ -182,7 +218,8 @@ def register(mcp_server):
                 outcome = "caller_max_tokens"   # the caller capped the answer; not the policy's failure
             return finish(result, resolved_model, outcome)
         except Exception as exc:
-            return finish({"error": str(exc), "model": resolved_model}, resolved_model, _failure_outcome(exc))
+            return finish({"error": str(exc), "model": resolved_model}, resolved_model,
+                          _failure_outcome(exc, limit=limit, messages=messages, max_tokens=max_tokens))
     @mcp_server.tool()
     def litellm_health() -> str:
         """Check LiteLLM proxy health: status ok / auth_required / error / unreachable, and whether it answered."""

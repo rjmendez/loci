@@ -9,6 +9,7 @@ Mutation runs (each applied to the named file, confirmed red, reverted) are list
 """
 import importlib.util
 import json
+import os
 import re
 import sys
 import urllib.error
@@ -237,11 +238,12 @@ def call(home, monkeypatch):
     fake = FakeServer()
     litellm_tools.register(fake)
 
-    def go(rec=None, content="hi", call_id=NOT_ON_PROBATION, **kw):
+    def go(rec=None, content="hi", call_id=NOT_ON_PROBATION, messages=None, **kw):
         rec = rec or _Recorder()
         monkeypatch.setattr(litellm_tools, "call_litellm_proxy", rec)
         monkeypatch.setattr(litellm_tools, "_new_call_id", lambda: call_id)
-        out = json.loads(fake.tools["litellm_call"](messages=[{"role": "user", "content": content}], **kw))
+        out = json.loads(fake.tools["litellm_call"](
+            messages=messages if messages is not None else [{"role": "user", "content": content}], **kw))
         return out, rec
     return go
 
@@ -1001,35 +1003,78 @@ class TestCallerFailuresDoNotDecide:
             ("keep", 0, 0, 5)
         assert PolicyBackend(home / "policies").load("pol-e").metadata.status == "active"
 
+    # LiteLLM's structured rejection: the message starts with the exception class, and OpenAI's error code.
     _WINDOW = ('{"error": {"message": "litellm.ContextWindowExceededError: This model\'s maximum context length '
-               'is 8192 tokens. However, your messages resulted in 9100 tokens.", "code": "400"}}')
+               'is 8192 tokens. However, your messages resulted in 9100 tokens.", "type": null, "param": null, '
+               '"code": "400"}}')
+    _WINDOW_CODE = ('{"error": {"message": "This model\'s maximum context length is 8192 tokens.", '
+                    '"type": "invalid_request_error", "param": "messages", "code": "context_length_exceeded"}}')
+    _MAX_TOKENS_WINDOW = ('{"error": {"message": "litellm.ContextWindowExceededError: maximum context length is '
+                          '131072 tokens. However, you requested 200010 tokens (10 in the messages, 200000 in the '
+                          'completion).", "code": "400"}}')
+    _TEXT_PARTS = [{"role": "user", "content": [{"type": "text", "text": "look"}, {"type": "text", "text": "here"}]}]
+    _IMAGE_PARTS = [{"role": "user", "content": [{"type": "text", "text": "look"},
+                                                 {"type": "image_url", "image_url": {"url": "data:image/png;base64,AA"}}]}]
 
-    @pytest.mark.parametrize("exc", [
-        LLMHTTPError(400, _WINDOW),
-        LLMHTTPError(413, "Request Entity Too Large"),
-    ], ids=["window-400", "payload-413"])
-    def test_a_provider_rejecting_the_policys_context_demotes(self, home, call, exc):
-        # The policy let this context through (its max_context_chars) and chose the model: the rejection is its
-        # failure, graded 0.0, so a policy whose limit exceeds the model window can be demoted.
-        _policy(home, "pol-w")
+    def _five(self, home, call, exc, **kw):
+        _policy(home, "pol-w")                                   # standard tier: max_context_chars 8192
         for _ in range(5):
-            call(rec=_Recorder(exc=exc), model="medium-tier", policy_id="pol-w")
-        assert self._outcomes(home, "pol-w") == [(0.0, "context_window_exceeded")] * 5
+            call(rec=_Recorder(exc=exc), model="medium-tier", policy_id="pol-w", **kw)
         out = self._evolve(home, "pol-w")
-        assert (out["action"], out["steps_analyzed"], out["ungraded_calls"]) == ("demote", 5, 0)
+        return self._outcomes(home, "pol-w"), (out["action"], out["steps_analyzed"], out["ungraded_calls"])
 
-    @pytest.mark.parametrize("exc", [
-        LLMHTTPError(400, '{"error": {"message": "temperature must be <= 2"}}'),
-        LLMHTTPError(503, "upstream connect error"),
-        urllib.error.URLError(ConnectionRefusedError(10061, "refused")),
-    ], ids=["caller-param-400", "proxy-503", "unreachable"])
-    def test_a_caller_parameter_or_unreachable_proxy_does_not_demote(self, home, call, exc):
-        _policy(home, "pol-w")
-        for _ in range(5):
-            call(rec=_Recorder(exc=exc), model="medium-tier", policy_id="pol-w")
-        assert self._outcomes(home, "pol-w") == [(0.0, "error")] * 5
-        out = self._evolve(home, "pol-w")
-        assert (out["action"], out["steps_analyzed"], out["ungraded_calls"]) == ("keep", 0, 5)
+    _DEMOTED = ([(0.0, "context_window_exceeded")] * 5, ("demote", 5, 0))
+    _KEPT = ([(0.0, "error")] * 5, ("keep", 0, 5))
+
+    @pytest.mark.parametrize("exc, kw", [
+        (LLMHTTPError(400, _WINDOW), {}),
+        (LLMHTTPError(400, _WINDOW_CODE), {}),
+        (LLMHTTPError(413, _WINDOW_CODE), {}),
+        (LLMHTTPError(400, _WINDOW), {"max_tokens": 8192}),
+        (LLMHTTPError(400, _WINDOW), {"messages": _TEXT_PARTS}),
+    ], ids=["litellm-400", "code-400", "code-413", "max-tokens-at-ceiling", "text-parts"])
+    def test_a_structured_window_rejection_of_the_policys_context_demotes(self, home, call, exc, kw):
+        # The policy's max_context_chars let the context through and the caller asked for a bounded answer of
+        # text only: the rejection is the policy's failure, graded 0.0, so the policy can be demoted.
+        assert self._five(home, call, exc, **kw) == self._DEMOTED
+
+    @pytest.mark.parametrize("exc, kw", [
+        (LLMHTTPError(400, _MAX_TOKENS_WINDOW), {"max_tokens": 200000}),
+        (LLMHTTPError(400, _WINDOW), {"max_tokens": 8193}),
+        (LLMHTTPError(400, _WINDOW), {"messages": _IMAGE_PARTS}),
+        (LLMHTTPError(500, '{"error": {"message": "failed to compute context length"}}'), {}),
+        (LLMHTTPError(500, _WINDOW), {}),
+        (LLMHTTPError(400, '{"error": {"message": "Invalid value: \'context window\'"}}'), {}),
+        (LLMHTTPError(400, "maximum context length exceeded"), {}),
+        (LLMHTTPError(413, "Request Entity Too Large"), {}),
+        (LLMHTTPError(413, '{"error": {"message": "payload too large"}}'), {}),
+        (LLMHTTPError(413, _WINDOW), {}),
+        (LLMHTTPError(500, _WINDOW_CODE), {}),
+        (LLMHTTPError(400, '{"error": {"message": "temperature must be <= 2"}}'), {}),
+        (LLMHTTPError(503, "upstream connect error"), {}),
+        (urllib.error.URLError(ConnectionRefusedError(10061, "refused")), {}),
+    ], ids=["caller-max-tokens-200k", "max-tokens-over-ceiling", "image-part", "500-free-text", "500-structured",
+            "400-echoed-caller-value", "400-free-text", "413-plain", "413-json-no-code", "413-litellm-class-only",
+            "500-code", "caller-param-400", "proxy-503", "unreachable"])
+    def test_a_rejection_the_policy_did_not_cause_does_not_demote(self, home, call, exc, kw):
+        assert self._five(home, call, exc, **kw) == self._KEPT
+
+    @pytest.mark.parametrize("limit, outcome", [
+        (None, "error"), (0, "error"), (3, "error"), (4, "context_window_exceeded")])
+    def test_the_grade_needs_a_policy_limit_the_counted_context_fits(self, limit, outcome):
+        # litellm_call refuses an over-limit context before the call, so the "within the limit" arm is checked here.
+        sys.path.insert(0, str(REPO / "mcp"))
+        from tools import litellm_tools
+        msgs = [{"role": "user", "content": "abcd"}]
+        assert litellm_tools._failure_outcome(LLMHTTPError(400, self._WINDOW), limit=limit, messages=msgs,
+                                              max_tokens=1024) == outcome
+
+    def test_a_demoted_policys_window_rejection_is_not_graded(self, home, call):
+        _policy(home, "pol-w", status="demoted")
+        call(rec=_Recorder(exc=LLMHTTPError(400, self._WINDOW)), model="medium-tier", policy_id="pol-w",
+             call_id=NOT_ON_PROBATION)
+        [row] = _records(home, "pol-w")
+        assert (row["context"]["policy_applied"], row["context"]["outcome"]) == (False, "error")
 
     def test_a_max_tokens_below_the_floor_does_not_demote(self, home, call):
         _policy(home, "pol-m")
@@ -1273,7 +1318,23 @@ class TestRotatedOutCallCache:
         reads = self._reads(monkeypatch)
         base = home / "adherence"
         assert adherence_mod.rotated_out_call(base, "pol-k", "c7") is False
+        st = rotated.stat()
         rotated.unlink()
         self._rotated(home, start=5, n=4)          # same path, new size: c5..c8
+        os.utime(rotated, ns=(st.st_atime_ns, st.st_mtime_ns))   # same mtime: only the size tells them apart
+        assert rotated.stat().st_mtime_ns == st.st_mtime_ns and rotated.stat().st_size != st.st_size
         assert adherence_mod.rotated_out_call(base, "pol-k", "c7") is True
         assert reads == ["pol-k.jsonl.1", "pol-k.jsonl.1"]
+
+    def test_a_clear_by_another_thread_after_the_store_still_answers(self, home, monkeypatch):
+        # Interleave: another thread's clear() runs between this thread storing the entry and returning it.
+        self._rotated(home)
+        self._reads(monkeypatch)
+
+        class ClearedAfterSet(dict):
+            def __setitem__(self, key, value):
+                super().__setitem__(key, value)
+                self.clear()
+        monkeypatch.setattr(adherence_mod, "_ROTATED_CALLS", ClearedAfterSet())
+        base = home / "adherence"
+        assert [adherence_mod.rotated_out_call(base, "pol-k", c) for c in ("c1", "nope")] == [True, False]

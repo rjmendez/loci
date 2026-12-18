@@ -25,6 +25,7 @@ class LLMHTTPError(ValueError):
     def __init__(self, status_code: int, detail: str):
         super().__init__(f"LiteLLM proxy error {status_code}: {detail}")
         self.status_code = status_code
+        self.detail = detail
 
 
 def endpoint_url(base_url: str, path: str) -> str:
