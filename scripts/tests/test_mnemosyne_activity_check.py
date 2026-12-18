@@ -690,6 +690,115 @@ def test_a_torn_watermark_write_does_not_double_count(env, tmp_path):
     assert run_gate(JOB_B) == new_rows("default: +2 (rowid 6->8)", "default")
 
 
+def _null_id_bank(data, ids):
+    """A working_memory whose id is a plain nullable TEXT column, not a key."""
+    db = _db(data, "default")
+    db.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(db)
+    conn.execute("CREATE TABLE IF NOT EXISTS working_memory (id TEXT, content TEXT, source TEXT, "
+                 "timestamp TEXT, consolidated_at TEXT, pinned INTEGER, superseded_by TEXT)")
+    conn.executemany("INSERT INTO working_memory (id, content, source, timestamp) VALUES (?,?,?,?)",
+                     [(i, "c", "loci-mcp", OLD) for i in ids])
+    conn.commit()
+    conn.close()
+
+
+@pytest.mark.parametrize("top_id", [None, ""])
+def test_a_top_row_without_an_id_is_not_re_reported(env, top_id):
+    """The top row's id is NULL or "": there is nothing to recognise it by, so no
+    .topid is kept and later runs are silent (they used to report it every run)."""
+    data, state = env
+    _null_id_bank(data, [top_id])
+    assert run_gate(JOB_B) == new_rows("default: +1 (rowid 0->1)", "default")
+    assert run_gate(JOB_B) == ""
+    assert run_gate(JOB_B) == ""
+    assert not (state / JOB_B / "default.topid").exists()
+
+
+@pytest.mark.parametrize("top_id", [None, ""])
+def test_a_new_row_above_an_id_less_top_row_still_fires(env, top_id):
+    """Twin: same schema, one more row written above it: reported once."""
+    data, state = env
+    _null_id_bank(data, [top_id])
+    assert run_gate(JOB_B) == new_rows("default: +1 (rowid 0->1)", "default")
+    _null_id_bank(data, ["b1"])
+    assert run_gate(JOB_B) == new_rows("default: +1 (rowid 1->2)", "default")
+    assert (state / JOB_B / "default.topid").read_text() == "b1"
+    assert run_gate(JOB_B) == ""
+
+
+def test_a_stored_empty_topid_is_ignored(env):
+    """A .topid of "" (written by the first version of this check) means no id:
+    no reuse check, so the row at the watermark is not reported again."""
+    data, state = env
+    _null_id_bank(data, [None])
+    (state / JOB_B).mkdir(parents=True)
+    (state / JOB_B / "default.rowid").write_text("1")
+    (state / JOB_B / "default.topid").write_text("")
+    assert run_gate(JOB_B) == ""
+    assert not (state / JOB_B / "default.topid").exists()
+
+
+def test_a_stored_topid_still_detects_reuse(env):
+    """Twin: same state with a real stored id whose row was replaced at that rowid."""
+    data, state = env
+    _null_id_bank(data, ["a0"])
+    run_gate(JOB_B)
+    _sql(data, "default", "DELETE FROM working_memory WHERE id = 'a0'")
+    _null_id_bank(data, [None])
+    assert run_gate(JOB_B) == new_rows("default: +1 (rowid 1->1)", "default")
+
+
+def test_an_id_less_top_row_drops_a_stale_topid(env):
+    """The stored id belongs to a row that is no longer the top; the new top
+    has no id. The stale .topid is removed, so deleting its row later is not
+    taken for a reused rowid."""
+    data, state = env
+    _null_id_bank(data, ["a0"])
+    run_gate(JOB_B)
+    assert (state / JOB_B / "default.topid").read_text() == "a0"
+    _null_id_bank(data, [None])
+    assert run_gate(JOB_B) == new_rows("default: +1 (rowid 1->2)", "default")
+    assert not (state / JOB_B / "default.topid").exists()
+    _sql(data, "default", "DELETE FROM working_memory WHERE id = 'a0'")
+    assert run_gate(JOB_B) == ""
+
+
+def test_upgrade_from_a_watermark_without_topid_starts_tracking_the_id(env):
+    """State from before .topid (a .rowid only): the first run counts strictly
+    above the watermark and stores the top id, so a later reused rowid is seen."""
+    data, state = env
+    _add(data, "default", 6)
+    (state / JOB_B).mkdir(parents=True)
+    (state / JOB_B / "default.rowid").write_text("6")
+    assert run_gate(JOB_B) == ""
+    _add(data, "default", 1, prefix="new")
+    assert run_gate(JOB_B) == new_rows("default: +1 (rowid 6->7)", "default")
+    assert (state / JOB_B / "default.topid").read_text() == "new6"
+    _sql(data, "default", "DELETE FROM working_memory WHERE rowid = 7")
+    _add(data, "default", 1, prefix="again")
+    assert run_gate(JOB_B) == new_rows("default: +1 (rowid 7->7)", "default")
+
+
+@pytest.mark.xfail(strict=True, reason="only a single reused top rowid is detected: when "
+                   "several top rows are deleted and rewritten, rows below the watermark "
+                   "are missed (#575 review; would need MAX(created_at) or similar)")
+@pytest.mark.parametrize("inserted,expected", [
+    (3, new_rows("default: +3 (rowid 6->7)", "default")),
+    (1, new_rows("default: +1 (rowid 6->5)", "default")),
+])
+def test_several_rewritten_top_rows_are_all_counted(env, inserted, expected):
+    """Watermark 6, rows 5 and 6 deleted, then rows written: every one is new.
+    Today 3 inserts report +2 (row 5 is below the watermark) and 1 insert,
+    fewer than were deleted, is silent (the maximum fell below the watermark)."""
+    data, _ = env
+    _add(data, "default", 6)
+    run_gate(JOB_B)
+    _sql(data, "default", "DELETE FROM working_memory WHERE rowid >= 5")
+    _add(data, "default", inserted, prefix="new")
+    assert run_gate(JOB_B) == expected
+
+
 def test_an_unwritable_count_on_a_refire_keeps_the_fire_time(env, tmp_path):
     """Pending re-fire with default.count unwritable: blind, .fired unchanged, so
     the next run asks again instead of waiting out a cooldown it never used."""

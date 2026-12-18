@@ -471,7 +471,8 @@ after upgrading from `<bank>.count` starts the watermark silently). A state file
 cannot be written gets its own line, "WARNING: gate state could not be written for
 <bank> (...)", and that bank's growth is reported again once it is writable; the
 summarizer also keeps `<bank>.topid` (the id at the watermark) so a reused top rowid
-is still counted; bad `MNEMOSYNE_GATE_REFIRE_*` values
+is still counted (only a single one: when several top rows are deleted and rewritten,
+rows landing below the watermark are missed; none is kept when the top id is NULL); bad `MNEMOSYNE_GATE_REFIRE_*` values
 fall back to the defaults with a note on stderr. Every observed
 count is stored, so a drop resets the baseline. Bank names and
 paths come from `scripts/mnemosyne_banks.py`, the same list `mnemosyne_sleep_all.sh`

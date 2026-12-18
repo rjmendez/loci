@@ -32,6 +32,13 @@ Two counters (``--count``; the job name picks the default):
   is gone, the rowid was reused and rows from the watermark up are counted.
   A stored id that still exists (a torn write left ``.topid`` ahead of
   ``.rowid``) is not a reuse, so the retry does not count the old top row.
+  A top row whose id is NULL or "" cannot be recognised: no ``.topid`` is kept
+  for it (a stale one is removed) and that run's reuse check is skipped.
+  Limitation: only a single reused top rowid is detected. When several top
+  rows are deleted and rewritten, rows that land below the watermark are not
+  counted (watermark 6, rows 5-6 deleted, 3 written: +2, not +3), and fewer
+  writes than deletions leave the maximum below the watermark, which resets
+  it silently.
 
 Both exclude rows with source ``session-summary`` (what the summarizer writes
 itself), so the jobs do not re-fire on their own output.
@@ -222,14 +229,15 @@ def eligible_count(name: str, now: datetime | None = None,
 
 
 def _row_id(conn, rowid: int) -> "str | None":
+    """The row's id as text, or None when the row is missing or its id is NULL/""."""
     row = conn.execute("SELECT id FROM working_memory WHERE rowid = ?", (rowid,)).fetchone()
-    return None if row is None or row[0] is None else str(row[0])
+    return None if row is None or row[0] is None or str(row[0]) == "" else str(row[0])
 
 
 def new_rows_since(name: str, watermark: int, top_id: "str | None" = None
-                   ) -> "tuple[tuple[int, int, str] | None, str | None]":
+                   ) -> "tuple[tuple[int, int, str | None] | None, str | None]":
     """(MAX(rowid) over all rows, rows above ``watermark`` not written by the
-    summarizer, id of the row at MAX(rowid) or ""), or (None, reason).
+    summarizer, id of the row at MAX(rowid) or None), or (None, reason).
 
     ``top_id`` is the id stored for the row at ``watermark``. When that row now
     has another id and ``top_id`` is gone, the rowid was reused: the row at the
@@ -242,13 +250,13 @@ def new_rows_since(name: str, watermark: int, top_id: "str | None" = None
         conn = sqlite3.connect(_ro_uri(db), uri=True, timeout=10)
         try:
             top = conn.execute("SELECT COALESCE(MAX(rowid), 0) FROM working_memory").fetchone()[0]
-            reused = (top_id is not None and _row_id(conn, watermark) != top_id
+            reused = (bool(top_id) and _row_id(conn, watermark) != top_id
                       and conn.execute("SELECT 1 FROM working_memory WHERE id = ? LIMIT 1",
                                        (top_id,)).fetchone() is None)
             new = conn.execute(
                 f"SELECT COUNT(*) FROM working_memory WHERE rowid {'>=' if reused else '>'} ? "
                 f"AND COALESCE(source, '') NOT IN ({marks})", (watermark, *SELF_SOURCES)).fetchone()[0]
-            new_top_id = _row_id(conn, top) or ""
+            new_top_id = _row_id(conn, top)
         finally:
             conn.close()
     except sqlite3.Error as exc:
@@ -294,6 +302,15 @@ class _StateWriteError(Exception):
 def _write(path: Path, value: "int | str") -> None:
     try:
         _write_state(path, value)
+    except OSError as exc:
+        raise _StateWriteError(_state_error(path, exc)) from exc
+
+
+def _remove(path: Path) -> None:
+    try:
+        path.unlink()
+    except FileNotFoundError:
+        pass
     except OSError as exc:
         raise _StateWriteError(_state_error(path, exc)) from exc
 
@@ -347,7 +364,10 @@ def _evaluate_new(sdir, name, grew, blind) -> None:
     top, new, new_top_id = got
     # Always move to the current maximum: past the summarizer's own rows, and
     # back down when rows were deleted at the top (nothing above it is new).
-    _write(topid_file, new_top_id)      # before .rowid: see the module docstring
+    if new_top_id is None:              # nothing to recognise the top row by
+        _remove(topid_file)
+    else:
+        _write(topid_file, new_top_id)  # before .rowid: see the module docstring
     _write(mark_file, top)
     if legacy:                          # upgrade from .count: baseline, no fire
         return
