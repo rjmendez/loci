@@ -618,3 +618,35 @@ def test_an_active_owned_policy_reports_already_active(home):
     out = _active_promoting(home, (OWNER,), 3)
     assert (out["action"], out["already_active"], out["no_owner"], out["reason"]) == \
         ("keep", True, False, "already_active: the score would promote, but the policy is already active")
+
+
+# ---------------------------------------------------------------------------
+# Review fixes 7
+# ---------------------------------------------------------------------------
+
+def test_a_new_owner_cannot_label_its_call_from_before_it_owned_the_policy(home, call):
+    _policy(home, "pl")
+    call(model="medium-tier", policy_id="pl", bound_as="late", call_id="call-60")      # not an owner yet: unowned/
+    pol = PolicyBackend(home / "policies").load("pl")
+    pol.metadata.owners = [OWNER, "late"]
+    PolicyBackend(home / "policies").store(pol)
+    assert record_label(home / "adherence", "pl", "call-60", 0.0, "late", caller_bound=True,
+                        owners=[OWNER, "late"]) == \
+        (False, "not_graded: call call-60 was made while its caller did not own the policy; it is never graded")
+    assert _label_tool("call-60", "late", pid="pl")["status"] == "not_graded"
+    assert read_labels(home / "adherence", "pl") == []
+    # twin: the same caller's call made as an owner is labelled
+    call(model="medium-tier", policy_id="pl", bound_as="late", call_id="call-61")
+    assert record_label(home / "adherence", "pl", "call-61", 0.0, "late", caller_bound=True,
+                        owners=[OWNER, "late"]) == (True, "labelled")
+
+
+def test_an_owner_does_not_learn_the_outcome_of_another_callers_call(home, call):
+    _policy(home, "pl", owners=(OWNER, "co"))
+    call(model="medium-tier", policy_id="pl", content="x" * 9000, bound_as="co", call_id="call-62")   # refused
+    assert record_label(home / "adherence", "pl", "call-62", 0.0, OWNER, caller_bound=True,
+                        owners=[OWNER, "co"]) == (False, "caller mismatch: call call-62 was made by co")
+    # twin: the caller that made it learns it was refused
+    assert record_label(home / "adherence", "pl", "call-62", 0.0, "co", caller_bound=True,
+                        owners=[OWNER, "co"]) == \
+        (False, "not_graded: call call-62 was context_over_limit; refused and ungraded calls cannot be labelled")

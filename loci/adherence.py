@@ -203,19 +203,23 @@ def record_label(adherence_dir: Path, policy_id: str, call_id: str, r_cor: Any, 
                        "only a token-bound owner may label")
     if caller not in frozenset(owners):
         return False, f"not_owner: {caller} does not own policy {policy_id}"
-    row = next((r for d in (Path(adherence_dir), Path(adherence_dir) / UNOWNED_SUBDIR)
-                for r in reversed(read_records(d, policy_id, MAX_FILE_ROWS))
-                if is_governed(r) and r.call_id == call_id), None)
-    if row is None:
+    found = next(((r, side) for side, d in ((False, Path(adherence_dir)), (True, Path(adherence_dir) / UNOWNED_SUBDIR))
+                  for r in reversed(read_records(d, policy_id, MAX_FILE_ROWS))
+                  if is_governed(r) and r.call_id == call_id), None)
+    if found is None:
         return False, f"unknown call_id {call_id}"
-    outcome = row.context.get("outcome") if isinstance(row.context, dict) else None
-    if outcome in REFUSAL_OUTCOMES or outcome in UNGRADED_OUTCOMES:
-        return False, f"not_graded: call {call_id} was {outcome}; refused and ungraded calls cannot be labelled"
+    row, in_side_file = found
     owner = row.context.get("caller")
     if owner == UNKNOWN_CALLER:
         return False, f"caller unknown: call {call_id} has no identified owner"
-    if not owner or owner != caller:
+    if not owner or owner != caller:      # before the outcome: another caller's call reveals nothing about it
         return False, f"caller mismatch: call {call_id} was made by {owner or 'an unrecorded caller'}"
+    outcome = row.context.get("outcome") if isinstance(row.context, dict) else None
+    if outcome in REFUSAL_OUTCOMES or outcome in UNGRADED_OUTCOMES:
+        return False, f"not_graded: call {call_id} was {outcome}; refused and ungraded calls cannot be labelled"
+    if in_side_file:                      # unowned/ is never graded, so its label could never apply
+        return False, (f"not_graded: call {call_id} was made while its caller did not own the policy; "
+                       "it is never graded")
     path = Path(adherence_dir) / LABELS_SUBDIR / f"{policy_id}.jsonl"
     try:
         path.parent.mkdir(parents=True, exist_ok=True)

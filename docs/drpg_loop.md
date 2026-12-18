@@ -163,8 +163,10 @@ nothing, and `policy_store` from it stores no owners.
 - **Removed owner:** owner membership is checked again at evolve time. Rows of a *removed* owner sit in the graded
   file but are dropped from grading (counted as `unowned_caller_calls`), and so are its labels.
 
-Labels are refused for a refused or ungraded call (`status: "not_graded"`): such a call is never a step, so a
-label could not apply. A label for a call that has rotated out of either the graded file or `unowned/` returns
+Labels are refused for a refused or ungraded call, and for a call in `unowned/` (one made before its caller
+became an owner), with `status: "not_graded"`: such a call is never a step, so a label could not apply. The
+caller check comes first, so labelling another caller's call returns `caller mismatch` and reveals nothing about
+that call's outcome. A label for a call that has rotated out of either the graded file or `unowned/` returns
 `status: "rotated_out"`.
 
 **Promote does not rewrite an active policy.** When the score would promote a policy that is already active,
