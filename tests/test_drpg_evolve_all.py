@@ -87,7 +87,8 @@ def test_wrapper_evolves_three_policies(home):
     _seed(home, {"pol-a": 2, "pol-b": 3, "pol-c": 4})
     out = json.loads(_register_tools()["policy_evolve_all"]())
     expected = [
-        {"policy_id": pid, "action": "keep", "score": 0.5, "suggestions": [], "steps_analyzed": n}
+        {"policy_id": pid, "action": "keep", "score": 0.5, "suggestions": [], "steps_analyzed": n, "refused_calls": 0,
+         "ungraded_calls": 0, "unowned_caller_calls": 0, "no_owner": True}
         for pid, n in (("pol-a", 2), ("pol-b", 3), ("pol-c", 4))
     ]
     assert out == {
@@ -102,8 +103,10 @@ def test_wrapper_zero_rows_is_status_1(home):
     assert out["rows_read"] == 0
     assert out["status"] == 1
     assert out["error"] == "rows_read=0"
-    # the policy itself was evolved (a policy with no rows scores 0.0 and is demoted)
-    assert (out["total"], out["demoted"], out["policies_evolved"]) == (1, 1, 1)
+    # the policy itself was evolved; with no rows it scores 0.0 but is kept: a demotion persists and turns the
+    # policy off for litellm_call, so it needs MIN_STEPS_TO_DEMOTE rows
+    assert (out["total"], out["demoted"], out["policies_evolved"]) == (1, 0, 1)
+    assert out["results"][0]["reason"] == "insufficient_data: 0 steps < 5 needed to demote"
 
 
 def test_wrapper_refuses_more_than_64_policies(home):
@@ -147,7 +150,7 @@ def pool_recorder(monkeypatch):
 def evolve_calls(monkeypatch):
     calls = []
 
-    def evolve_policy(policy_id, backend, store):
+    def evolve_policy(policy_id, backend, store, adherence_dir=None):
         calls.append(policy_id)
         return {"policy_id": policy_id, "action": "keep", "score": 0.5, "suggestions": [], "steps_analyzed": 1}
 

@@ -58,11 +58,11 @@ class TestAdherenceStoreRoundtrip(unittest.TestCase):
         self.assertEqual(results, [])
 
     def test_multiple_policies_isolated(self):
-        self.store.record(_make_record(policy_id="pol-A"))
-        self.store.record(_make_record(policy_id="pol-B"))
-        self.assertEqual(len(self.store.read("pol-A")), 1)
-        self.assertEqual(len(self.store.read("pol-B")), 1)
-        self.assertEqual(len(self.store.read("pol-C")), 0)
+        self.store.record(_make_record(policy_id="pol-a"))
+        self.store.record(_make_record(policy_id="pol-b"))
+        self.assertEqual(len(self.store.read("pol-a")), 1)
+        self.assertEqual(len(self.store.read("pol-b")), 1)
+        self.assertEqual(len(self.store.read("pol-c")), 0)
 
     def test_corrupt_line_skipped(self):
         path = Path(self.tmp.name) / "pol-1.jsonl"
@@ -151,3 +151,23 @@ class TestAdherenceComputeReport(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestAdherencePolicyIdIsAStoreKey(unittest.TestCase):
+    """A policy id names the file, so an unsafe one is refused (record returns False, nothing is written)."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.base = Path(self.tmp.name) / "adh"
+        self.store = AdherenceStore(self.base)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_traversal_id_is_refused(self):
+        self.assertIs(self.store.record(_make_record(policy_id="../escape")), False)
+        self.assertEqual(sorted(p.name for p in Path(self.tmp.name).rglob("*.jsonl")), [])
+
+    def test_safe_id_is_written(self):
+        self.assertIs(self.store.record(_make_record(policy_id="pol-ok")), True)
+        self.assertEqual(sorted(p.name for p in Path(self.tmp.name).rglob("*.jsonl")), ["pol-ok.jsonl"])

@@ -35,9 +35,26 @@ Without this, policies are aspirational. With it, they are measurable.
 
 ---
 
-## How to Record: `mcp__loci__policy_adherence_record`
+## How rows are recorded
 
-Call this tool after each LiteLLM call that is governed by a policy:
+**Automatically, by `litellm_call(..., policy_id="<id>")`** (optional parameter, off by default). The call runs
+under the stored policy: an active policy sets the tier and refuses a context longer than its effective
+`max_context_chars`; a demoted one is applied only on probation (a hash-selected share of calls, default 0.1). One
+row is recorded per call with `context={"source": "litellm_call", "policy_applied": ..., "probation": ..., "outcome": ...}`,
+`r_cor` 1.0 only for complete text (valid JSON when requested) and 0.0 for empty, truncated, invalid JSON or error;
+`r_step` -0.01; `context.caller` the caller. A call the policy refused (context over the limit, tier allows no model)
+is recorded but never graded; the report counts it as `refused_count`. A proxy error, or a failure with `max_tokens`
+below 256 (`caller_max_tokens`), is recorded but never graded either; the report counts it as `ungraded_count`. An unknown policy_id is refused without a call
+and without a row. These rows feed DRPG evolution directly (see docs/drpg_loop.md, "Adherence rows are steps").
+
+**Manually, with `mcp__loci__policy_adherence_record`.** Rows go to `manual/{policy_id}.jsonl`; they appear in
+the report below but never become evolution steps. Given the `call_id` of a governed call (`policy.call_id` in the
+litellm_call result) **made by the same caller**, it writes an outcome label instead (`labels/{policy_id}.jsonl`,
+result `{"recorded": true, "label": true}`): its r_cor replaces that call's grade in evolution. Another caller gets
+`{"recorded": false, "error": "caller mismatch: ..."}`; a call recorded with caller `unknown` cannot be labelled
+(`caller unknown: ...`), and a call that has rotated out of the live file gets `"status": "rotated_out"`.
+Labels are not records in the report.
+Policy ids must match `^[a-z0-9][a-z0-9_.-]{0,63}$`; any other id is not written.
 
 ```python
 # After your LiteLLM call completes:
@@ -54,7 +71,9 @@ mcp__loci__policy_adherence_record(
 # Returns: {"recorded": true, "policy_id": "my-cost-policy", "call_id": "req-abc123"}
 ```
 
-Records are stored as JSONL at `$LOCI_ADHERENCE_DIR/{policy_id}.jsonl` (default: `~/.loci/adherence/`).
+Governed rows are stored as JSONL at `$LOCI_ADHERENCE_DIR/{policy_id}.jsonl` (default: `~/.loci/adherence/`),
+manual rows under `manual/`, labels under `labels/`. Each file rotates past 5000 rows or 1 MiB and keeps the newest
+`LOCI_ADHERENCE_KEEP_ROTATED` (default 5) rotations.
 
 ---
 
@@ -94,31 +113,11 @@ Returns:
 
 ---
 
-## Integration with DRPG: Feed `downgrade_effectiveness` into `evolve_policy()`
+## Integration with DRPG
 
-The `downgrade_effectiveness` field is a normalized correctness-preservation ratio. Feed it as an `r_cor` signal into the policy evolution loop:
-
-```python
-report = json.loads(mcp__loci__policy_adherence_report(policy_id="my-cost-policy"))
-
-if report["recommendation"] != "insufficient_data":
-    # mcp__loci__policy_trajectory_push no longer exists: the recorder writes this step
-    # (loci/drpg.py TrajectoryStore.push; every reward value must be within [-1, 1]).
-    record_trajectory_step(
-        policy_id="my-cost-policy",
-        step=current_step,
-        action="tier_routing",
-        reward_vector={  # all seven keys are required by the recorder
-            "r_ret": 0.0, "r_mem": 0.0, "r_ovp": 0.0, "r_bkp": 0.0, "r_ref": 0.0,
-            "r_cor": min(1.0, report["downgrade_effectiveness"]),
-            "r_step": report["avg_r_step"],
-        },
-    )
-    # Then run evolution:
-    mcp__loci__policy_evolve(policy_id="my-cost-policy")
-```
-
-This closes the full loop: adherence data drives DRPG reward, which evolves the policy itself.
+Nothing to wire by hand: `evolve_policy` reads the `litellm_call` rows of the policy as reward steps, and
+`scripts/policy_evolve_nightly.py` runs evolution for every policy with rows. Promotion and demotion are
+persisted in the policy file (`metadata.status`), and `litellm_call` stops applying a demoted policy.
 
 ---
 

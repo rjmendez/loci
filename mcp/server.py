@@ -13958,7 +13958,15 @@ def policy_adherence_record(
     r_cor: float,
     r_step: float = -0.01,
 ) -> str:
-    """Record one call's policy adherence data (tier routing + correctness signal)."""
+    """Record one call's policy adherence data (tier routing + correctness signal).
+
+    Rows go to ``manual/<policy_id>.jsonl``: reported, never evolution steps. With the ``call_id`` of a call that
+    litellm_call(policy_id=...) governed (its result's ``policy.call_id``) and made by the same caller, this is
+    an outcome label instead (``labels/<policy_id>.jsonl``): its r_cor (0..1, latest wins) replaces that call's
+    graded r_cor in DRPG evolution. Only a transport-bound owner of the policy may label: an unbound caller gets
+    ``status: "unbound_caller"``, a caller not in the policy's owners ``status: "not_owner"``, a refused or
+    ungraded call (never graded, so a label could not apply) ``status: "not_graded"``, and nothing is written. Another caller's call, and any call whose caller was not identified, is refused. A label for a governed call that has rotated out of the evolution window returns
+    ``status: "rotated_out"`` and writes nothing."""
     if not _ADHERENCE_AVAILABLE:
         return json.dumps({"error": "adherence module unavailable"})
     try:
@@ -13972,8 +13980,30 @@ def policy_adherence_record(
             r_cor=r_cor,
             r_step=r_step,
         )
-        AdherenceStore().record(rec)
-        return json.dumps({"recorded": True, "policy_id": policy_id, "call_id": call_id})
+        store = AdherenceStore()
+        try:
+            from adherence import UNOWNED_SUBDIR, is_governed, read_records, record_label, rotated_out_call
+            names_a_call = any(is_governed(r) and r.call_id == call_id
+                               for d in (store.adherence_dir, store.adherence_dir / UNOWNED_SUBDIR)
+                               for r in read_records(d, policy_id, 5000))
+            rotated_out = not names_a_call and rotated_out_call(store.adherence_dir, policy_id, call_id)
+        except ValueError:
+            names_a_call = rotated_out = False  # not a safe policy id: record_manual below refuses it
+        if rotated_out:
+            return json.dumps({"recorded": False, "policy_id": policy_id, "call_id": call_id, "status": "rotated_out",
+                               "error": f"call {call_id} has rotated out of the evolution window; not labelled"})
+        if names_a_call:
+            from loci.policy import PolicyBackend, policy_owners
+            caller, caller_bound = caller_identity.caller_binding()
+            ok, reason = record_label(store.adherence_dir, policy_id, call_id, r_cor, caller,
+                                      caller_bound=caller_bound, owners=policy_owners(PolicyBackend().load(policy_id)))
+            out = {"recorded": ok, "policy_id": policy_id, "call_id": call_id}
+            out.update({"label": True} if ok else {"error": reason})
+            if not ok and reason.startswith(("unbound_caller:", "not_owner:", "not_graded:")):
+                out["status"] = reason.split(":", 1)[0]
+            return json.dumps(out)
+        recorded = store.record_manual(rec)
+        return json.dumps({"recorded": recorded, "policy_id": policy_id, "call_id": call_id})
     except Exception as exc:
         return json.dumps({"error": str(exc)})
 
@@ -13987,7 +14017,9 @@ def policy_adherence_report(
     if not _ADHERENCE_AVAILABLE:
         return json.dumps({"error": "adherence module unavailable"})
     try:
-        report = AdherenceStore().compute_report(policy_id, min_records)
+        from loci.policy import PolicyBackend, policy_owners
+        owners = policy_owners(PolicyBackend().load(policy_id))
+        report = AdherenceStore().compute_report(policy_id, min_records, owners=owners)
         return json.dumps(report)
     except Exception as exc:
         return json.dumps({"error": str(exc)})
