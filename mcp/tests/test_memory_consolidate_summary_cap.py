@@ -152,3 +152,137 @@ def test_real_library_later_passes_use_the_per_session_sleep(tmp_path, monkeypat
     assert out["summary_cap"]["passes"] == 3
     assert out["summary_cap"]["stopped"] == "drained"
     assert out["items_consolidated"] == 25
+
+
+class FakeDetector:
+    """Dependency fake with the attributes conflict_llm configures."""
+    LLM_CONFLICT_DETECTION_ENABLED = False
+    CONFLICT_LLM_BASE_URL = ""
+    CONFLICT_LLM_API_KEY = ""
+    CONFLICT_LLM_MODEL = "google/gemini-flash-1.5"
+
+    def __init__(self):
+        self.seen: list[tuple] = []
+
+        def safe():
+            return False
+
+        def call(prompt, **k):
+            return None
+
+        def validate(older, newer, session_id, **k):
+            self.seen.append((self.LLM_CONFLICT_DETECTION_ENABLED, self.CONFLICT_LLM_MODEL,
+                              self.CONFLICT_LLM_BASE_URL))
+            return True, 0.9, "x"
+
+        self.conflict_endpoint_is_safe = safe
+        self._call_conflict_llm_with_retry = call
+        self.validate_conflict_pair = validate
+
+
+def test_memory_consolidate_configures_conflict_validation_from_env(wired, monkeypatch):
+    beam, written = wired
+    det = FakeDetector()
+    monkeypatch.setattr(server, "_load_mnemosyne_conflict_detector", lambda: det)
+    monkeypatch.setenv("LOCI_CONFLICT_LLM", "1")
+    monkeypatch.setenv("LOCI_LITELLM_PROXY_URL", "http://127.0.0.1:4000")
+    monkeypatch.setenv("LOCI_LITELLM_API_KEY", "sk-test")
+    monkeypatch.setenv("LOCI_CONFLICT_LLM_MAX_PER_RUN", "5")
+
+    seen_inside = []
+    real_capped = server._capped_run
+
+    def spy(*a, **k):
+        seen_inside.append((det.LLM_CONFLICT_DETECTION_ENABLED, det.CONFLICT_LLM_BASE_URL,
+                            det.CONFLICT_LLM_MODEL, det.CONFLICT_LLM_API_KEY))
+        return real_capped(*a, **k)
+
+    monkeypatch.setattr(server, "_capped_run", spy)
+    out = json.loads(server.memory_consolidate(dry_run=True))
+    assert out["status"] == "ok"
+    assert seen_inside == [(True, "http://127.0.0.1:4000", "simple-tier", "sk-test")]
+    assert out["result"]["conflict_llm"] == {
+        "enabled": True, "model": "simple-tier", "max_calls": 5, "calls": 0, "validated": 0,
+        "failed": 0, "transport_errors": 0, "parse_errors": 0, "validate_errors": 0,
+        "confirmed": 0, "skipped_cap": 0}
+    assert det.LLM_CONFLICT_DETECTION_ENABLED is False          # restored
+    assert "sk-test" not in json.dumps(out)
+
+
+def test_memory_consolidate_leaves_conflict_validation_off_by_default(wired, monkeypatch):
+    det = FakeDetector()
+    monkeypatch.setattr(server, "_load_mnemosyne_conflict_detector", lambda: det)
+    monkeypatch.delenv("LOCI_CONFLICT_LLM", raising=False)
+    out = json.loads(server.memory_consolidate(dry_run=True))
+    assert out["result"]["conflict_llm"]["enabled"] is False
+    assert det.LLM_CONFLICT_DETECTION_ENABLED is False
+
+
+def _hold_run_lock():
+    """A thread holding the consolidation run lock until released."""
+    import threading
+    import consolidation_cap as cc
+    held, release = threading.Event(), threading.Event()
+
+    def hold():
+        with cc.run_lock():
+            held.set()
+            release.wait(10)
+
+    t = threading.Thread(target=hold)
+    t.start()
+    assert held.wait(10)
+    return t, release
+
+
+def test_memory_consolidate_reports_busy_instead_of_waiting(wired, monkeypatch):
+    beam, written = wired
+    monkeypatch.setenv("LOCI_CONSOLIDATE_LOCK_TIMEOUT_S", "0.05")
+    t, release = _hold_run_lock()
+    try:
+        out = json.loads(server.memory_consolidate(dry_run=False))
+    finally:
+        release.set()
+        t.join(10)
+    assert out == {"status": "busy",
+                   "error": "another consolidation run holds the lock (waited 0.05 s)",
+                   "causal_edges_inferred": 0}
+    assert written == []
+
+
+def test_memory_consolidate_runs_once_the_lock_is_free(wired, monkeypatch):
+    """Twin: same settings, the holder has released."""
+    beam, written = wired
+    monkeypatch.setenv("LOCI_CONSOLIDATE_LOCK_TIMEOUT_S", "0.05")
+    t, release = _hold_run_lock()
+    release.set()
+    t.join(10)
+    out = json.loads(server.memory_consolidate(dry_run=False))
+    assert out["status"] == "ok"
+    assert [len(w) for w in written] == [100] * 8 + [71]
+
+
+def test_bad_lock_timeout_env_fails_before_anything_runs(wired, monkeypatch):
+    beam, written = wired
+    loads = []
+    real_load = server._load_mnemosyne_class
+    monkeypatch.setattr(server, "_load_mnemosyne_class",
+                        lambda: loads.append(1) or real_load())
+    monkeypatch.setenv("LOCI_CONSOLIDATE_LOCK_TIMEOUT_S", "-1")
+    out = json.loads(server.memory_consolidate(dry_run=False))
+    assert (out["status"], out["type"]) == ("error", "CapConfigError")
+    assert written == []
+    assert loads == []                 # rejected before Mnemosyne was even loaded
+
+
+def test_good_lock_timeout_env_loads_and_runs(wired, monkeypatch):
+    """Twin: a valid timeout reaches the library."""
+    beam, written = wired
+    loads = []
+    real_load = server._load_mnemosyne_class
+    monkeypatch.setattr(server, "_load_mnemosyne_class",
+                        lambda: loads.append(1) or real_load())
+    monkeypatch.setenv("LOCI_CONSOLIDATE_LOCK_TIMEOUT_S", "3")
+    out = json.loads(server.memory_consolidate(dry_run=False))
+    assert out["status"] == "ok"
+    assert loads == [1]

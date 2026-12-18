@@ -180,6 +180,7 @@ def test_memory_consolidate_dry_run_shape_includes_the_cap_and_no_audit(monkeypa
     fake_beam = type("FakeBeam", (), {"SLEEP_BATCH_SIZE": 5000})()
     monkeypatch.setattr(server, "_load_mnemosyne_beam_module", lambda: fake_beam)
     monkeypatch.delenv("LOCI_CONSOLIDATE_MAX_ITEMS_PER_SUMMARY", raising=False)
+    monkeypatch.setattr(server, "_load_mnemosyne_conflict_detector", lambda: None)
     monkeypatch.setattr(server, "_find_most_recent_investigation", lambda: (None, []))
     monkeypatch.setattr(
         server,
@@ -225,6 +226,7 @@ def test_memory_consolidate_dry_run_shape_includes_the_cap_and_no_audit(monkeypa
             "summary_cap": {"max_items_per_summary": 100, "applied": True,
                             "mode": "dry_run_projection", "max_passes": 50,
                             "projected_backlog_remaining": 0, "preview_truncated": False},
+            "conflict_llm": {"enabled": False, "reason": "mnemosyne conflict detector unavailable"},
         },
         "causal_edges_inferred": 0,
         "bank_db": "",

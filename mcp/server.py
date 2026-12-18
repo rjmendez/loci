@@ -10456,6 +10456,32 @@ def _capped_sleep_all_sessions(m, dry_run: bool):
     budget = _cc.time_budget_s()
     beam_module = _load_mnemosyne_beam_module()
     chrono_sql = getattr(beam_module, "_SQL_CHRONO_TS", None) or "timestamp"
+    import conflict_llm as _cl
+    detector = _load_mnemosyne_conflict_detector()
+    conflict_cfg = _cl.config_from_env(os.environ)
+    if detector is None:
+        result = _capped_run(_cc, m, dry_run, cap, beam_module, chrono_sql, passes, budget)
+        result["conflict_llm"] = {"enabled": False, "reason": "mnemosyne conflict detector unavailable"}
+        return result
+    # conflict_validation holds consolidation_cap._LOCK (re-entrant) from
+    # patching the detector's module globals to restoring them; the capped run
+    # inside takes the same lock again.
+    with _cl.conflict_validation(conflict_cfg, detector, beam_module) as stats:
+        result = _capped_run(_cc, m, dry_run, cap, beam_module, chrono_sql, passes, budget)
+    result["conflict_llm"] = stats.as_dict()
+    return result
+
+
+def _load_mnemosyne_conflict_detector():
+    """mnemosyne.core.llm_conflict_detector, or None if unavailable."""
+    try:
+        from mnemosyne.core import llm_conflict_detector
+    except ImportError:
+        return None
+    return llm_conflict_detector
+
+
+def _capped_run(_cc, m, dry_run, cap, beam_module, chrono_sql, passes, budget):
     return _cc.capped_sleep_all_sessions(
         m,
         dry_run=dry_run,
@@ -10469,27 +10495,9 @@ def _capped_sleep_all_sessions(m, dry_run: bool):
 
 
 def _mnemosyne_session_sleeper(m):
-    """Per-session sleep for passes 2..N, built the way the library's
-    sleep_all_sessions builds it (BeamMemory per session, census off), so the
-    once-per-pass maintenance runs only in pass 1. None when unavailable."""
-    beam = getattr(m, "beam", None)
-    if beam is None or not callable(getattr(beam, "sleep", None)) or not hasattr(beam, "db_path"):
-        return None
-    cls = type(beam)
-
-    def sleep(session_id: str):
-        b = beam if session_id == getattr(beam, "session_id", None) else cls(
-            session_id=session_id,
-            db_path=beam.db_path,
-            author_id=getattr(beam, "author_id", None),
-            author_type=getattr(beam, "author_type", None),
-        )
-        try:
-            return b.sleep(dry_run=False, _fleet_census=False)
-        except TypeError:
-            return b.sleep(dry_run=False)
-
-    return sleep
+    """Per-session sleep for passes 2..N (see consolidation_cap.library_session_sleeper)."""
+    import consolidation_cap as _cc
+    return _cc.library_session_sleeper(getattr(m, "beam", None))
 
 
 def _row_value(row, key: str, index: int = 0):
@@ -10943,11 +10951,15 @@ def memory_consolidate(dry_run: bool = False) -> str:
     import json as _json
     causal_edges_inferred = 0
     min_findings_for_causal = 3
+    import consolidation_cap as _cc_busy
     try:
         import consolidation_cap as _cc
         _cc.max_items_per_summary()  # a bad cap/passes/budget fails before anything runs
         _cc.max_passes()
         _cc.time_budget_s()
+        _cc.lock_timeout_s()
+        import conflict_llm as _cl
+        _cl.config_from_env(os.environ)  # a bad LOCI_CONFLICT_LLM_* fails before anything runs
         Mnemosyne = _load_mnemosyne_class()
         m = Mnemosyne()
         inv_id: str | None = None
@@ -11045,6 +11057,10 @@ def memory_consolidate(dry_run: bool = False) -> str:
                 logger.debug("memory_consolidate slow-neuromod update failed (fail-open): %r", exc)
 
         return _json.dumps(payload)
+    except _cc_busy.ConsolidationBusy as e:
+        # Another run holds the lock: nothing ran, say so instead of waiting.
+        return _json.dumps({"status": "busy", "error": str(e),
+                            "causal_edges_inferred": causal_edges_inferred})
     except Exception as e:
         try:
             if not dry_run:
