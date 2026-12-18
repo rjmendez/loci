@@ -441,6 +441,12 @@ investigation_verify_all(
 )
 ```
 
+### `index_backlog(investigation_id: str, limit: int = 50) -> str`
+Read-only. Lists findings that are stored on disk but may be missing from the search index. `investigation_store` now appends an index receipt (`index_receipts.jsonl`, append-only) and returns `index_state` (`indexed`, `degraded` or `not_attempted` for cold tier) and `index_receipt_logged`. `index_backlog` folds the latest receipt per finding: `degraded` and `no_receipt` findings are `pending`; cold and retracted findings are counted separately. It reads receipts only, does not query Qdrant, does not verify vector content, and repairs nothing. `no_receipt` means unknown, not failed.
+
+- **Returns**
+  - `{"investigation_id":...,"total_findings":N,"counts":{"indexed_per_receipt":N,"degraded":N,"no_receipt":N,"cold_not_eligible":N,"retracted_excluded":N},"pending_count":N,"pending_ids":[...],"truncated":bool,"basis":str}`
+
 ## Reflection and reasoning
 
 ### `investigation_reflect(investigation_id: str) -> str`
