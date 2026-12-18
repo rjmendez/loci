@@ -101,6 +101,11 @@ GROOM_MODEL = os.environ.get("LOCI_GROOM_MODEL") or None
 GROOM_BATCH = int(os.environ.get("LOCI_GROOM_BATCH", "16"))
 # Per-run ceilings bound a nightly job, not an interactive operator.
 VERIFY_MAX_PER_RUN = int(os.environ.get("LOCI_GROOM_VERIFY_INVESTIGATIONS", "5"))
+# `index --apply` embeds at most this many missing findings per run unless --limit says
+# otherwise. On 2026-12-17 the live backlog was 43,711 findings (40,965 of them one
+# bulk-ingested dataset never embedded at store time); uncapped, one scheduled run
+# would have embedded all of them at once. Newest findings go first.
+INDEX_MAX_PER_RUN = int(os.environ.get("LOCI_GROOM_INDEX_MAX", "2000"))
 VERIFY_PER_INVESTIGATION = int(os.environ.get("LOCI_GROOM_VERIFY_FINDINGS", "10"))
 SUMMARY_MAX_PER_RUN = int(os.environ.get("LOCI_GROOM_SUMMARY_INVESTIGATIONS", "12"))
 REFLECT_MAX_ITEMS = int(os.environ.get("LOCI_GROOM_REFLECT_ITEMS", "3"))
@@ -182,13 +187,17 @@ def write_proposals(rows: list[dict], groom_dir: Optional[Path] = None) -> int:
 
 # --- pass: index ------------------------------------------------------------
 
-def connect(require_safe_retention: bool = True):
+def connect(*, write: bool):
     """Return `(client, collection, refusal)`; the only Qdrant entrypoint here.
 
-    `qdrant_ops._get_qdrant()` runs `_purge_old_records` on first use in a
-    process, so connecting is destructive when retention is non-zero. Guarding
-    one pass is not enough because `pass_index`, `pass_recall`, and
-    `pass_knn_tags` all connect. Centralize the guard here.
+    `write=False` connects through `qdrant_ops._qdrant_client_readonly()`, which
+    never reconfigures the collection, builds payload indexes or purges. Every
+    pass that only reads (a dry `index`, `recall`, `knn_tags`) uses it.
+
+    `write=True` is the mutating connection: `qdrant_ops._get_qdrant()`, which on
+    first use in a process runs `update_collection`, `create_payload_index` and
+    `_purge_old_records` — so it is refused unless retention resolves to 0, or an
+    `index --apply` would re-index findings the next connect deletes again.
 
     When connecting is unsafe, return a refusal dict in the third slot.
     """
@@ -197,16 +206,24 @@ def connect(require_safe_retention: bool = True):
     except Exception as exc:
         return None, None, {"status": "degraded", "detail": f"qdrant_ops unavailable: {exc!r}"}
 
-    if require_safe_retention:
-        retention = qdrant_ops._retention_days()
-        if retention != 0:
-            return None, None, {
-                "status": "refused",
-                "detail": (f"LOCI_QDRANT_RETENTION_DAYS resolves to {retention}, not 0 — connecting "
-                           f"would run the startup purge and delete findings older than {retention} "
-                           f"days. Set it in the environment, the repo .env, or [qdrant].retention_days "
-                           f"in ~/.loci/backends.toml before running this pass."),
-            }
+    if not write:
+        try:
+            client, col = qdrant_ops._qdrant_client_readonly()
+        except Exception as exc:
+            return None, None, {"status": "degraded", "detail": f"qdrant_ops unavailable: {exc!r}"}
+        if client is None:
+            return None, None, {"status": "degraded", "detail": "qdrant unreachable"}
+        return client, col, None
+
+    retention = qdrant_ops._retention_days()
+    if retention != 0:
+        return None, None, {
+            "status": "refused",
+            "detail": (f"LOCI_QDRANT_RETENTION_DAYS resolves to {retention}, not 0 — connecting "
+                       f"would run the startup purge and delete findings older than {retention} "
+                       f"days. Set it in the environment, the repo .env, or [qdrant].retention_days "
+                       f"in ~/.loci/backends.toml before running this pass."),
+        }
     try:
         client, col = qdrant_ops._get_qdrant()
     except Exception as exc:
@@ -271,6 +288,14 @@ def _investigation_lock(path: Path):
                                   timeout_s=_INDEX_LOCK_TIMEOUT_S)
 
 
+def _ts(raw) -> float:
+    """A finding's `created_at_ts` as a number; rows carry it as int or string. 0 when absent."""
+    try:
+        return float(raw)
+    except (TypeError, ValueError):
+        return 0.0
+
+
 def pass_index(apply: bool = False, limit: Optional[int] = None, **_) -> dict:
     """Reconcile the JSONL corpus against the Qdrant index.
 
@@ -319,7 +344,8 @@ def pass_index(apply: bool = False, limit: Optional[int] = None, **_) -> dict:
         "status": "ok",
     }
 
-    client, col, refusal = connect()
+    # A dry run only scrolls; only --apply takes the mutating connection.
+    client, col, refusal = connect(write=apply)
     if refusal:
         report.update(**refusal)
         return report
@@ -334,18 +360,33 @@ def pass_index(apply: bool = False, limit: Optional[int] = None, **_) -> dict:
     # `_qdrant_upsert` stores the finding id verbatim as the point id.
     missing = [f for fid, f in eligible.items() if fid not in indexed]
 
+    # `indexed` counts every point; the collection is shared with other hosts'
+    # investigations, so `indexed_eligible` and `foreign_points` split it.
     report["indexed"] = len(indexed)
+    report["indexed_eligible"] = len(eligible) - len(missing)
+    report["foreign_points"] = len(indexed - set(on_disk))
     report["missing"] = len(missing)
     report["coverage"] = round(1.0 - len(missing) / max(len(eligible), 1), 4)
 
+    cap = limit or INDEX_MAX_PER_RUN
+    report["cap"] = cap
     if not apply:
+        report["would_apply"] = min(cap, len(missing))
         report["sample_missing"] = [f.get("id") for f in missing[:5]]
         return report
 
+    # Newest first: a capped run restores what was lost recently before old backlog.
+    # The sort is stable, so findings without a timestamp keep their file order.
+    missing.sort(key=lambda f: -_ts(f.get("created_at_ts")))
+    batch = missing[:cap]
+    report["backlog"] = len(missing) - len(batch)
+    if report["backlog"]:
+        logger.warning("index: %d missing, applying %d this run (cap %d, LOCI_GROOM_INDEX_MAX); "
+                       "%d left for later runs", len(missing), len(batch), cap, report["backlog"])
     for state in ("cold", "retracted", "gone"):
         report[f"skipped_now_{state}"] = 0
         report[f"rolled_back_now_{state}"] = 0
-    for finding in missing[: (limit or len(missing))]:
+    for finding in batch:
         fid = str(finding["id"])
         path = where[fid]
         text = str(finding.get("text") or "")
@@ -586,7 +627,7 @@ def pass_recall(sample: int = 40, k: int = 5, paraphrase: bool = True,
     sample = limit or sample          # --limit is the CLI's name for the sample size
     report = {"pass": "recall", "k": k, "sample": sample, "rerank": rerank, "status": "ok"}
 
-    client, col, refusal = connect()
+    client, col, refusal = connect(write=False)
     if refusal:
         report.update(**refusal)
         return report
@@ -611,7 +652,8 @@ def pass_recall(sample: int = 40, k: int = 5, paraphrase: bool = True,
     rnd = random.Random(seed)
     chosen = rnd.sample(live, min(sample, len(live)))
     search = search_fn or (
-        lambda q: qdrant_ops._qdrant_similarity_search(q, limit=k, rerank=rerank))
+        lambda q: qdrant_ops._qdrant_similarity_search(q, limit=k, rerank=rerank,
+                                                       conn=(client, col)))
 
     ident_ranks, errors = [], 0
     for fid in chosen:
@@ -742,13 +784,13 @@ def pass_knn_tags(limit: Optional[int] = None, k: int = 8, min_weight: float = 1
         return report
 
     if search_fn is None:
-        client, _col, refusal = connect()
+        client, col, refusal = connect(write=False)
         if refusal:
             report.update(**refusal)
             return report
         import qdrant_ops
         search_fn = lambda q: qdrant_ops._qdrant_similarity_search(  # noqa: E731
-            q, limit=k + 1, rerank=False)
+            q, limit=k + 1, rerank=False, conn=(client, col))
 
     if calibrate:
         subjects = [f for f in findings

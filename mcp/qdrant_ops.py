@@ -800,8 +800,13 @@ def _qdrant_similarity_search(
     rerank: bool = True,
     min_confidence: Optional[str] = None,
     rerank_top_k: Optional[int] = None,
+    conn: Optional[tuple] = None,
 ) -> dict:
     """Hybrid dense + sparse retrieval with optional cross-encoder reranking.
+
+    ``conn`` is a ``(client, collection)`` pair to search through instead of
+    ``_get_qdrant()``; a read-only caller passes ``_qdrant_client_readonly()``
+    so searching never reconfigures the collection or runs the startup purge.
 
     Two-stage pipeline (per arXiv production recommendations):
     Stage 1 — bi-encoder: retrieve ``limit * 5`` candidates fast via RRF fusion.
@@ -813,7 +818,7 @@ def _qdrant_similarity_search(
     instead of as independent vectors. Falls back to bi-encoder scores if the
     cross-encoder is unavailable.
     """
-    client, col = _get_qdrant()
+    client, col = conn if conn is not None else _get_qdrant()
     if client is None:
         return {"ok": False, "reason": "qdrant_unavailable", "results": []}
     qdrant_url = os.environ.get("QDRANT_URL", "")

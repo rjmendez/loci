@@ -98,6 +98,7 @@ class TestIndexPass(unittest.TestCase):
         # startup purge, which is the damage this pass exists to repair.
         fake_ops._retention_days.return_value = 0
         fake_ops._get_qdrant.return_value = (client, "loci_memory")
+        fake_ops._qdrant_client_readonly.return_value = fake_ops._get_qdrant.return_value
         fake_ops._qdrant_upsert.side_effect = lambda pid, text, payload: client.upserts.append(pid) or True
         with mock.patch.dict(sys.modules, {"qdrant_ops": fake_ops}), \
              mock.patch.object(groom, "MEMORY_DIR", tmp):
@@ -143,6 +144,7 @@ class TestIndexPass(unittest.TestCase):
             fake_ops = mock.Mock()
             fake_ops._retention_days.return_value = 0
             fake_ops._get_qdrant.return_value = (None, None)
+            fake_ops._qdrant_client_readonly.return_value = fake_ops._get_qdrant.return_value
             with mock.patch.dict(sys.modules, {"qdrant_ops": fake_ops}), \
                  mock.patch.object(groom, "MEMORY_DIR", tmp):
                 report = groom.pass_index()
@@ -172,6 +174,7 @@ def test_index_excludes_cold_and_counts_only_successful_writes(monkeypatch, tmp_
     fake_ops = mock.Mock()
     fake_ops._retention_days.return_value = 0
     fake_ops._get_qdrant.return_value = (client, "loci_memory")
+    fake_ops._qdrant_client_readonly.return_value = fake_ops._get_qdrant.return_value
     fake_ops._qdrant_upsert.side_effect = upsert
     monkeypatch.setitem(sys.modules, "qdrant_ops", fake_ops)
     monkeypatch.setattr(groom, "MEMORY_DIR", _corpus(tmp_path, {"inv": rows}))
@@ -181,6 +184,7 @@ def test_index_excludes_cold_and_counts_only_successful_writes(monkeypatch, tmp_
         "pass": "index", "on_disk": 7, "eligible": 5, "cold": 2, "retracted": 0,
         "indexed": 2, "missing": 4, "applied": 0, "failed": 0,
         "status": "ok", "coverage": 0.2,
+        "indexed_eligible": 1, "foreign_points": 0, "cap": 2000, "would_apply": 4,
         "sample_missing": ["warm", "legacy", "hot", "empty"],
     }
     assert calls == []
@@ -192,6 +196,7 @@ def test_index_excludes_cold_and_counts_only_successful_writes(monkeypatch, tmp_
         "skipped_now_cold": 0, "skipped_now_retracted": 0, "skipped_now_gone": 0,
         "rolled_back_now_cold": 0, "rolled_back_now_retracted": 0, "rolled_back_now_gone": 0,
         "status": "degraded", "coverage": 0.2,
+        "indexed_eligible": 1, "foreign_points": 0, "cap": 2000, "backlog": 0,
         "detail": "Some missing findings could not be indexed.",
     }
     assert calls == [("warm", "warm", "warm"), ("legacy", "legacy", "legacy"),
@@ -207,6 +212,7 @@ def test_index_all_cold_is_fully_covered_without_writes(monkeypatch, tmp_path):
     fake_ops = mock.Mock()
     fake_ops._retention_days.return_value = 0
     fake_ops._get_qdrant.return_value = (_Client([]), "loci_memory")
+    fake_ops._qdrant_client_readonly.return_value = fake_ops._get_qdrant.return_value
     calls = []
     fake_ops._qdrant_upsert.side_effect = lambda *args: calls.append(args) or True
     monkeypatch.setitem(sys.modules, "qdrant_ops", fake_ops)
@@ -219,6 +225,7 @@ def test_index_all_cold_is_fully_covered_without_writes(monkeypatch, tmp_path):
         "skipped_now_cold": 0, "skipped_now_retracted": 0, "skipped_now_gone": 0,
         "rolled_back_now_cold": 0, "rolled_back_now_retracted": 0, "rolled_back_now_gone": 0,
         "status": "ok", "coverage": 1.0,
+        "indexed_eligible": 0, "foreign_points": 0, "cap": 2000, "backlog": 0,
     }
     assert calls == []
 
@@ -227,6 +234,7 @@ def test_index_cli_returns_degraded_for_false_upsert(monkeypatch, capsys, tmp_pa
     fake_ops = mock.Mock()
     fake_ops._retention_days.return_value = 0
     fake_ops._get_qdrant.return_value = (_Client([]), "loci_memory")
+    fake_ops._qdrant_client_readonly.return_value = fake_ops._get_qdrant.return_value
     calls = []
     outcome = [True]
 
@@ -431,6 +439,7 @@ class TestRecallPass(unittest.TestCase):
         fake_ops = mock.Mock()
         fake_ops._retention_days.return_value = 0  # connect() gate
         fake_ops._get_qdrant.return_value = (client, "loci_memory")
+        fake_ops._qdrant_client_readonly.return_value = fake_ops._get_qdrant.return_value
         with mock.patch.dict(sys.modules, {"qdrant_ops": fake_ops}):
             return groom.pass_recall(
                 sample=sample, k=k, paraphrase=paraphrase, gen_fn=gen,
@@ -488,6 +497,7 @@ class TestRecallPass(unittest.TestCase):
             fake_ops = mock.Mock()
             fake_ops._retention_days.return_value = 0  # connect() gate
             fake_ops._get_qdrant.return_value = (client, "loci_memory")
+            fake_ops._qdrant_client_readonly.return_value = fake_ops._get_qdrant.return_value
             seen = []
 
             def search(q):
@@ -509,6 +519,7 @@ class TestRecallPass(unittest.TestCase):
             fake_ops = mock.Mock()
             fake_ops._retention_days.return_value = 0  # connect() gate
             fake_ops._get_qdrant.return_value = (client, "loci_memory")
+            fake_ops._qdrant_client_readonly.return_value = fake_ops._get_qdrant.return_value
             gd = tmp / "_groom"
             with mock.patch.dict(sys.modules, {"qdrant_ops": fake_ops}):
                 for _ in range(2):
@@ -523,6 +534,7 @@ class TestRecallPass(unittest.TestCase):
         fake_ops = mock.Mock()
         fake_ops._retention_days.return_value = 0  # connect() gate
         fake_ops._get_qdrant.return_value = (None, None)
+        fake_ops._qdrant_client_readonly.return_value = fake_ops._get_qdrant.return_value
         with mock.patch.dict(sys.modules, {"qdrant_ops": fake_ops}):
             r = groom.pass_recall()
         self.assertEqual(r["status"], "degraded")
@@ -835,6 +847,7 @@ def _index_ops(monkeypatch, index, upsert):
     fake_ops = mock.Mock()
     fake_ops._retention_days.return_value = 0
     fake_ops._get_qdrant.return_value = (index, "loci_memory")
+    fake_ops._qdrant_client_readonly.return_value = fake_ops._get_qdrant.return_value
     fake_ops._qdrant_upsert.side_effect = upsert
     monkeypatch.setitem(sys.modules, "qdrant_ops", fake_ops)
 
@@ -865,6 +878,7 @@ def test_index_skips_a_finding_demoted_after_the_snapshot(monkeypatch, tmp_path)
         "skipped_now_cold": 1, "skipped_now_retracted": 0, "skipped_now_gone": 0,
         "rolled_back_now_cold": 0, "rolled_back_now_retracted": 0, "rolled_back_now_gone": 0,
         "status": "ok", "coverage": 0.0,
+        "indexed_eligible": 0, "foreign_points": 0, "cap": 2000, "backlog": 0,
     }
 
 
@@ -910,6 +924,7 @@ def test_index_removes_its_own_upsert_when_a_demotion_lands_during_it(monkeypatc
         "skipped_now_cold": 0, "skipped_now_retracted": 0, "skipped_now_gone": 0,
         "rolled_back_now_cold": 1, "rolled_back_now_retracted": 0, "rolled_back_now_gone": 0,
         "status": "ok", "coverage": 0.0,
+        "indexed_eligible": 0, "foreign_points": 0, "cap": 2000, "backlog": 0,
     }
 
 
