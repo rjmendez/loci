@@ -906,17 +906,6 @@ class TestF4ReadsRetryTheRenameWindow:
         assert PolicyBackend(home / "policies").load("pol-o").tier is PolicyTier.NANO
         assert calls == ["pol-o.json"] * 3
 
-    def test_a_policy_that_does_not_exist_is_none_after_the_retries(self, home, monkeypatch):
-        stats = []
-        real = policy_mod._STAT
-
-        def stat(path):
-            stats.append(Path(path).name)
-            return real(path)
-        monkeypatch.setattr(policy_mod, "_STAT", stat)
-        monkeypatch.setattr(policy_mod, "_RETRY_SLEEP_S", 0.0)
-        assert PolicyBackend(home / "policies").load("no-such") is None
-        assert stats == ["no-such.json"] * policy_mod._REPLACE_RETRIES
 
     def test_the_version_check_retries_a_missing_file(self, home, monkeypatch):
         pol = _policy(home, "pol-o")
@@ -936,7 +925,231 @@ class TestF4ReadsRetryTheRenameWindow:
         with pytest.raises(PolicyConflictError, match=r"pol-o is at version 2, expected 1"):
             PolicyBackend(home / "policies").store(pol, expected_version=1)
 
-    def test_a_new_policy_stores_with_an_expected_version(self, home, monkeypatch):
+
+
+
+# ---------------------------------------------------------------------------
+# delta review of ab6795e
+# ---------------------------------------------------------------------------
+
+from loci.adherence import GRADED_MAX_TOKENS_FLOOR, UNGRADED_OUTCOMES, UNKNOWN_CALLER  # noqa: E402
+
+
+class TestUnknownCallerOwnsNothing:
+    def _governed(self, home, call, pid="pol-u"):
+        _policy(home, pid, tier=PolicyTier.LIGHT)
+        out, _ = call(model="simple-tier", policy_id=pid, call_id="call-27")
+        return out["policy"]["call_id"]
+
+    def test_the_fallback_identity_is_the_constant(self, monkeypatch):
+        sys.path.insert(0, str(REPO / "mcp"))
+        import caller_identity
+        monkeypatch.delenv("HERMES_AGENT_ID", raising=False)
+        assert caller_identity.caller_id() == UNKNOWN_CALLER == "unknown"
+
+    def test_two_unidentified_callers_cannot_label_each_other(self, home, call, monkeypatch):
+        monkeypatch.delenv("HERMES_AGENT_ID", raising=False)
+        cid = self._governed(home, call)
+        assert _records(home, "pol-u")[0]["context"]["caller"] == "unknown"
+        assert record_label(home / "adherence", "pol-u", cid, 0.0, "unknown") == \
+            (False, "caller unknown: call call-27 has no identified owner")
+        assert read_labels(home / "adherence", "pol-u") == []
+        assert [s["reward"]["r_cor"] for s in adherence_steps("pol-u", home / "adherence")] == [1.0]
+
+    def test_an_identified_owner_can_label(self, home, call):
+        cid = self._governed(home, call)
+        assert record_label(home / "adherence", "pol-u", cid, 0.0, "agent-a") == (True, "labelled")
+        assert [s["reward"]["r_cor"] for s in adherence_steps("pol-u", home / "adherence")] == [0.0]
+
+    def test_an_unknown_label_line_is_ignored_on_read(self, home, call, monkeypatch):
+        monkeypatch.delenv("HERMES_AGENT_ID", raising=False)
+        cid = self._governed(home, call)
+        path = home / "adherence" / "labels" / "pol-u.jsonl"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps({"call_id": cid, "r_cor": 0.0, "caller": "unknown"}) + "\n")
+        assert [s["reward"]["r_cor"] for s in adherence_steps("pol-u", home / "adherence")] == [1.0]
+
+    def test_an_identified_label_line_applies_on_read(self, home, call):
+        cid = self._governed(home, call)
+        path = home / "adherence" / "labels" / "pol-u.jsonl"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps({"call_id": cid, "r_cor": 0.0, "caller": "agent-a"}) + "\n")
+        assert [s["reward"]["r_cor"] for s in adherence_steps("pol-u", home / "adherence")] == [0.0]
+
+
+class TestCallerFailuresDoNotDecide:
+    def _evolve(self, home, pid):
+        return evolve_policy(pid, PolicyBackend(home / "policies"), TrajectoryStore(home / "trajectories"),
+                             adherence_dir=home / "adherence", now=NOW)
+
+    def _outcomes(self, home, pid):
+        return [(r["r_cor"], r["context"]["outcome"]) for r in _records(home, pid)]
+
+    def test_the_ungraded_outcomes_and_the_floor(self):
+        assert (UNGRADED_OUTCOMES, GRADED_MAX_TOKENS_FLOOR) == (frozenset({"error", "caller_max_tokens"}), 256)
+
+    def test_proxy_errors_do_not_demote(self, home, call):
+        _policy(home, "pol-e")
+        for _ in range(5):
+            call(rec=_Recorder(exc=RuntimeError("400 temperature must be <= 2")), model="medium-tier",
+                 policy_id="pol-e", temperature=9.0)
+        assert self._outcomes(home, "pol-e") == [(0.0, "error")] * 5
+        out = self._evolve(home, "pol-e")
+        assert (out["action"], out["steps_analyzed"], out["refused_calls"], out["ungraded_calls"]) == \
+            ("keep", 0, 0, 5)
+        assert PolicyBackend(home / "policies").load("pol-e").metadata.status == "active"
+
+    def test_a_max_tokens_below_the_floor_does_not_demote(self, home, call):
+        _policy(home, "pol-m")
+        for content in ("h", "", "{"):
+            call(rec=_Recorder(content=content, finish_reason="length"), model="medium-tier", policy_id="pol-m",
+                 max_tokens=1)
+        call(rec=_Recorder(content="", finish_reason="stop"), model="medium-tier", policy_id="pol-m",
+             max_tokens=GRADED_MAX_TOKENS_FLOOR - 1)
+        call(rec=_Recorder(content="x"), model="medium-tier", policy_id="pol-m", max_tokens=1,
+             response_format={"type": "json_object"})
+        assert self._outcomes(home, "pol-m") == [(0.0, "caller_max_tokens")] * 5
+        out = self._evolve(home, "pol-m")
+        assert (out["action"], out["steps_analyzed"], out["ungraded_calls"]) == ("keep", 0, 5)
+
+    def test_truncation_at_the_floor_still_demotes(self, home, call):
+        _policy(home, "pol-m")
+        for _ in range(5):
+            call(rec=_Recorder(content="half", finish_reason="length"), model="medium-tier", policy_id="pol-m",
+                 max_tokens=GRADED_MAX_TOKENS_FLOOR)
+        assert self._outcomes(home, "pol-m") == [(0.0, "truncated")] * 5
+        out = self._evolve(home, "pol-m")
+        assert (out["action"], out["steps_analyzed"], out["ungraded_calls"]) == ("demote", 5, 0)
+
+    def test_a_good_answer_under_a_small_cap_is_still_graded(self, home, call):
+        _policy(home, "pol-m")
+        call(rec=_Recorder(content="yes"), model="medium-tier", policy_id="pol-m", max_tokens=1)
+        assert self._outcomes(home, "pol-m") == [(1.0, "ok")]
+        assert [s["reward"]["r_cor"] for s in adherence_steps("pol-m", home / "adherence")] == [1.0]
+
+    def test_the_report_counts_ungraded_calls_apart(self, home, call):
+        _policy(home, "pol-e")
+        call(rec=_Recorder(exc=RuntimeError("boom")), model="medium-tier", policy_id="pol-e")
+        call(rec=_Recorder(content="", finish_reason="length"), model="medium-tier", policy_id="pol-e",
+             max_tokens=1)
+        call(model="medium-tier", policy_id="pol-e")
+        report = AdherenceStore(home / "adherence").compute_report("pol-e", min_records=1)
+        assert (report["record_count"], report["refused_count"], report["ungraded_count"]) == (1, 0, 2)
+
+
+class TestStoreRefusesWhatItCannotCompare:
+    def _file(self, home, pid="pol-o"):
+        return home / "policies" / f"{pid}.json"
+
+    def test_a_policy_deleted_since_load_is_a_conflict(self, home, monkeypatch):
         monkeypatch.setattr(policy_mod, "_RETRY_SLEEP_S", 0.0)
-        PolicyBackend(home / "policies").store(Policy(policy_id="pol-new", title="t"), expected_version=1)
-        assert PolicyBackend(home / "policies").load("pol-new").metadata.version == 1
+        pol = _policy(home, "pol-o")
+        self._file(home).unlink()
+        with pytest.raises(PolicyConflictError, match=r"^pol-o no longer exists, expected version 1$"):
+            PolicyBackend(home / "policies").store(pol, expected_version=1)
+        assert not self._file(home).exists()
+
+    def test_a_store_without_an_expected_version_creates_it(self, home):
+        pol = _policy(home, "pol-o")
+        self._file(home).unlink()
+        PolicyBackend(home / "policies").store(pol)
+        assert PolicyBackend(home / "policies").load("pol-o").metadata.version == 1
+
+    @pytest.mark.parametrize("text, why", [
+        ("[1, 2]", "is not a policy object"),
+        ('{"metadata": []}', "is not a policy object"),
+        ('{"metadata": {"version": "two"}}', "has an unreadable version 'two'"),
+        ("{", "is not readable JSON"),
+    ])
+    def test_an_unreadable_stored_policy_is_a_conflict(self, home, text, why):
+        pol = _policy(home, "pol-o")
+        self._file(home).write_text(text)
+        with pytest.raises(PolicyConflictError, match="^pol-o " + re.escape(why)):
+            PolicyBackend(home / "policies").store(pol, expected_version=1)
+        assert self._file(home).read_text() == text
+
+    def test_a_readable_stored_policy_at_that_version_stores(self, home):
+        pol = _policy(home, "pol-o")
+        pol.metadata.version = 2
+        PolicyBackend(home / "policies").store(pol, expected_version=1)
+        assert json.loads(self._file(home).read_text())["metadata"]["version"] == 2
+
+    def test_evolve_keeps_a_corrupt_policy_with_a_reason(self, home):
+        _policy(home, "pol-o")
+        _adh(home, "pol-o", 5, 0.0)
+        self._file(home).write_text("{")
+        policy_mod._POLICY_CACHE.invalidate("pol-o")
+        out = evolve_policy("pol-o", PolicyBackend(home / "policies"), TrajectoryStore(home / "trajectories"),
+                            adherence_dir=home / "adherence", now=NOW)
+        assert out == {"policy_id": "pol-o", "action": "keep", "score": 0.0, "suggestions": [], "steps_analyzed": 0,
+                       "refused_calls": 0, "ungraded_calls": 0,
+                       "reason": "unreadable policy file: Expecting property name enclosed in double quotes: "
+                                 "line 1 column 2 (char 1)"}
+        assert self._file(home).read_text() == "{"
+
+    def test_evolve_of_a_readable_policy_still_decides(self, home):
+        _policy(home, "pol-o")
+        _adh(home, "pol-o", 5, 0.0)
+        out = evolve_policy("pol-o", PolicyBackend(home / "policies"), TrajectoryStore(home / "trajectories"),
+                            adherence_dir=home / "adherence", now=NOW)
+        assert (out["action"], out["steps_analyzed"]) == ("demote", 5)
+
+
+class TestAPlainMissIsImmediate:
+    def _stats(self, monkeypatch):
+        stats = []
+        real = policy_mod._STAT
+
+        def stat(path):
+            stats.append(Path(path).name)
+            return real(path)
+        monkeypatch.setattr(policy_mod, "_STAT", stat)
+        monkeypatch.setattr(policy_mod, "_RETRY_SLEEP_S", 0.0)
+        return stats
+
+    def test_a_policy_that_does_not_exist_is_none_at_once(self, home, monkeypatch):
+        stats = self._stats(monkeypatch)
+        assert PolicyBackend(home / "policies").load("no-such") is None
+        assert stats == ["no-such.json"]
+
+    def test_a_miss_while_a_rename_is_in_flight_is_retried(self, home, monkeypatch):
+        backend = PolicyBackend(home / "policies")
+        (home / "policies" / "pol-x.json.k3j9.tmp").write_text("{}")
+        stats = self._stats(monkeypatch)
+        assert backend.load("pol-x") is None
+        assert stats == ["pol-x.json"] * policy_mod._REPLACE_RETRIES
+
+    def test_a_temp_file_of_another_policy_does_not_count(self, home, monkeypatch):
+        backend = PolicyBackend(home / "policies")
+        (home / "policies" / "pol-xy.json.k3j9.tmp").write_text("{}")
+        stats = self._stats(monkeypatch)
+        assert backend.load("pol-x") is None
+        assert stats == ["pol-x.json"]
+
+
+class TestStoredPolicyIsWorldReadable:
+    def test_the_temp_file_is_chmodded_0644_before_the_rename(self, home, monkeypatch):
+        events = []
+        real_chmod, real_replace = policy_mod._CHMOD, policy_mod._REPLACE
+
+        def chmod(path, mode):
+            events.append(("chmod", Path(path).name.startswith("pol-c.json."), mode))
+            return real_chmod(path, mode)
+
+        def replace(src, dst):
+            events.append(("replace", Path(src).name.startswith("pol-c.json."), Path(dst).name))
+            return real_replace(src, dst)
+        monkeypatch.setattr(policy_mod, "_CHMOD", chmod)
+        monkeypatch.setattr(policy_mod, "_REPLACE", replace)
+        _policy(home, "pol-c")
+        assert events == [("chmod", True, 0o644), ("replace", True, "pol-c.json")]
+
+    @pytest.mark.skipif(sys.platform == "win32", reason="POSIX permission bits")
+    def test_the_stored_file_mode_is_0644(self, home):
+        import os
+        old = os.umask(0o077)
+        try:
+            _policy(home, "pol-c")
+        finally:
+            os.umask(old)
+        assert (home / "policies" / "pol-c.json").stat().st_mode & 0o777 == 0o644

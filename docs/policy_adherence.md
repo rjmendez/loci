@@ -43,14 +43,17 @@ under the stored policy: an active policy sets the tier and refuses a context lo
 row is recorded per call with `context={"source": "litellm_call", "policy_applied": ..., "probation": ..., "outcome": ...}`,
 `r_cor` 1.0 only for complete text (valid JSON when requested) and 0.0 for empty, truncated, invalid JSON or error;
 `r_step` -0.01; `context.caller` the caller. A call the policy refused (context over the limit, tier allows no model)
-is recorded but never graded; the report counts it as `refused_count`. An unknown policy_id is refused without a call
+is recorded but never graded; the report counts it as `refused_count`. A proxy error, or a failure with `max_tokens`
+below 256 (`caller_max_tokens`), is recorded but never graded either; the report counts it as `ungraded_count`. An unknown policy_id is refused without a call
 and without a row. These rows feed DRPG evolution directly (see docs/drpg_loop.md, "Adherence rows are steps").
 
 **Manually, with `mcp__loci__policy_adherence_record`.** Rows go to `manual/{policy_id}.jsonl`; they appear in
 the report below but never become evolution steps. Given the `call_id` of a governed call (`policy.call_id` in the
 litellm_call result) **made by the same caller**, it writes an outcome label instead (`labels/{policy_id}.jsonl`,
 result `{"recorded": true, "label": true}`): its r_cor replaces that call's grade in evolution. Another caller gets
-`{"recorded": false, "error": "caller mismatch: ..."}`. Labels are not records in the report.
+`{"recorded": false, "error": "caller mismatch: ..."}`; a call recorded with caller `unknown` cannot be labelled
+(`caller unknown: ...`), and a call that has rotated out of the live file gets `"status": "rotated_out"`.
+Labels are not records in the report.
 Policy ids must match `^[a-z0-9][a-z0-9_.-]{0,63}$`; any other id is not written.
 
 ```python

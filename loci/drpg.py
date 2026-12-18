@@ -31,7 +31,8 @@ from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Union
 
 from loci.adherence import (
-    PRODUCTION_SOURCE, REFUSAL_OUTCOMES, _label_value, default_adherence_dir, read_labels, read_records,
+    PRODUCTION_SOURCE, REFUSAL_OUTCOMES, UNGRADED_OUTCOMES, UNKNOWN_CALLER, _label_value, default_adherence_dir,
+    read_labels, read_records,
 )
 from loci.degeneracy import DEGENERATE, HINGE_REWARD, MIN_ARM_N, Verdict
 from loci.jsonl_bounds import MAX_FILE_ROWS, append_bounded, tail_lines
@@ -347,6 +348,7 @@ class AdherenceScan:
     steps: List[Dict[str, Any]]
     refused: int
     last_ts: Optional[str]
+    ungraded: int = 0
 
 
 def scan_adherence(policy_id: str, adherence_dir: Optional[Path] = None, limit: int = MAX_FILE_ROWS,
@@ -355,13 +357,14 @@ def scan_adherence(policy_id: str, adherence_dir: Optional[Path] = None, limit: 
 
     Rows at or before *since* (the policy's ``metadata.status_since``) are not read.  Refusals
     (``loci.adherence.REFUSAL_OUTCOMES``: the policy refused the call, the model never ran) are counted in
-    ``refused`` and never graded.  Labels come from ``labels/<policy_id>.jsonl`` and apply only when their caller
-    is the caller recorded on the governed row.
+    ``refused`` and never graded; so are ``UNGRADED_OUTCOMES`` (proxy errors, failures under a caller's own
+    max_tokens cap), in ``ungraded``.  Labels come from ``labels/<policy_id>.jsonl`` and apply only when their caller
+    is the caller recorded on the governed row, and that caller is identified (not ``UNKNOWN_CALLER``).
     """
     base = Path(adherence_dir) if adherence_dir is not None else default_adherence_dir()
     cutoff = parse_ts(since) if since else None
     governed = []
-    refused = 0
+    refused = ungraded = 0
     last_ts: Optional[str] = None
     last_val: Optional[float] = None
     for rec in read_records(base, policy_id, limit):
@@ -376,6 +379,9 @@ def scan_adherence(policy_id: str, adherence_dir: Optional[Path] = None, limit: 
         if ctx.get("outcome") in REFUSAL_OUTCOMES:
             refused += 1
             continue
+        if ctx.get("outcome") in UNGRADED_OUTCOMES:
+            ungraded += 1
+            continue
         if ctx.get("policy_applied") is not True:
             continue
         governed.append((rec, bool(ctx.get("probation")), ctx.get("caller")))
@@ -386,7 +392,8 @@ def scan_adherence(policy_id: str, adherence_dir: Optional[Path] = None, limit: 
     for rec, probation, caller in governed:
         reward = {k: 0.0 for k in _REWARD_DIMS}
         label = labels.get(rec.call_id)
-        value = _label_value(label.get("r_cor")) if label and caller and label.get("caller") == caller else None
+        value = _label_value(label.get("r_cor")) if label and caller and caller != UNKNOWN_CALLER \
+            and label.get("caller") == caller else None
         reward["r_cor"], reward["r_step"] = (rec.r_cor if value is None else value), rec.r_step
         try:
             _check_reward(reward, strict=True, present=True)
@@ -394,7 +401,7 @@ def scan_adherence(policy_id: str, adherence_dir: Optional[Path] = None, limit: 
             continue
         steps.append({"step": len(steps), "action": "LLM_CALL", "policy_id": policy_id, "source": "adherence",
                       "call_id": rec.call_id, "probation": probation, "reward": reward})
-    return AdherenceScan(steps, refused, last_ts)
+    return AdherenceScan(steps, refused, last_ts, ungraded)
 
 
 def adherence_steps(policy_id: str, adherence_dir: Optional[Path] = None,
@@ -442,7 +449,12 @@ def evolve_policy(
         }
     """
     trajectory = trajectory_store.read(policy_id)
-    policy: Optional[Policy] = backend.load(policy_id)
+    try:
+        policy: Optional[Policy] = backend.load(policy_id)
+    except json.JSONDecodeError as exc:
+        # a corrupt policy file is kept as it is (and reported); evolving would overwrite it unread
+        return {"policy_id": policy_id, "action": "keep", "score": 0.0, "suggestions": [], "steps_analyzed": 0,
+                "refused_calls": 0, "ungraded_calls": 0, "reason": f"unreadable policy file: {exc}"}
     if policy is None:
         steps = trajectory + adherence_steps(policy_id, adherence_dir)
         return {
@@ -523,6 +535,7 @@ def evolve_policy(
         "suggestions": suggestions,
         "steps_analyzed": len(steps),
         "refused_calls": scan.refused,
+        "ungraded_calls": scan.ungraded,
         **extra,
     }
 

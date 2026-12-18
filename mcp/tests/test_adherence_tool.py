@@ -86,3 +86,33 @@ def test_manual_rows_never_touch_the_governed_file(tmp_path, monkeypatch):
         assert out == {"recorded": True, "policy_id": "pol-ok", "call_id": f"m{i}"}
     assert (tmp_path / "adh" / "pol-ok.jsonl").read_bytes() == governed
     assert len((tmp_path / "adh" / "manual" / "pol-ok.jsonl").read_text().splitlines()) == 10
+
+
+def _rotate(base):
+    main = base / "pol-ok.jsonl"
+    main.rename(base / "pol-ok.jsonl.1")
+
+
+def test_a_label_for_a_rotated_out_call_says_so(tmp_path, monkeypatch):
+    from loci.adherence import AdherenceStore, PolicyAdherenceRecord
+    monkeypatch.setenv("LOCI_ADHERENCE_DIR", str(tmp_path / "adh"))
+    monkeypatch.setenv("HERMES_AGENT_ID", "agent-a")
+    _governed_by(tmp_path / "adh", "agent-a")
+    _rotate(tmp_path / "adh")
+    AdherenceStore(tmp_path / "adh").record(PolicyAdherenceRecord(
+        policy_id="pol-ok", call_id="c2", tier_requested="light", model_requested="a", model_used="b",
+        was_downgraded=False, r_cor=1.0, r_step=-0.01,
+        context={"source": "litellm_call", "policy_applied": True, "probation": False, "outcome": "ok",
+                 "caller": "agent-a"}))
+    assert _call("pol-ok") == {"recorded": False, "policy_id": "pol-ok", "call_id": "c1", "status": "rotated_out",
+                               "error": "call c1 has rotated out of the evolution window; not labelled"}
+    assert not (tmp_path / "adh" / "manual").exists()
+    assert not (tmp_path / "adh" / "labels").exists()
+
+
+def test_a_label_for_a_call_in_the_window_is_applied(tmp_path, monkeypatch):
+    monkeypatch.setenv("LOCI_ADHERENCE_DIR", str(tmp_path / "adh"))
+    monkeypatch.setenv("HERMES_AGENT_ID", "agent-a")
+    _governed_by(tmp_path / "adh", "agent-a")
+    assert _call("pol-ok") == {"recorded": True, "policy_id": "pol-ok", "call_id": "c1", "label": True}
+    assert not (tmp_path / "adh" / "manual").exists()

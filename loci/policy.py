@@ -14,6 +14,7 @@ Provides:
 10. validate_policy(): constraint checking
 """
 
+import glob
 import hashlib
 import logging
 import math
@@ -729,6 +730,7 @@ class PolicyConflictError(RuntimeError):
 _REPLACE = os.replace          # indirection so a test can observe the moment of the rename
 _OPEN = open                   # indirection so a test can make a read hit the rename window
 _STAT = os.stat
+_CHMOD = os.chmod
 _REPLACE_RETRIES = 20          # Windows: a reader holding the file open makes the rename fail with PermissionError,
 _RETRY_SLEEP_S = 0.01          # and a read during another process's rename fails the same way, for a moment
 
@@ -754,6 +756,7 @@ def _write_atomic(path: Path, data: bytes) -> None:
             fh.write(data)
             fh.flush()
             os.fsync(fh.fileno())
+        _CHMOD(tmp, 0o644)       # mkstemp creates 0600; a policy file is as readable as a plain open('w') one
         for attempt in range(_REPLACE_RETRIES):
             try:
                 _REPLACE(tmp, path)
@@ -768,6 +771,11 @@ def _write_atomic(path: Path, data: bytes) -> None:
         except OSError:
             pass
         raise
+
+
+def _store_in_flight(policy_file: Path) -> bool:
+    """Is a ``_write_atomic`` temp file (``<name>.json.<random>.tmp``) of this policy in its directory?"""
+    return any(policy_file.parent.glob(glob.escape(policy_file.name) + ".*.tmp"))
 
 
 class PolicyBackend:
@@ -800,7 +808,8 @@ class PolicyBackend:
         temp+rename writer); the validation, the path check and the cache invalidation are the same.
 
         ``expected_version``: the version the caller loaded.  When the stored file is at another version (another
-        process wrote it since), PolicyConflictError is raised and nothing is written.
+        process wrote it since), or is gone, unparseable or has no readable version, PolicyConflictError is raised
+        and nothing is written.
 
         Returns: {"policy_id": "...", "status": "stored"}
         Raises: ValueError if policy validation fails; PolicyConflictError on a version conflict
@@ -813,8 +822,8 @@ class PolicyBackend:
         # Save to file
         policy_file = self._policy_file(policy.policy_id)
         if expected_version is not None:
-            current = self._stored_version(policy_file)
-            if current is not None and current != expected_version:
+            current = self._stored_version(policy_file, policy.policy_id, expected_version)
+            if current != expected_version:
                 raise PolicyConflictError(
                     f"{policy.policy_id} is at version {current}, expected {expected_version}")
         data = json.dumps(policy.to_dict(), indent=2).encode("utf-8")
@@ -832,20 +841,31 @@ class PolicyBackend:
         }
     
     @staticmethod
-    def _stored_version(policy_file: Path) -> Optional[int]:
-        """The version in the file now (read fresh, not from the cache); None when there is no readable file."""
+    def _stored_version(policy_file: Path, policy_id: str, expected: int) -> int:
+        """The version in the file now (read fresh, not from the cache).  A file that is gone, unparseable, not a
+        policy object or without a readable version cannot be compared, so it is a PolicyConflictError too: the
+        caller's copy is not written over (or in place of) something it did not load."""
         for attempt in range(_REPLACE_RETRIES):          # "missing" may be another process's rename window
             try:
                 data = _read_json(policy_file)
                 break
             except FileNotFoundError:
                 if attempt == _REPLACE_RETRIES - 1:
-                    return None
+                    raise PolicyConflictError(f"{policy_id} no longer exists, expected version {expected}")
                 time.sleep(_RETRY_SLEEP_S)
+            except json.JSONDecodeError as exc:
+                raise PolicyConflictError(f"{policy_id} is not readable JSON ({exc}), expected version {expected}")
+        meta = data.get("metadata", {}) if isinstance(data, dict) else None
+        if not isinstance(meta, dict):
+            raise PolicyConflictError(f"{policy_id} is not a policy object, expected version {expected}")
+        version = meta.get("version", 1)
         try:
-            return int(data.get("metadata", {}).get("version", 1))
-        except (ValueError, AttributeError, TypeError):
-            return None
+            if isinstance(version, bool):
+                raise TypeError
+            return int(version)
+        except (ValueError, TypeError):
+            raise PolicyConflictError(
+                f"{policy_id} has an unreadable version {version!r}, expected version {expected}") from None
 
     def load(self, policy_id: str) -> Optional[Policy]:
         """
@@ -858,16 +878,19 @@ class PolicyBackend:
         policy_file = self._policy_file(policy_id)
         # On Windows a read during another process's rename-over can see the file missing for a moment (observed:
         # FileNotFoundError on ~1 in 9 reads during back-to-back stores), so "missing" is retried before it is
-        # believed: an unknown policy costs _REPLACE_RETRIES stats.
+        # believed -- but only when the file was there at the first stat or a temp file of this policy is in the
+        # directory (a store in flight).  A plain miss returns at once.
+        seen = False
         for attempt in range(_REPLACE_RETRIES):
             try:
                 mtime = _STAT(policy_file).st_mtime
+                seen = True
                 cached = _POLICY_CACHE.get(policy_id, mtime)
                 if cached is not None:
                     return cached
                 policy = Policy.from_dict(_read_json(policy_file))
             except FileNotFoundError:
-                if attempt == _REPLACE_RETRIES - 1:
+                if attempt == _REPLACE_RETRIES - 1 or not (seen or _store_in_flight(policy_file)):
                     return None
                 time.sleep(_RETRY_SLEEP_S)
                 continue

@@ -6,7 +6,7 @@ import uuid
 from typing import Any, Dict, List, Optional
 
 import caller_identity
-from loci.adherence import PRODUCTION_SOURCE, AdherenceStore, PolicyAdherenceRecord
+from loci.adherence import GRADED_MAX_TOKENS_FLOOR, PRODUCTION_SOURCE, AdherenceStore, PolicyAdherenceRecord
 from loci.litellm_client import call_litellm_proxy, check_proxy_health
 from loci.policy import (
     PolicyBackend, PolicyTier, downgrade_model_to_tier, effective_constraints_for, probation_selected,
@@ -57,8 +57,9 @@ def _grade(response: Any, content: Any, response_format: Optional[Dict[str, Any]
 def _record(policy_id: str, call_id: str, tier: str, requested: str, used: str, downgraded: bool, applied: bool,
             probation: bool, outcome: str) -> bool:
     """One adherence row for a governed call, with the caller (only it may label the call later).  r_cor is 1.0
-    only for outcome "ok"; failures, truncation and unparseable JSON are 0.0.  Refusals (REFUSAL_OUTCOMES) are
-    recorded with 0.0 but never graded by evolution."""
+    only for outcome "ok"; failures, truncation and unparseable JSON are 0.0.  Refusals (REFUSAL_OUTCOMES) and
+    UNGRADED_OUTCOMES (proxy errors; failures under a max_tokens below GRADED_MAX_TOKENS_FLOOR) are recorded with
+    0.0 but never graded by evolution."""
     try:
         store = AdherenceStore()
     except OSError:
@@ -92,7 +93,8 @@ def register(mcp_server):
         nightly policy evolution reads. An unknown policy_id is refused without calling the model.
         A demoted policy is still applied to a small share of calls (probation, LOCI_POLICY_PROBATION_SHARE,
         default 0.1) so it can earn its way back. The row's r_cor is 1.0 only when the call returned complete text
-        (and valid JSON when ``response_format`` asks for JSON). ``policy.call_id`` in the result names the row;
+        (and valid JSON when ``response_format`` asks for JSON); a proxy error, or a failure with ``max_tokens`` below
+        256, is recorded but not graded. ``policy.call_id`` in the result names the row;
         ``policy_adherence_record`` with that call_id relabels its r_cor.
         """
         policy_info: Optional[Dict[str, Any]] = None
@@ -156,7 +158,10 @@ def register(mcp_server):
             if was_rewritten:
                 result["model_rewritten"] = True
                 result["original_model"] = model
-            return finish(result, resolved_model, _grade(response, result.get("content"), response_format))
+            outcome = _grade(response, result.get("content"), response_format)
+            if outcome != "ok" and max_tokens < GRADED_MAX_TOKENS_FLOOR:
+                outcome = "caller_max_tokens"   # the caller capped the answer; not the policy's failure
+            return finish(result, resolved_model, outcome)
         except Exception as exc:
             return finish({"error": str(exc), "model": resolved_model}, resolved_model, "error")
     @mcp_server.tool()

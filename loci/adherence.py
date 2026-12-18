@@ -23,7 +23,7 @@ from typing import Any, Dict, List, Optional
 
 import math
 
-from loci.jsonl_bounds import MAX_FILE_ROWS, append_bounded, tail_lines
+from loci.jsonl_bounds import MAX_FILE_ROWS, _rotations, append_bounded, tail_lines
 from loci.policy import loci_home, validate_policy_id
 
 #: ``context["source"]`` of the rows litellm_call writes: the only rows DRPG evolution reads.
@@ -32,6 +32,17 @@ PRODUCTION_SOURCE = "litellm_call"
 #: Outcomes of a governed call the policy refused (the model never ran).  Recorded and counted apart, never graded:
 #: a caller that breaks a policy must not be able to demote it for everyone.
 REFUSAL_OUTCOMES = frozenset({"context_over_limit", "tier_forbids_model"})
+
+#: Outcomes of a call that ran but whose failure says nothing about the policy, so they are counted apart and never
+#: graded: "error" (the proxy raised: a bad caller parameter, or the proxy/provider down; neither is the policy's
+#: choice, and an outage would otherwise demote every policy at once) and "caller_max_tokens" (the call failed
+#: while the caller capped max_tokens below GRADED_MAX_TOKENS_FLOOR, so the caller chose the truncation).
+UNGRADED_OUTCOMES = frozenset({"error", "caller_max_tokens"})
+GRADED_MAX_TOKENS_FLOOR = 256
+
+#: caller_identity.caller_id() when the caller is not identified.  It owns nothing: a call recorded with it cannot
+#: be labelled, since any other unidentified caller would share the identity.
+UNKNOWN_CALLER = "unknown"
 
 #: Files beside the governed rows: outcome labels and manual (policy_adherence_record) rows, each with its own
 #: bounds, so neither can rotate governed rows out of the read window.
@@ -82,6 +93,11 @@ def is_refusal(rec: "PolicyAdherenceRecord") -> bool:
     return ctx.get("outcome") in REFUSAL_OUTCOMES
 
 
+def is_ungraded(rec: "PolicyAdherenceRecord") -> bool:
+    ctx = rec.context if isinstance(rec.context, dict) else {}
+    return ctx.get("outcome") in UNGRADED_OUTCOMES
+
+
 def is_governed(rec: "PolicyAdherenceRecord") -> bool:
     ctx = rec.context if isinstance(rec.context, dict) else {}
     return ctx.get("source") == PRODUCTION_SOURCE
@@ -109,6 +125,25 @@ def read_labels(adherence_dir: Path, policy_id: str, limit: int = MAX_FILE_ROWS)
     return out
 
 
+def rotated_out_call(adherence_dir: Path, policy_id: str, call_id: str) -> bool:
+    """Is *call_id* a governed call of *policy_id* that is only in a rotated file (``<id>.jsonl.<k>``)?  Evolution
+    reads the live file only, so a label for such a call would never apply."""
+    path = Path(adherence_dir) / f"{validate_policy_id(policy_id)}.jsonl"
+    for _, rotated in _rotations(path):
+        try:
+            lines = rotated.read_text(encoding="utf-8").splitlines()
+        except OSError:
+            continue
+        for raw in lines:
+            try:
+                rec = PolicyAdherenceRecord.from_dict(json.loads(raw))
+            except (json.JSONDecodeError, TypeError, AttributeError):
+                continue
+            if rec.call_id == call_id and is_governed(rec):
+                return True
+    return False
+
+
 def record_label(adherence_dir: Path, policy_id: str, call_id: str, r_cor: Any, caller: str,
                  *, keep_rotated: Optional[int] = None) -> "tuple[bool, str]":
     """Label the governed call *call_id* of *policy_id* with *r_cor* (0..1).  Only the caller recorded on that
@@ -121,6 +156,8 @@ def record_label(adherence_dir: Path, policy_id: str, call_id: str, r_cor: Any, 
     if row is None:
         return False, f"unknown call_id {call_id}"
     owner = row.context.get("caller")
+    if owner == UNKNOWN_CALLER:
+        return False, f"caller unknown: call {call_id} has no identified owner"
     if not owner or owner != caller:
         return False, f"caller mismatch: call {call_id} was made by {owner or 'an unrecorded caller'}"
     path = Path(adherence_dir) / LABELS_SUBDIR / f"{policy_id}.jsonl"
@@ -231,8 +268,10 @@ class AdherenceStore:
         main = self.read(policy_id)
         governed_ids = {r.call_id for r in main if is_governed(r)}
         refused = sum(1 for r in main if is_governed(r) and is_refusal(r))
-        # refusals never ran; a legacy label row (not governed, call_id of a governed row) is not a call
-        records = [r for r in main if (is_governed(r) and not is_refusal(r))
+        ungraded = sum(1 for r in main if is_governed(r) and is_ungraded(r))
+        # refusals never ran and ungraded calls say nothing about the policy; a legacy label row (not governed,
+        # call_id of a governed row) is not a call
+        records = [r for r in main if (is_governed(r) and not is_refusal(r) and not is_ungraded(r))
                    or (not is_governed(r) and r.call_id not in governed_ids)]
         records += read_records(self.adherence_dir / MANUAL_SUBDIR, policy_id)
         if len(records) < min_records:
@@ -240,6 +279,7 @@ class AdherenceStore:
                 "policy_id": policy_id,
                 "record_count": len(records),
                 "refused_count": refused,
+                "ungraded_count": ungraded,
                 "recommendation": "insufficient_data",
                 "confidence": 0.0,
             }
@@ -273,4 +313,5 @@ class AdherenceStore:
             "avg_r_cor_baseline": round(avg_r_cor_base, 3),
             "avg_r_step": round(avg_r_step, 4),
             "refused_count": refused,
+            "ungraded_count": ungraded,
         }

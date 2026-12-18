@@ -89,21 +89,27 @@ default) records one adherence row per call in `~/.loci/adherence/{policy_id}.js
 | `empty` | 0.0 | no text |
 | `truncated` | 0.0 | `finish_reason == "length"` |
 | `invalid_json` | 0.0 | JSON requested, text does not parse |
-| `error` | 0.0 | the proxy call raised |
+| `error` | (0.0, not graded) | the proxy call raised (bad caller parameter, or proxy/provider down) |
+| `caller_max_tokens` | (0.0, not graded) | not `ok`, and the caller set `max_tokens` below 256 (`GRADED_MAX_TOKENS_FLOOR`) |
 | `context_over_limit` | (0.0, not graded) | refusal: context longer than the effective `max_context_chars`; not sent |
 | `tier_forbids_model` | (0.0, not graded) | refusal: the policy's tier allows no model; not sent |
 
 **Refusals are not graded.** The two refusal outcomes (`loci.adherence.REFUSAL_OUTCOMES`) are recorded, counted as
 `refused_calls` in the evolve result and `refused_count` in the adherence report, and never become steps: the model
 never ran, and a caller that keeps breaking a policy must not be able to demote it (and switch it off) for everyone.
+Likewise `error` and `caller_max_tokens` (`UNGRADED_OUTCOMES`) are counted as `ungraded_calls` / `ungraded_count`
+and never become steps: neither says anything about the policy, and a proxy outage would otherwise demote every
+policy at once. At or above the floor, truncated, empty and invalid-JSON answers stay graded 0.0.
 
 Each governed row also records `context.caller`: the transport-bound agent id, else `HERMES_AGENT_ID`, else
-`"unknown"` (`caller_identity.caller_id`, the order the audit receipts use).
+`"unknown"` (`caller_identity.caller_id`, the order the audit receipts use). `"unknown"` owns nothing: a call
+recorded with it cannot be labelled (any other unidentified caller would share it).
 
 **Outcome labels.** The result's `policy.call_id` names the row. `policy_adherence_record(policy_id, call_id=<that id>, r_cor=...)`
 from the **same caller** writes a label to `adherence/labels/{policy_id}.jsonl`: its r_cor (0..1; the latest wins)
 replaces that governed row's r_cor in evolution, so a later judge or merge signal can correct the grade. Another
 caller's label is refused (`caller mismatch`), and a label line whose caller is not the row's is ignored on read.
+A label for a governed call that has rotated out of the live file returns `status: "rotated_out"` and writes nothing.
 Any other `policy_adherence_record` row goes to `adherence/manual/{policy_id}.jsonl`. Labels and manual rows have
 their own files and bounds, so they cannot rotate governed rows out of the read window.
 `evolve_policy` reads those rows as steps (`loci.drpg.adherence_steps`): reward `{r_cor, r_step}`, every other

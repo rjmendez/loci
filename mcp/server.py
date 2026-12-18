@@ -13497,7 +13497,9 @@ def policy_adherence_record(
     Rows go to ``manual/<policy_id>.jsonl``: reported, never evolution steps. With the ``call_id`` of a call that
     litellm_call(policy_id=...) governed (its result's ``policy.call_id``) and made by the same caller, this is
     an outcome label instead (``labels/<policy_id>.jsonl``): its r_cor (0..1, latest wins) replaces that call's
-    graded r_cor in DRPG evolution. Another caller's label is refused."""
+    graded r_cor in DRPG evolution. Another caller's label, and any label for a call whose caller was not
+    identified, is refused. A label for a governed call that has rotated out of the evolution window returns
+    ``status: "rotated_out"`` and writes nothing."""
     if not _ADHERENCE_AVAILABLE:
         return json.dumps({"error": "adherence module unavailable"})
     try:
@@ -13513,11 +13515,15 @@ def policy_adherence_record(
         )
         store = AdherenceStore()
         try:
-            from adherence import is_governed, read_records, record_label
+            from adherence import is_governed, read_records, record_label, rotated_out_call
             names_a_call = any(is_governed(r) and r.call_id == call_id
                                for r in read_records(store.adherence_dir, policy_id, 5000))
+            rotated_out = not names_a_call and rotated_out_call(store.adherence_dir, policy_id, call_id)
         except ValueError:
-            names_a_call = False  # not a safe policy id: falls through to record_manual, which refuses it
+            names_a_call = rotated_out = False  # not a safe policy id: record_manual below refuses it
+        if rotated_out:
+            return json.dumps({"recorded": False, "policy_id": policy_id, "call_id": call_id, "status": "rotated_out",
+                               "error": f"call {call_id} has rotated out of the evolution window; not labelled"})
         if names_a_call:
             ok, reason = record_label(store.adherence_dir, policy_id, call_id, r_cor, caller_identity.caller_id())
             out = {"recorded": ok, "policy_id": policy_id, "call_id": call_id}
