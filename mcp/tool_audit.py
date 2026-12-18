@@ -83,11 +83,18 @@ _SECRET_KEY_RE = re.compile(
 # separator (;Pwd= &pwd= ?pwd=) or at the start of a line / after whitespace (PWD=). Only the shell forms -- the
 # exact name pwd, JSON-quoted or at the start of a line / after whitespace with no ; & ? as the previous non-space
 # character -- keep a path value (_pair_repl). An ODBC value may be braced ({hun;ter2}, "}}" escapes a "}") and
-# is taken whole, '"' included ({a" b}), but never across a '", "' / '": "' JSON boundary, so an unterminated brace
-# inside a JSON string stops there. In an unquoted value a '"' followed by whitespace , ; } ends the token: it closes
-# the JSON string the pair sits in. Any other '"' is part of the secret (hun"ter2).
-_MID_QUOTE = r"\"(?=[^\s,;}])"
-_JSON_BOUNDARY = r"\"\s*[,:]\s*\""
+# is taken whole, '"' included ({a" b}). A brace closed by '}' then ';' is an ODBC value even across a '", "'
+# ({a", "b};Uid=x). Otherwise it never crosses a JSON boundary -- '", "', '": "', or a '"}' followed by , ] } or the
+# end of the text -- so an unterminated brace inside a JSON string stops there. At the end of the text that makes
+# Pwd={a"} keep its last '"' and Pwd={a", "b} keep its tail: both read exactly like JSON closing, and JSON wins;
+# Pwd={a"},Uid=x keeps '"},' too (ODBC separates pairs with ';'). The ';'-closed form may cross JSON strings
+# ({"a": "pwd={x", "b": "y};z"} -> {"a": "pwd=<redacted>;z"}): excluding '", "' there would leak the tail of
+# Pwd={a", "b};Uid=x, and over-redaction shows no secret.
+# In an unquoted value a '"' -- alone or with a following run of ] } -- ends the token when whitespace , ; } ] or the
+# end of the text comes next: it closes the JSON string (and array or object) the pair sits in. Otherwise it is part
+# of the secret (hun"ter2, ab"]cd, ab"}cd). So pwd=a"] at the end of the text keeps '"]', exactly like ["pwd=a"].
+_MID_QUOTE = r"\"[}\]]*(?=[^\s,;}\]])"
+_JSON_BOUNDARY = r"\"\s*(?:[,:]\s*\"|\}\s*(?:[,\]}]|$))"
 # A braced value longer than this falls back to the unquoted form: the cap keeps a text full of unterminated '{'
 # linear (each '{' would otherwise scan to the end of the text).
 _BRACED_MAX = 256
@@ -96,7 +103,8 @@ _SECRET_NAME = (r"(?:[a-z0-9_-]*(?:token|secret|passw(?:or)?d|passphrase)"
                 r"|[a-z0-9_-]*[a-z0-9][_-]pwd|(?<=[\"';&?])pwd|(?<![^\s])pwd)")
 _SECRET_PAIR_RE = re.compile(
     r"(?i)(?P<q>[\"']?)\b(?P<name>" + _SECRET_NAME + r")(?P=q)(?P<sep>\s*[=:]\s*)"
-    r"(?P<value>\"(?:[^\"\\]|\\.)*\"|'[^']*'|\{(?:(?!" + _JSON_BOUNDARY + r")[^}]|\}\}){0," + str(_BRACED_MAX) + r"}\}"
+    r"(?P<value>\"(?:[^\"\\]|\\.)*\"|'[^']*'|\{(?:[^}]|\}\}){0," + str(_BRACED_MAX) + r"}\}(?=;)"
+    r"|\{(?:(?!" + _JSON_BOUNDARY + r")[^}]|\}\}){0," + str(_BRACED_MAX) + r"}\}"
     r"|(?:[^\s,;}\"]|" + _MID_QUOTE + r")+)")
 _AUTH_HEADER_RE = re.compile(
     r"(?i)(?P<q>[\"']?)\b(?P<name>(?:proxy-)?authorization)(?P=q)(?P<sep>\s*[=:]\s*)"

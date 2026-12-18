@@ -26,9 +26,11 @@ Mutations run (each reverted after; the PR body lists the output):
   - writer runs inline instead of on the queue -> test_tool_call_does_not_wait_on_the_audit_lock FAILED
 """
 import asyncio
+import gc
 import json
 import re
 import threading
+import time
 from datetime import datetime, timedelta, timezone
 
 import pytest
@@ -924,3 +926,138 @@ def test_a_braced_value_past_the_cap_falls_back_to_the_unquoted_value():
     """Twin: one character past the cap the brace is not taken whole; the unquoted value redacts up to the '}'."""
     body = "a" * (tool_audit._BRACED_MAX + 1)
     assert tool_audit.scrub("Pwd={" + body + "};Uid=x") == "Pwd=<redacted>};Uid=x"
+
+
+# ---- round 4 of #576: '"}' closing a JSON string, a JSON boundary inside an ODBC brace, linear time ---------------
+
+@pytest.mark.parametrize("secret,expected", [
+    ('{"a": "pwd={x"}', '{"a": "pwd=<redacted>"}'),
+    ('{"a": "pwd={x"}, "b": "public"}', '{"a": "pwd=<redacted>"}, "b": "public"}'),
+    ('["pwd={x"]', '["pwd=<redacted>"]'),
+    ('{"a": {"b": "pwd={x"}}', '{"a": {"b": "pwd=<redacted>"}}'),
+])
+def test_an_unterminated_brace_keeps_the_quote_and_brace_that_close_a_json_string(secret, expected):
+    """'"}' followed by , ] } or the end of the text closes a JSON string and object; the brace must not eat it."""
+    assert tool_audit.scrub(secret) == expected
+
+
+@pytest.mark.parametrize("secret,expected", [
+    ('Pwd={a"};Uid=x', "Pwd=<redacted>;Uid=x"),
+    ('Pwd={a"} Uid=x', "Pwd=<redacted> Uid=x"),
+    # At the end of the text Pwd={a"} reads exactly like a JSON string closing; JSON wins, so only the trailing '"'
+    # of such a password stays visible.
+    ('Pwd={a"}', 'Pwd=<redacted>"}'),
+])
+def test_a_braced_value_ending_in_a_quote_is_whole_unless_it_closes_json(secret, expected):
+    """Twin: '"}' followed by ';' or a space is the end of an ODBC value, not of a JSON string."""
+    assert tool_audit.scrub(secret) == expected
+
+
+@pytest.mark.parametrize("secret", ['Pwd={a", "b};Uid=x', 'Pwd={a": "b};Uid=x', 'Pwd={a","b}}c};Uid=x'])
+def test_a_braced_value_holding_a_json_boundary_is_whole_when_its_brace_ends_the_pair(secret):
+    """A '}' followed by ';' ends an ODBC value, so a '", "' inside it is part of the password."""
+    assert tool_audit.scrub(secret) == "Pwd=<redacted>;Uid=x"
+
+
+@pytest.mark.xfail(strict=True, reason="follow-up: at the end of the text {a\", \"b} cannot be told apart from a "
+                                       "JSON object holding pwd={a; JSON wins and the tail after the boundary shows")
+def test_a_braced_value_holding_a_json_boundary_at_the_end_of_the_text_is_whole():
+    assert tool_audit.scrub('Pwd={a", "b}') == "Pwd=<redacted>"
+
+
+def _cpu_seconds_per_scrub(text: str, min_seconds: float = 0.05) -> float:
+    """CPU time of this thread per scrub(text), looped to at least min_seconds: thread_time does not count time
+    spent waiting for a core, and 50 ms is several Windows clock ticks (~15.6 ms)."""
+    calls, t0 = 0, time.thread_time()
+    while True:
+        tool_audit.scrub(text)
+        calls += 1
+        elapsed = time.thread_time() - t0
+        if elapsed >= min_seconds:
+            return elapsed / calls
+
+
+@pytest.mark.parametrize("unit", [
+    "pwd={a ",                # unterminated braces (5a86ae54 scanned each to the end of the text: ratio ~240)
+    'pwd={a", "',             # a JSON boundary right after each brace
+    'pwd={a"}, ',             # a '"}' boundary after each brace
+    'pwd=a"b ',               # a mid-token quote in each unquoted value
+    "x; PWD=/a ",             # the PWD look-back
+    'pwd=a"]]]]]]]] ',        # a run of brackets after a quote that ends the token
+    '"pwd": "a", ',           # quoted JSON pairs
+])
+def test_scrub_time_grows_linearly_with_the_input(unit):
+    """The regex runs in C, so its steps cannot be counted from Python; compare the CPU time per scrub of n and 8n
+    copies instead. That is a ratio, not a budget: linear code gives ~8, the quadratic brace scan of 5a86ae54 gave
+    ~240. Small and big runs are interleaved in 7 pairs with gc off and the best pair counts, so a burst of load or a
+    collection hits one sample, not the verdict; the bound of 48 leaves 6x headroom and is still 5x under quadratic."""
+    small_text, big_text = unit * 250, unit * 2000
+    ratios = []
+    gc.disable()
+    try:
+        for _ in range(7):
+            small = _cpu_seconds_per_scrub(small_text)
+            big = _cpu_seconds_per_scrub(big_text)
+            ratios.append(big / small)
+    finally:
+        gc.enable()
+    assert min(ratios) < 48, ratios
+
+
+# ---- #577 review: '"]' / '"}' inside a token, ';'-closed braces across JSON, Pwd={a"},Uid=x -----------------------
+
+@pytest.mark.parametrize("secret,expected", [
+    ('pwd=ab"]cd', "pwd=<redacted>"),
+    ('pwd=ab"}cd', "pwd=<redacted>"),
+    ('token=x"]y"}z', "token=<redacted>"),
+    ('password=a"]b;Uid=x', "password=<redacted>;Uid=x"),
+])
+def test_a_quote_and_bracket_inside_a_token_are_part_of_the_secret(secret, expected):
+    """'"]' or '"}' followed by another token character is inside the secret, not the end of a JSON string."""
+    assert tool_audit.scrub(secret) == expected
+
+
+@pytest.mark.parametrize("secret,expected", [
+    ('["pwd=ab"]', '["pwd=<redacted>"]'),
+    ('{"a": "pwd=ab"}', '{"a": "pwd=<redacted>"}'),
+    ('{"a": ["pwd=ab"], "b": 1}', '{"a": ["pwd=<redacted>"], "b": 1}'),
+    # '"]' / '"}' at the end of the token reads exactly like JSON closing; JSON wins, so a trailing '"' shows.
+    ('pwd=a"]', 'pwd=<redacted>"]'),
+    ('pwd=a"}', 'pwd=<redacted>"}'),
+])
+def test_a_quote_and_bracket_that_end_the_token_close_the_json(secret, expected):
+    """Twin: '"]' / '"}' followed by a delimiter or the end of the text closes the JSON and is kept."""
+    assert tool_audit.scrub(secret) == expected
+
+
+def test_a_braced_value_closed_by_a_quote_brace_comma_reads_as_json():
+    """'"},' is a JSON boundary: ODBC separates pairs with ';', so Pwd={a"},Uid=x keeps the '"},'."""
+    assert tool_audit.scrub('Pwd={a"},Uid=x') == 'Pwd=<redacted>"},Uid=x'
+
+
+@pytest.mark.parametrize("secret,expected", [
+    ('{"a": "pwd={x", "b": "y};z"}', '{"a": "pwd=<redacted>;z"}'),
+    ('{"a": "pwd={x", "b": "public"};', '{"a": "pwd=<redacted>;'),
+])
+def test_a_semicolon_closed_brace_may_cross_json_strings_rather_than_leak(secret, expected):
+    """Chosen trade-off: a brace closed by '};' is an ODBC value even across '", "', because excluding that
+    boundary would leak the tail of Pwd={a", "b};Uid=x. Inside JSON this over-redacts (no secret shows)."""
+    assert tool_audit.scrub(secret) == expected
+
+
+@pytest.mark.parametrize("secret", ['pwd=ab"]}cd', 'pwd=ab"]]cd', 'pwd=ab"}}cd', 'pwd=ab"}]cd'])
+def test_a_quote_and_several_brackets_inside_a_token_are_part_of_the_secret(secret):
+    """A run of ] } after a '"' is still inside the secret when another token character follows it."""
+    assert tool_audit.scrub(secret) == "pwd=<redacted>"
+
+
+@pytest.mark.parametrize("secret,expected", [
+    ('[["pwd=ab"]]', '[["pwd=<redacted>"]]'),
+    ('{"a": "pwd=ab"}]', '{"a": "pwd=<redacted>"}]'),
+    ('{"a":{"b":"pwd=ab"}}', '{"a":{"b":"pwd=<redacted>"}}'),
+    ('{"a": ["pwd=ab"]}', '{"a": ["pwd=<redacted>"]}'),
+    ('pwd=a"]]', 'pwd=<redacted>"]]'),
+])
+def test_a_quote_and_several_brackets_that_end_the_token_close_the_json(secret, expected):
+    """Twin: a run of ] } after a '"' that ends the token closes nested JSON and is kept."""
+    assert tool_audit.scrub(secret) == expected
