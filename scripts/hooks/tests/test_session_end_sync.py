@@ -801,10 +801,131 @@ def gap(fid, text="t", tags=("wiring_obligation",), rt="gap"):
     return {"id": fid, "text": text, "tags": list(tags), "record_type": rt}
 
 
-def test_wiring_missing_findings_file_returns_empty_and_leaves_payload_alone(inv_env):
+def test_wiring_missing_findings_file_is_reported_not_read_as_clean(inv_env, capsys):
+    """A findings file that is not there means the check looked in the wrong
+    place (or the investigation does not exist): it could not run. Reading that
+    as "nothing outstanding" is how this check reported all clear for months."""
+    payload = {"a": 1}
+    assert inv_env._check_wiring_obligations("nope", payload) is None
+    assert payload == {"a": 1}
+    err = capsys.readouterr().err
+    expected = os.path.join(inv_env.os.environ["LOCI_INVESTIGATIONS_DIR"], "nope", "findings.jsonl")
+    assert f"wiring-obligation check: no findings file at {expected}" in err
+
+
+def test_wiring_present_findings_file_without_obligations_is_clean(inv_env, capsys):
+    """Positive twin of the missing-file test: same call, file present, "" not None."""
+    write_findings(inv_env, "nope", [gap("f1", tags=["other"])])
     payload = {"a": 1}
     assert inv_env._check_wiring_obligations("nope", payload) == ""
     assert payload == {"a": 1}
+    assert capsys.readouterr().err == ""
+
+
+def _seed_memory_dir(root: pathlib.Path, inv: str, text: str) -> None:
+    (root / inv).mkdir(parents=True, exist_ok=True)
+    (root / inv / "findings.jsonl").write_text(json.dumps(gap("f1", text)) + "\n")
+
+
+def test_wiring_reads_the_servers_memory_dir_by_default(hook, tmp_path, monkeypatch):
+    """The server keeps investigations under LOCI_MEMORY_DIR (legacy_env.memory_dir()),
+    not ~/.loci/investigations. Without an explicit override the hook reads there."""
+    mem = tmp_path / "memory-sessions"
+    _seed_memory_dir(mem, "inv1", "from memory dir")
+    monkeypatch.delenv("LOCI_INVESTIGATIONS_DIR", raising=False)
+    monkeypatch.delenv("HERMES_MEMORY_DIR", raising=False)
+    monkeypatch.setenv("LOCI_MEMORY_DIR", str(mem))
+    payload = {}
+    assert hook._check_wiring_obligations("inv1", payload) == " | ⚠ UNRESOLVED WIRING OBLIGATIONS: 1"
+    assert payload["unresolved_wiring_obligation_samples"] == ["from memory dir"]
+
+
+def test_wiring_reads_the_legacy_hermes_memory_dir_spelling(hook, tmp_path, monkeypatch):
+    mem = tmp_path / "hermes-mem"
+    _seed_memory_dir(mem, "inv1", "hermes spelling")
+    monkeypatch.delenv("LOCI_INVESTIGATIONS_DIR", raising=False)
+    monkeypatch.delenv("LOCI_MEMORY_DIR", raising=False)
+    monkeypatch.setenv("HERMES_MEMORY_DIR", str(mem))
+    payload = {}
+    assert hook._check_wiring_obligations("inv1", payload) == " | ⚠ UNRESOLVED WIRING OBLIGATIONS: 1"
+    assert payload["unresolved_wiring_obligation_samples"] == ["hermes spelling"]
+
+
+@pytest.mark.parametrize("without_legacy_env", [False, True],
+                         ids=["legacy_env", "inline-fallback"])
+@pytest.mark.parametrize("dirs, expected", [
+    ((".loci/memory-sessions", ".hermes/memory-sessions"), ".loci/memory-sessions"),
+    ((".hermes/memory-sessions",), ".hermes/memory-sessions"),
+    ((), ".loci/memory-sessions"),
+])
+def test_wiring_dir_matches_the_servers_resolution_with_no_env(hook, tmp_path, monkeypatch,
+                                                              dirs, expected,
+                                                              without_legacy_env):
+    """With no env override the hook picks the same home-relative dir the server
+    does: ~/.loci/memory-sessions if present, else an existing legacy
+    ~/.hermes/memory-sessions, else the new path. A deployed copy without a
+    sibling legacy_env.py falls back to the same rule inline."""
+    if without_legacy_env:
+        monkeypatch.setattr(hook, "_legacy_memory_dir", None)
+    home = tmp_path / "home"
+    home.mkdir()
+    for d in dirs:
+        (home / d).mkdir(parents=True)
+    for var in ("LOCI_INVESTIGATIONS_DIR", "LOCI_MEMORY_DIR", "HERMES_MEMORY_DIR"):
+        monkeypatch.delenv(var, raising=False)
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("USERPROFILE", str(home))
+    assert pathlib.Path(hook._investigations_dir()) == home / expected
+
+
+def test_wiring_investigations_dir_override_beats_the_memory_dir(hook, tmp_path, monkeypatch):
+    mem = tmp_path / "memory-sessions"
+    _seed_memory_dir(mem, "inv1", "memory dir copy")
+    other = tmp_path / "override"
+    _seed_memory_dir(other, "inv1", "override copy")
+    monkeypatch.setenv("LOCI_MEMORY_DIR", str(mem))
+    monkeypatch.setenv("LOCI_INVESTIGATIONS_DIR", str(other))
+    payload = {}
+    assert hook._check_wiring_obligations("inv1", payload).endswith(": 1")
+    assert payload["unresolved_wiring_obligation_samples"] == ["override copy"]
+
+
+def test_wiring_counts_a_gap_that_only_carries_the_type_field(inv_env):
+    """wiring_obligation_list treats record_type falling back to type as the kind;
+    the hook must count the same records the tool lists as unresolved."""
+    write_findings(inv_env, "inv1", [
+        {"id": "f1", "text": "type only", "tags": ["wiring_obligation"], "type": "gap"},
+        {"id": "f2", "text": "type observed", "tags": ["wiring_obligation"], "type": "observed"},
+    ])
+    payload = {}
+    assert inv_env._check_wiring_obligations("inv1", payload) == " | ⚠ UNRESOLVED WIRING OBLIGATIONS: 1"
+    assert payload["unresolved_wiring_obligation_samples"] == ["type only"]
+
+
+def test_wiring_comma_string_tags_match_whole_tags_only(inv_env):
+    """Tags stored as a comma string are split like wiring_obligation_list does:
+    'wiring_obligation_resolved' alone is not 'wiring_obligation'."""
+    write_findings(inv_env, "inv1", [
+        {"id": "f1", "text": "string tag", "tags": "class:X, wiring_obligation", "record_type": "gap"},
+        {"id": "f2", "text": "substring only", "tags": "wiring_obligation_resolved", "record_type": "gap"},
+    ])
+    payload = {}
+    assert inv_env._check_wiring_obligations("inv1", payload) == " | ⚠ UNRESOLVED WIRING OBLIGATIONS: 1"
+    assert payload["unresolved_wiring_obligation_samples"] == ["string tag"]
+
+
+def test_wiring_a_resolved_obligation_is_not_counted_but_its_open_sibling_is(inv_env):
+    """wiring_obligation_resolve appends an observed copy with the same id; the
+    newest record wins, so the resolved one drops out and the open one stays."""
+    write_findings(inv_env, "inv1", [
+        gap("f1", "will be resolved"),
+        gap("f2", "still open"),
+        {"id": "f1", "text": "will be resolved | RESOLVED: x", "record_type": "observed",
+         "type": "observed", "tags": ["wiring_obligation", "wiring_obligation_resolved"]},
+    ])
+    payload = {}
+    assert inv_env._check_wiring_obligations("inv1", payload) == " | ⚠ UNRESOLVED WIRING OBLIGATIONS: 1"
+    assert payload["unresolved_wiring_obligation_samples"] == ["still open"]
 
 
 def test_wiring_counts_gaps_and_mutates_payload(inv_env):
@@ -1188,6 +1309,33 @@ def test_wiring_payload_fields_reach_qdrant(wired, paths, capsys):
     assert sent[0]["unresolved_wiring_obligation_samples"] == ["wire me"]
     assert sent[0]["session_id"] == "s1"
     assert "| ⚠ UNRESOLVED WIRING OBLIGATIONS: 1" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("note_count, expected_tail", [
+    (1, " | \u26a0 UNRESOLVED WIRING OBLIGATIONS: 1"),
+    (0, ""),
+])
+def test_wiring_note_survives_a_cp1252_stdout(wired, paths, note_count, expected_tail):
+    """Windows runs the hook with stdout on a pipe in the locale code page
+    (cp1252), which cannot encode the warning sign; the sync line must still be
+    written whole (as UTF-8), not die with UnicodeEncodeError after the upsert.
+    The 0 case is the twin: the plain sync line is unchanged."""
+    wired.ACTIVE_INV = "inv1"
+    d = pathlib.Path(paths["loci"]) / "inv1"
+    d.mkdir(parents=True)
+    tags = ["wiring_obligation"] if note_count else ["other"]
+    (d / "findings.jsonl").write_text(json.dumps(gap("f1", "wire me", tags=tags)) + "\n")
+    seed_session(wired)
+    raw = io.BytesIO()
+    pipe = io.TextIOWrapper(raw, encoding="cp1252", write_through=True)
+    with mock.patch.object(wired.sys, "stdout", pipe), \
+         mock.patch.dict(os.environ, {"LOCI_INVESTIGATIONS_DIR": paths["loci"]}):
+        assert run_main(wired, {"session_id": "s1"}) is None
+        pipe.flush()
+    line = raw.getvalue().decode("utf-8").strip()
+    assert line.startswith("[session_end_sync] synced s1 (2 msgs) in ")
+    assert line.endswith("s" + expected_tail)
+    assert wired.cached_msg_count("s1") == 2
 
 
 def test_wiring_note_is_not_printed_when_the_upsert_fails(wired, paths, capsys):

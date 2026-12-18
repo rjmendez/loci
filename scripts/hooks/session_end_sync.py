@@ -23,6 +23,10 @@ try:
     _apply_legacy_env()
 except Exception:
     pass
+try:
+    from legacy_env import memory_dir as _legacy_memory_dir
+except Exception:
+    _legacy_memory_dir = None
 
 # ── Config ─────────────────────────────────────────────────────────────────
 STATE_DB    = os.path.expanduser(os.environ.get("LOCI_STATE_DB", "~/.hermes/state.db"))
@@ -359,21 +363,43 @@ def qdrant_upsert(point_id: int, vector: list, payload: dict):
         result = json.loads(resp.read())
     return result.get("status") == "ok"
 
+def _investigations_dir() -> str:
+    """Where the Loci server keeps investigations, resolved per call.
+
+    The server stores them under its MEMORY_DIR: legacy_env.memory_dir(), i.e.
+    LOCI_MEMORY_DIR (or HERMES_MEMORY_DIR), else ~/.loci/memory-sessions if it
+    exists, else an existing ~/.hermes/memory-sessions, else the new path.
+    LOCI_INVESTIGATIONS_DIR stays as an explicit override.
+    """
+    override = os.environ.get("LOCI_INVESTIGATIONS_DIR")
+    if override:
+        return os.path.expanduser(override)
+    if _legacy_memory_dir is not None:
+        return str(_legacy_memory_dir())
+    explicit = os.environ.get("LOCI_MEMORY_DIR") or os.environ.get("HERMES_MEMORY_DIR")
+    if explicit:
+        return os.path.expanduser(explicit)
+    new = os.path.expanduser(os.path.join("~", ".loci", "memory-sessions"))
+    legacy = os.path.expanduser(os.path.join("~", ".hermes", "memory-sessions"))
+    if os.path.isdir(new) or not os.path.isdir(legacy):
+        return new
+    return legacy
+
+
 def _check_wiring_obligations(investigation_id: str, payload: dict) -> "str | None":
     """Query Loci for unresolved wiring obligations and append to upsert payload.
 
     Uses the MCP HTTP API if QDRANT-side Loci is available; otherwise reads
     the investigation findings.jsonl directly for the wiring_obligation tag.
     Non-fatal. Returns "" when the check ran and found nothing outstanding, and
-    None when the check could not run — a health report whose failure mode is a
-    clean line is worse than no report.
+    None when the check could not run (including a missing findings file) — a
+    health report whose failure mode is a clean line is worse than no report.
     """
-    loci_dir = os.path.expanduser(
-        os.environ.get("LOCI_INVESTIGATIONS_DIR", "~/.loci/investigations")
-    )
-    findings_file = os.path.join(loci_dir, investigation_id, "findings.jsonl")
+    findings_file = os.path.join(_investigations_dir(), investigation_id, "findings.jsonl")
     if not os.path.exists(findings_file):
-        return ""
+        print(f"[session_end_sync] wiring-obligation check: no findings file at {findings_file}",
+              file=sys.stderr)
+        return None
 
     unresolved = []
     seen_ids: set = set()
@@ -394,8 +420,13 @@ def _check_wiring_obligations(investigation_id: str, payload: dict) -> "str | No
                 if fid in seen_ids:
                     continue
                 seen_ids.add(fid)
-            tags = rec.get("tags", [])
-            if "wiring_obligation" in tags and rec.get("record_type") == "gap":
+            # Same reading as the wiring_obligation_list tool: comma-string tags
+            # split into whole tags, record_type falling back to type.
+            tags = rec.get("tags") or []
+            if isinstance(tags, str):
+                tags = [t.strip() for t in tags.split(",")]
+            kind = rec.get("record_type", rec.get("type", ""))
+            if "wiring_obligation" in tags and kind == "gap":
                 unresolved.append(str(rec.get("text") or fid)[:120])
     except Exception as e:
         print(f"[session_end_sync] wiring-obligation check failed: {e}", file=sys.stderr)
@@ -484,6 +515,12 @@ def main():
         write_cache(session_id, sess["msg_count"])
         elapsed = time.monotonic() - t0
 
+        # Windows gives a piped stdout the locale code page (cp1252), which cannot
+        # encode the warning sign in the note; write UTF-8 rather than die here.
+        try:
+            sys.stdout.reconfigure(encoding="utf-8")
+        except (AttributeError, ValueError, OSError):
+            pass
         print(f"[session_end_sync] synced {session_id[:20]} ({sess['msg_count']} msgs) in {elapsed:.2f}s{unresolved_note}")
 
 if __name__ == "__main__":
