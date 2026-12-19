@@ -4074,7 +4074,7 @@ _TIERS_REQUIRING_GRANT = frozenset({"human_authored"})
 # Quarantine investigations hold an agent run's claims until a grader or the owner promotes them. Their id starts
 # with QUARANTINE_PREFIX (ids allow only [A-Za-z0-9_-], so not "q:"). A quarantine write must name its tier, is
 # stored cold, and is never fanned out to Mnemosyne, Qdrant or the graph; the retrieval tools drop it.
-from quarantine import QUARANTINE_PREFIX, QUARANTINE_ID_KEYS as _QUARANTINE_ID_KEYS, is_quarantine as _quarantine_id
+from quarantine import QUARANTINE_ID_KEYS as _QUARANTINE_ID_KEYS, is_quarantine as _quarantine_id
 
 
 def _is_quarantine(investigation_id) -> bool:

@@ -291,6 +291,8 @@ class ReviewFollowupTest(M0Base):
 
     def test_fast_search_and_stats_skip_quarantine(self) -> None:
         from loci import analytics
+        if not analytics._DUCKDB_AVAILABLE:
+            self.skipTest("duckdb not installed (the analytics tools refuse to run without it)")
         self.assertIs(self.store("q__bma360-review__s0-q1", tier="model_asserted")["stored"], True)
         self.assertNotIn("error", json.loads(server.investigation_start("Q__upper", "m0 test")))
         self.assertIs(self.store("Q__upper", tier="model_asserted")["stored"], True)
