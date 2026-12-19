@@ -6946,12 +6946,15 @@ def memory_self_check(
         })
 
     if investigation_id is not None:
+        if _is_quarantine(investigation_id):   # its verdicts would embed quarantine excerpts into loci_verdicts
+            return json.dumps({"error": "quarantine_not_retrievable", "investigation_id": investigation_id})
         # A directory: MEMORY_DIR also holds files (the memcheck cache), which are not investigations.
         if not (MEMORY_DIR / investigation_id).is_dir():
             return json.dumps({"error": f"Investigation '{investigation_id}' not found."})
         targets = [investigation_id]
     elif MEMORY_DIR.exists():
-        targets = sorted(p.name for p in MEMORY_DIR.iterdir() if p.is_dir())
+        # quarantine (q__*) excerpts never reach the loci_verdicts collection
+        targets = sorted(p.name for p in MEMORY_DIR.iterdir() if p.is_dir() and not _is_quarantine(p.name))
     else:
         targets = []
 

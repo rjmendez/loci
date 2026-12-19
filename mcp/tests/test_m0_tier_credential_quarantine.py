@@ -24,9 +24,11 @@ Review follow-up (PR 583), one mutation each, all red:
   - qdrant_ops / mnemo_ops guard -> test_index_writers_refuse_quarantine_payloads
   - export refusal -> test_quarantine_export_is_refused; import refusal -> test_quarantine_bundle_is_never_imported
   - import tier downgrade -> test_unbound_import_downgrades_human_authored
+  - downgrade checking the raw value instead of the normalized tier -> test_unbound_import_downgrades_aliases_and_every_tier_key
   - tier-change refusal -> test_quarantine_tier_change_is_refused_except_cold
   - entity-lookup filter, causal most-recent filter -> test_jsonl_fallbacks_skip_quarantine
   - case-insensitive prefix -> test_quarantine_prefix_is_case_insensitive (+ index writers)
+  - backfill skip -> test_graph_backfill_skips_quarantine; self-check skip/refusal -> test_self_check_skips_quarantine
   - caller_binding (bound "unknown") -> test_bound_unknown_is_not_an_identity (+ 2 unbound tests)
 
 Run: pytest mcp/tests/test_m0_tier_credential_quarantine.py -v
@@ -267,6 +269,21 @@ class ReviewFollowupTest(M0Base):
         self.assertIs(out["imported"], True)
         self.assertEqual(self._imported_rows(out), [("bundle claim", "model_asserted", "human_authored")])
 
+    def test_unbound_import_downgrades_aliases_and_every_tier_key(self) -> None:
+        finding = {"id": "b1", "investigation_id": "src-inv", "type": "observed", "text": "alias claim",
+                   "source": "test", "confidence": "high", "provenance_tier": "Human_Authored",
+                   "evidence_kind": "human", "metadata": {"evidence_provenance_tier": "human-authored"}}
+        bundle = json.dumps({"schema_version": "1.1", "manifest": {"id": "src-inv", "title": "t"}, "findings": [finding]})
+        out = json.loads(self.it.investigation_import(bundle))
+        rows = [r for r in server._read_jsonl(server._inv_dir(out["new_investigation_id"]) / "findings.jsonl") if "text" in r]
+        self.assertEqual([(r["evidence_provenance_tier"], r["provenance_tier"], r["evidence_kind"],
+                           r["metadata"]["evidence_provenance_tier"], r["imported_tier_claimed"]) for r in rows],
+                         [("model_asserted", "model_asserted", "model_asserted", "model_asserted", "Human_Authored")])
+
+    def test_import_keeps_an_ungated_tier_as_written(self) -> None:  # positive twin of the alias downgrade
+        out = json.loads(self.it.investigation_import(self._bundle("src-inv", "Model_Asserted")))
+        self.assertEqual(self._imported_rows(out), [("bundle claim", "Model_Asserted", None)])
+
     def test_granted_import_keeps_human_authored(self) -> None:  # positive twin
         with caller_identity.bound("review-gateway"):
             out = json.loads(self.it.investigation_import(self._bundle("src-inv", "human_authored")))
@@ -325,6 +342,46 @@ class ReviewFollowupTest(M0Base):
                 caller_identity.bound("unknown"):
             out = self.store("bma360-trusted", tier="human_authored")
         self.assertIn("(unbound)", out["error"])
+
+    def test_graph_backfill_skips_quarantine(self) -> None:
+        import ladybug_ops
+        self.assertIs(self.store("q__bma360-review__s0-q1", tier="model_asserted")["stored"], True)
+        self.assertIs(self.store("bma360-trusted", text=NORMAL_TEXT, tier="model_asserted")["stored"], True)
+
+        class KS:   # recording graph store: empty graph, every batch fully written
+            def __init__(self):
+                self.investigations, self.findings = [], []
+
+            def code_query(self, q):
+                return [[0]]
+
+            def upsert_investigation(self, iv, title):
+                self.investigations.append(iv)
+
+            def upsert_findings_batch(self, rows):
+                self.findings.extend(rows)
+                return len(rows)
+
+            def link_mentions_batch(self, rows):
+                return len(rows)
+
+            def link_derived_from_batch(self, rows):
+                return len(rows)
+
+        ks = KS()
+        with mock.patch.object(ladybug_ops, "_get_memory_dir", lambda: Path(self._tmp.name)):
+            ladybug_ops._ladybug_backfill_if_empty(ks)
+        self.assertEqual(ks.investigations, ["bma360-trusted"])
+        self.assertEqual([(r["investigation"], r["text"]) for r in ks.findings], [("bma360-trusted", NORMAL_TEXT)])
+
+    def test_self_check_skips_quarantine(self) -> None:
+        self.assertIs(self.store("q__bma360-review__s0-q1", tier="model_asserted")["stored"], True)
+        self.assertIs(self.store("bma360-trusted", text=NORMAL_TEXT, tier="model_asserted")["stored"], True)
+        out = json.loads(server.memory_self_check(investigation_id="q__bma360-review__s0-q1"))
+        self.assertEqual(out, {"error": "quarantine_not_retrievable", "investigation_id": "q__bma360-review__s0-q1"})
+        with mock.patch.object(server, "_get_qdrant", return_value=(None, None)):
+            every = json.loads(server.memory_self_check(llm_verify=False))
+        self.assertEqual(every["investigation_ids"], ["bma360-trusted"])
 
 
 if __name__ == "__main__":

@@ -36,7 +36,7 @@ from inv_store import (
     _node_numeric_confidence,
     _NEUTRAL_NUMERIC_CONFIDENCE,
 )
-from provenance_firewall import provenance_fields
+from provenance_firewall import _asserted_raw_tier, normalize_provenance_tier, provenance_fields
 from quarantine import is_quarantine, names_quarantine
 from replay_fingerprint import apply_finding_fingerprints
 from untrusted_memory import wrap_untrusted_memory_text
@@ -2082,20 +2082,24 @@ def _remap_ref(value, id_map: dict):
     return value
 
 
+_TIER_KEYS = ("evidence_provenance_tier", "provenance_tier", "evidence_kind")
+
+
 def _downgrade_ungranted_tier(finding: dict) -> None:
-    """An imported tier this caller could not write directly (human_authored without a grant) becomes
-    model_asserted; the bundle's claim is kept as ``imported_tier_claimed``."""
-    meta = finding.get("metadata") if isinstance(finding.get("metadata"), dict) else None
-    claimed = [v for v in (finding.get("evidence_provenance_tier"),
-                           meta and meta.get("evidence_provenance_tier"), meta and meta.get("provenance_tier")) if v]
-    for tier in claimed:
-        if _tier_grant_error(tier) is not None:
-            finding["imported_tier_claimed"] = tier
-            finding["evidence_provenance_tier"] = "model_asserted"
-            if meta is not None:
-                finding["metadata"] = {**meta, **{k: "model_asserted" for k in ("evidence_provenance_tier", "provenance_tier")
-                                                  if k in meta}}
-            return
+    """A tier this caller could not write directly (human_authored without a grant, in any alias or key the
+    provenance firewall reads) becomes model_asserted in every tier key; the raw claim is kept as
+    ``imported_tier_claimed``."""
+    raw = _asserted_raw_tier(finding)
+    if not raw or _tier_grant_error(normalize_provenance_tier(finding)) is None:
+        return
+    finding["imported_tier_claimed"] = raw
+    for k in _TIER_KEYS:
+        if k in finding:
+            finding[k] = "model_asserted"
+    finding["evidence_provenance_tier"] = "model_asserted"
+    meta = finding.get("metadata")
+    if isinstance(meta, dict):
+        finding["metadata"] = {**meta, **{k: "model_asserted" for k in _TIER_KEYS if k in meta}}
 
 
 def investigation_import(
