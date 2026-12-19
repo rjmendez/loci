@@ -23,6 +23,7 @@ from urllib.parse import urlparse
 import llm_gateway
 from inv_store import _CONFIDENCE_RANK
 from retry_latch import RetryLatch
+from quarantine import names_quarantine
 
 logger = logging.getLogger("loci-mcp")
 
@@ -707,8 +708,11 @@ def _qdrant_upsert(point_id: str, text: str, payload: dict) -> bool:
     """Store a point with dense + sparse vectors. Fails silently.
 
     Returns True only once the upsert call succeeded, so a caller that counts
-    indexed points can tell a written point from a swallowed failure.
+    indexed points can tell a written point from a swallowed failure. A payload
+    naming a quarantine investigation is never indexed, whichever tool sends it.
     """
+    if names_quarantine(payload):
+        return False
     client, col = _get_qdrant()
     if client is None:
         return False

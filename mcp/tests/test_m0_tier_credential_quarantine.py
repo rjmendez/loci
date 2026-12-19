@@ -19,12 +19,22 @@ Mutation runs (each reverted after; the tests that went red):
   - @_quarantine_filtered removed from investigation_search -> test_quarantine_id_is_not_searchable
   - in-path filter removed from rag_context_search   -> test_canary_absent_from_rag_context_string
   - in-path filter removed from memory_surface       -> test_canary_absent_from_memory_surface
+Review follow-up (PR 583), one mutation each, all red:
+  - analytics quarantine filter -> test_fast_search_and_stats_skip_quarantine
+  - qdrant_ops / mnemo_ops guard -> test_index_writers_refuse_quarantine_payloads
+  - export refusal -> test_quarantine_export_is_refused; import refusal -> test_quarantine_bundle_is_never_imported
+  - import tier downgrade -> test_unbound_import_downgrades_human_authored
+  - tier-change refusal -> test_quarantine_tier_change_is_refused_except_cold
+  - entity-lookup filter, causal most-recent filter -> test_jsonl_fallbacks_skip_quarantine
+  - case-insensitive prefix -> test_quarantine_prefix_is_case_insensitive (+ index writers)
+  - caller_binding (bound "unknown") -> test_bound_unknown_is_not_an_identity (+ 2 unbound tests)
 
 Run: pytest mcp/tests/test_m0_tier_credential_quarantine.py -v
 """
 import json
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -212,6 +222,109 @@ class QuarantineRetrievalTest(M0Base):
     def test_memory_surface_quarantine_id_refused(self) -> None:
         out = json.loads(server.memory_surface("zq-canary-7f3a", investigation_id="q__bma360-review__s0-q1"))
         self.assertEqual(out["error"], "quarantine_not_retrievable")
+
+
+class ReviewFollowupTest(M0Base):
+    """Review of PR 583: quarantine leaks through export/import, fast search, index writers, tier changes and the
+    JSONL fallbacks; import must not mint ungranted tiers; case and unnamed-A2A identity."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        import investigation_tools
+        self.it = investigation_tools
+        self.it_upsert = _Recorder(True)
+        p = mock.patch.object(investigation_tools, "_qdrant_upsert", self.it_upsert)
+        p.start()
+        self.addCleanup(p.stop)
+
+    def _bundle(self, inv_id, tier):
+        finding = {"id": "b1", "investigation_id": inv_id, "type": "observed", "text": "bundle claim",
+                   "source": "test", "confidence": "high", "evidence_provenance_tier": tier}
+        return json.dumps({"schema_version": "1.1", "manifest": {"id": inv_id, "title": "t"}, "findings": [finding]})
+
+    def _imported_rows(self, out):
+        rows = server._read_jsonl(server._inv_dir(out["new_investigation_id"]) / "findings.jsonl")
+        return [(r["text"], r.get("evidence_provenance_tier"), r.get("imported_tier_claimed")) for r in rows if "text" in r]
+
+    def test_quarantine_export_is_refused(self) -> None:
+        self.assertIs(self.store("q__bma360-review__s0-q1", tier="model_asserted")["stored"], True)
+        out = json.loads(self.it.investigation_export("q__bma360-review__s0-q1"))
+        self.assertEqual(out, {"error": "quarantine_not_retrievable", "investigation_id": "q__bma360-review__s0-q1"})
+
+    def test_trusted_export_still_works(self) -> None:  # positive twin
+        self.assertIs(self.store("bma360-trusted", text=NORMAL_TEXT, tier="model_asserted")["stored"], True)
+        out = json.loads(self.it.investigation_export("bma360-trusted"))
+        self.assertIs(out["exported"], True)
+        self.assertEqual([f["text"] for f in out["bundle"]["findings"] if "text" in f], [NORMAL_TEXT])
+
+    def test_quarantine_bundle_is_never_imported(self) -> None:
+        out = json.loads(self.it.investigation_import(self._bundle("q__x", "model_asserted")))
+        self.assertEqual(out, {"error": "quarantine_not_retrievable", "detail": "a quarantine bundle is never imported"})
+        self.assertEqual(self.it_upsert.calls, [])
+
+    def test_unbound_import_downgrades_human_authored(self) -> None:
+        out = json.loads(self.it.investigation_import(self._bundle("src-inv", "human_authored")))
+        self.assertIs(out["imported"], True)
+        self.assertEqual(self._imported_rows(out), [("bundle claim", "model_asserted", "human_authored")])
+
+    def test_granted_import_keeps_human_authored(self) -> None:  # positive twin
+        with caller_identity.bound("review-gateway"):
+            out = json.loads(self.it.investigation_import(self._bundle("src-inv", "human_authored")))
+        self.assertEqual(self._imported_rows(out), [("bundle claim", "human_authored", None)])
+
+    def test_fast_search_and_stats_skip_quarantine(self) -> None:
+        from loci import analytics
+        self.assertIs(self.store("q__bma360-review__s0-q1", tier="model_asserted")["stored"], True)
+        self.assertNotIn("error", json.loads(server.investigation_start("Q__upper", "m0 test")))
+        self.assertIs(self.store("Q__upper", tier="model_asserted")["stored"], True)
+        self.assertIs(self.store("bma360-trusted", text=NORMAL_TEXT, tier="model_asserted")["stored"], True)
+        rows = analytics.cross_investigation_search("zq-canary-7f3a", memory_dir=Path(self._tmp.name))
+        self.assertEqual([(r["text"], r["investigation_id"]) for r in rows], [(NORMAL_TEXT, "bma360-trusted")])
+        stats = analytics.cross_investigation_stats(memory_dir=Path(self._tmp.name))
+        self.assertEqual((stats["total_findings"], stats["investigation_count"]), (1, 1))
+
+    def test_index_writers_refuse_quarantine_payloads(self) -> None:
+        import mnemo_ops
+        import qdrant_ops
+        get_q = _Recorder((None, None))   # (no client): a call that passes the guard is recorded, nothing is written
+        get_m = _Recorder((None, None))
+        with mock.patch.object(qdrant_ops, "_get_qdrant", get_q), mock.patch.object(mnemo_ops, "_get_mnemo_funcs", get_m):
+            self.assertIs(qdrant_ops._qdrant_upsert("p1", "t", {"investigation_id": "Q__x"}), False)
+            self.assertIs(mnemo_ops._mnemo_remember("t", metadata={"investigation_id": "q__x"}), False)
+            self.assertEqual((get_q.calls, get_m.calls), ([], []))
+            # positive twin: a trusted payload reaches the client lookup
+            qdrant_ops._qdrant_upsert("p1", "t", {"investigation_id": "bma360-trusted"})
+            mnemo_ops._mnemo_remember("t", metadata={"investigation_id": "bma360-trusted"})
+            self.assertEqual((len(get_q.calls), len(get_m.calls)), (1, 1))
+
+    def test_quarantine_tier_change_is_refused_except_cold(self) -> None:
+        out = self.store("q__bma360-review__s0-q1", tier="model_asserted")
+        fid = out["finding_id"]
+        self.assertEqual(server._change_finding_tier("q__bma360-review__s0-q1", fid, "warm"),
+                         {"error": "quarantine findings stay cold; promote by copying into a trusted investigation"})
+        self.assertEqual(self.stored_tiers("q__bma360-review__s0-q1"), [(CANARY, "model_asserted", "cold")])
+        trusted = self.store("bma360-trusted", text=NORMAL_TEXT, tier="model_asserted")   # positive twin
+        self.assertEqual(server._change_finding_tier("bma360-trusted", trusted["finding_id"], "hot")["new_tier"], "hot")
+
+    def test_jsonl_fallbacks_skip_quarantine(self) -> None:
+        # quarantine written last, so it is the most recently updated investigation
+        self.assertIs(self.store("bma360-trusted", text="sharcload host 10.9.8.7", tier="model_asserted")["stored"], True)
+        time.sleep(1.1)
+        self.assertIs(self.store("q__bma360-review__s0-q1", text="sharcload at 10.9.8.7", tier="model_asserted")["stored"], True)
+        found = server._entity_lookup_jsonl("10.9.8.7", "ip", None, 10)
+        self.assertEqual([(f["text"], f["investigation_id"]) for f in found], [("sharcload host 10.9.8.7", "bma360-trusted")])
+        inv_id, _ = server._find_most_recent_investigation()
+        self.assertEqual(inv_id, "bma360-trusted")
+
+    def test_quarantine_prefix_is_case_insensitive(self) -> None:
+        self.assertEqual([server._is_quarantine(x) for x in ("Q__x", " q__x", "q_x", "bma360-trusted")],
+                         [True, True, False, False])
+
+    def test_bound_unknown_is_not_an_identity(self) -> None:
+        with mock.patch.dict("os.environ", {"LOCI_TIER_GRANTS": json.dumps({"unknown": ["human_authored"]})}), \
+                caller_identity.bound("unknown"):
+            out = self.store("bma360-trusted", tier="human_authored")
+        self.assertIn("(unbound)", out["error"])
 
 
 if __name__ == "__main__":

@@ -14,6 +14,7 @@ from typing import Any, Optional
 
 from inv_store import _safe_float
 from provenance_firewall import provenance_fields
+from quarantine import names_quarantine
 
 logger = logging.getLogger("loci-mcp")
 
@@ -51,6 +52,8 @@ def _get_mnemo_funcs() -> tuple[Any | None, Any | None]:
 
 
 def _mnemo_remember(content: str, *, importance: float = 0.6, metadata: Optional[dict] = None) -> bool:
+    if names_quarantine(metadata):   # quarantine data is never fanned out, whichever tool sends it
+        return False
     remember, _ = _get_mnemo_funcs()
     if remember is None or not content.strip():
         return False

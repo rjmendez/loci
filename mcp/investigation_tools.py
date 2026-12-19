@@ -37,6 +37,7 @@ from inv_store import (
     _NEUTRAL_NUMERIC_CONFIDENCE,
 )
 from provenance_firewall import provenance_fields
+from quarantine import is_quarantine, names_quarantine
 from replay_fingerprint import apply_finding_fingerprints
 from untrusted_memory import wrap_untrusted_memory_text
 
@@ -48,6 +49,7 @@ _apply_lifecycle = None
 _compute_self_check = None
 _event_log_append = None
 _qdrant_upsert = None
+_tier_grant_error = None
 
 
 def _root():
@@ -2011,6 +2013,9 @@ def investigation_export(
                "finding_count": int, "size_bytes": int}
         On error: {"error": str}
     """
+    if is_quarantine(investigation_id):
+        # An export/import round trip would give quarantine claims a fresh, searchable id.
+        return json.dumps({"error": "quarantine_not_retrievable", "investigation_id": investigation_id})
     try:
         manifest = _load_manifest(investigation_id)
         if not manifest:
@@ -2077,6 +2082,22 @@ def _remap_ref(value, id_map: dict):
     return value
 
 
+def _downgrade_ungranted_tier(finding: dict) -> None:
+    """An imported tier this caller could not write directly (human_authored without a grant) becomes
+    model_asserted; the bundle's claim is kept as ``imported_tier_claimed``."""
+    meta = finding.get("metadata") if isinstance(finding.get("metadata"), dict) else None
+    claimed = [v for v in (finding.get("evidence_provenance_tier"),
+                           meta and meta.get("evidence_provenance_tier"), meta and meta.get("provenance_tier")) if v]
+    for tier in claimed:
+        if _tier_grant_error(tier) is not None:
+            finding["imported_tier_claimed"] = tier
+            finding["evidence_provenance_tier"] = "model_asserted"
+            if meta is not None:
+                finding["metadata"] = {**meta, **{k: "model_asserted" for k in ("evidence_provenance_tier", "provenance_tier")
+                                                  if k in meta}}
+            return
+
+
 def investigation_import(
     bundle_json: str,
     new_title: Optional[str] = None,
@@ -2141,6 +2162,9 @@ def investigation_import(
             return json.dumps({"error": "Bundle manifest is not a dict."})
 
         original_id = src_manifest.get("id", "unknown")
+        if is_quarantine(original_id) or any(isinstance(f, dict) and names_quarantine(f)
+                                             for f in (data.get("findings") or [])):
+            return json.dumps({"error": "quarantine_not_retrievable", "detail": "a quarantine bundle is never imported"})
 
         new_id = str(uuid.uuid4())
 
@@ -2164,6 +2188,7 @@ def investigation_import(
                 f["imported_finding_id"] = old_fid
                 id_map[old_fid] = f["id"]
             f["investigation_id"] = new_id
+            _downgrade_ungranted_tier(f)
             new_findings.append(f)
         for f in new_findings:
             for ref_key in ("derived_from", "finding_id"):
@@ -2318,12 +2343,13 @@ def register(mcp, get_memory_dir, deps):
     them explicitly (rather than importing server) is what keeps this module acyclic.
     """
     global _get_memory_dir, _apply_lifecycle, _compute_self_check
-    global _event_log_append, _qdrant_upsert
+    global _event_log_append, _qdrant_upsert, _tier_grant_error
     _get_memory_dir = get_memory_dir
     _apply_lifecycle = deps["_apply_lifecycle"]
     _compute_self_check = deps["_compute_self_check"]
     _event_log_append = deps["_event_log_append"]
     _qdrant_upsert = deps["_qdrant_upsert"]
+    _tier_grant_error = deps["_tier_grant_error"]
     for fn in (
         investigation_start,
         investigation_load,

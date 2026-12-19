@@ -844,6 +844,7 @@ def _entity_lookup_jsonl(
             inv_dirs = [d]
     elif MEMORY_DIR.exists():
         inv_dirs = [d for d in MEMORY_DIR.iterdir() if d.is_dir()]
+    inv_dirs = [d for d in inv_dirs if not _is_quarantine(d.name)]
 
     for inv_dir in inv_dirs:
         findings_file = inv_dir / "findings.jsonl"
@@ -4073,12 +4074,11 @@ _TIERS_REQUIRING_GRANT = frozenset({"human_authored"})
 # Quarantine investigations hold an agent run's claims until a grader or the owner promotes them. Their id starts
 # with QUARANTINE_PREFIX (ids allow only [A-Za-z0-9_-], so not "q:"). A quarantine write must name its tier, is
 # stored cold, and is never fanned out to Mnemosyne, Qdrant or the graph; the retrieval tools drop it.
-QUARANTINE_PREFIX = "q__"
-_QUARANTINE_ID_KEYS = ("investigation_id", "investigation", "inv_id", "source_investigation")
+from quarantine import QUARANTINE_PREFIX, QUARANTINE_ID_KEYS as _QUARANTINE_ID_KEYS, is_quarantine as _quarantine_id
 
 
 def _is_quarantine(investigation_id) -> bool:
-    return isinstance(investigation_id, str) and investigation_id.strip().startswith(QUARANTINE_PREFIX)
+    return _quarantine_id(investigation_id)   # case-insensitive: Q__x is the same directory on NTFS
 
 
 def _tier_grants(environ=None) -> dict:
@@ -4098,7 +4098,9 @@ def _tier_grant_error(tier: Optional[str]) -> Optional[str]:
     """Error JSON when the caller may not write ``tier``; None when it may."""
     if tier not in _TIERS_REQUIRING_GRANT:
         return None
-    who = caller_identity.bound_agent_id()
+    who, bound = caller_identity.caller_binding()   # a bound "unknown" (unnamed A2A token) is not an identity
+    if not bound:
+        who = None
     if who and tier in _tier_grants().get(who, frozenset()):
         return None
     return json.dumps({"error": f"evidence_provenance_tier={tier} needs a caller credential granted that tier "
@@ -4755,6 +4757,7 @@ def procedure_search(
                     inv_dirs = [d for d in MEMORY_DIR.iterdir() if d.is_dir()]
                 except Exception:
                     inv_dirs = []
+            inv_dirs = [d for d in inv_dirs if not _is_quarantine(d.name)]
 
             candidates = []
             for inv_dir_path in inv_dirs:
@@ -10435,7 +10438,7 @@ def _find_most_recent_investigation() -> tuple[str, list[dict]] | tuple[None, No
         best_id = None
         best_ts = ""
         for d in MEMORY_DIR.iterdir():
-            if not d.is_dir():
+            if not d.is_dir() or _is_quarantine(d.name):   # quarantine data never reaches the causal graph
                 continue
             try:
                 manifest = _load_manifest(d.name)
@@ -11841,6 +11844,8 @@ def _change_finding_tier(investigation_id: str, finding_id: str, new_tier: str) 
     """
     if new_tier not in {"hot", "warm", "cold"}:
         return {"error": "tier must be one of: hot, warm, cold"}
+    if _is_quarantine(investigation_id) and new_tier != "cold":
+        return {"error": "quarantine findings stay cold; promote by copying into a trusted investigation"}
 
     findings_path = _inv_dir(investigation_id) / "findings.jsonl"
 
@@ -14046,6 +14051,7 @@ investigation_tools.register(mcp, lambda: MEMORY_DIR, {
     "_compute_self_check": _compute_self_check,
     "_event_log_append": _event_log_append,
     "_qdrant_upsert": _qdrant_upsert,
+    "_tier_grant_error": _tier_grant_error,
 })
 # These resolve their helpers in investigation_tools' namespace: patch investigation_tools.<helper>, not server.<helper>.
 from investigation_tools import (  # noqa: E402,F401
