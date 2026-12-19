@@ -4080,6 +4080,70 @@ def _receipt_known(investigation_id: str, receipt_id: str) -> bool:
     return _receipt_recorded(_inv_dir(investigation_id) / "audit.jsonl", receipt_id)
 
 
+def _receipt_entry(path, receipt_id: str) -> Optional[dict]:
+    """The audit entry in ``path`` with this receipt id, or None (also when the file cannot be read)."""
+    try:
+        return next((e for e in _read_jsonl(path) if isinstance(e, dict) and e.get("receipt_id") == receipt_id), None)
+    except OSError:
+        return None
+
+
+_RECEIPT_LOOKUP_MAX = 100
+
+
+@mcp.tool()
+def audit_receipt_lookup(receipt_ids: str, investigation_id: Optional[str] = None) -> str:
+    """
+    Check audit_log receipts WITHOUT writing anything: does each id name a receipt audit_log really recorded, and
+    could it stand as evidence for a tool_verified finding? It applies the same check investigation_store applies
+    to metadata.receipt_ids, so a caller can verify before it writes.
+
+    Args:
+        receipt_ids: JSON list of receipt ids (``["rcpt-20261218-ab12cd34ef56"]``) or one id; at most 100.
+        investigation_id: also look in this investigation's own audit log (the global daily log is always read).
+
+    Returns:
+        JSON ``{"receipts": {id: {"recorded": bool, "evidence": bool, "tool": ..., "ts": ...,
+        "investigation_id": ..., "output_sha256": ...}}}``. ``recorded`` means an entry with that id exists;
+        ``evidence`` means a tool_verified finding may cite it. The audited tool's output is not returned, only
+        its sha256. A malformed list, a non-string id or more than 100 ids returns ``{"error": ...}``.
+    """
+    text = (receipt_ids or "").strip()
+    try:
+        ids = json.loads(text) if text.startswith("[") else [text]
+    except ValueError:
+        return json.dumps({"error": "receipt_ids must be a JSON list of strings or one id"})
+    if not isinstance(ids, list) or not ids or not all(isinstance(i, str) and i.strip() for i in ids):
+        return json.dumps({"error": "receipt_ids must be a JSON list of non-empty strings"})
+    if len(ids) > _RECEIPT_LOOKUP_MAX:
+        return json.dumps({"error": f"at most {_RECEIPT_LOOKUP_MAX} receipt ids per call, got {len(ids)}"})
+    scope = investigation_id if investigation_id and _load_manifest(investigation_id) else None
+    out: dict = {}
+    for rid in (i.strip() for i in ids):
+        entry = None
+        m = re.match(r"^rcpt-(\d{4})(\d{2})(\d{2})-", rid)
+        if m:
+            entry = _receipt_entry(MEMORY_DIR.parent / "audit" / f"{'-'.join(m.groups())}.jsonl", rid)
+        if entry is None and scope:
+            entry = _receipt_entry(_inv_dir(scope) / "audit.jsonl", rid)
+        if entry is None:
+            out[rid] = {"recorded": False, "evidence": False}
+            continue
+        out[rid] = {
+            "recorded": True,
+            "evidence": bool(scope and _receipt_known(scope, rid)) or _receipt_known_global(rid),
+            "tool": entry.get("tool"), "ts": entry.get("ts"), "investigation_id": entry.get("investigation_id"),
+            "output_sha256": hashlib.sha256(str(entry.get("output", "")).encode("utf-8")).hexdigest(),
+        }
+    return json.dumps({"receipts": out})
+
+
+def _receipt_known_global(receipt_id: str) -> bool:
+    """_receipt_known against the global daily log only (no investigation)."""
+    m = re.match(r"^rcpt-(\d{4})(\d{2})(\d{2})-", receipt_id)
+    return bool(m) and _receipt_recorded(MEMORY_DIR.parent / "audit" / f"{'-'.join(m.groups())}.jsonl", receipt_id)
+
+
 def _cited_receipt_ids(metadata) -> list[str]:
     if isinstance(metadata, str):
         try:

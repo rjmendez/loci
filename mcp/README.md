@@ -208,6 +208,7 @@ with links back here for full signatures.
 
 **Audit & health:**
 - `audit_log(tool_name, inputs_json, output, investigation_id?, embedding_text?)` — record a tool call in the audit trail
+- `audit_receipt_lookup(receipt_ids, investigation_id?)` — read-only check that audit_log receipts exist and could back a tool_verified finding (same rule as investigation_store); returns tool, ts and the output sha256, not the output
 - `memory_self_check()` — provenance + contradiction self-check over stored findings
 - `memory_health()` — Qdrant + Mnemosyne + embedder status
 - `loci_health()` — read-only self-diagnosis snapshot of the server
