@@ -75,8 +75,10 @@ def _connect() -> Any:
 
 
 def _not_access_row() -> str:
-    # findings.jsonl also holds record_type='access' rows (a read log, not findings)
-    return "COALESCE(record_type, '') <> 'access'"
+    # findings.jsonl also holds record_type='access' rows (a read log, not findings).
+    # A quarantine investigation (directory q__*, any case) is never searchable.
+    return ("COALESCE(record_type, '') <> 'access' AND NOT starts_with(lower(regexp_extract("
+            "replace(filename, '\\', '/'), '([^/]+)/[^/]+$', 1)), 'q__')")
 
 
 def cross_investigation_search(

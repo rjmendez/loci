@@ -21,6 +21,7 @@ from __future__ import annotations
 import logging
 
 from inv_store import _distinctive_entity_set, _read_jsonl
+from quarantine import is_quarantine
 
 logger = logging.getLogger("loci-mcp")
 
@@ -185,7 +186,8 @@ def _ladybug_backfill_if_empty(ks) -> None:
     invs: list[str] = []
     try:
         for inv_dir in sorted(_root().iterdir()):
-            if not inv_dir.is_dir() or inv_dir.name.startswith("_"):
+            # quarantine (q__*) is never mirrored into the graph
+            if not inv_dir.is_dir() or inv_dir.name.startswith("_") or is_quarantine(inv_dir.name):
                 continue
             fjsonl = inv_dir / "findings.jsonl"
             if not fjsonl.exists():

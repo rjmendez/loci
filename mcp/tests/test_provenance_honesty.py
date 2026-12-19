@@ -19,6 +19,7 @@ rjmendez/flybrain: tests/test_flybrain_provenance_honesty.py.)
 Backends are stubbed; storage is a temp dir.
 """
 import json
+import os
 import sys
 import tempfile
 import unittest
@@ -29,6 +30,7 @@ _MCP_DIR = Path(__file__).resolve().parent.parent
 if str(_MCP_DIR) not in sys.path:
     sys.path.insert(0, str(_MCP_DIR))
 
+import caller_identity  # noqa: E402
 import investigation_tools as IT  # noqa: E402
 import llm_tools  # noqa: E402
 import mnemo_ops  # noqa: E402
@@ -167,10 +169,12 @@ class DefaultedTierIsNotIndependentTest(_Isolated):
                 investigation_id=inv, finding_type=ftype, text=f"{ftype} about host foo",
                 source="agent", confidence="low"))["finding_id"]
             self.assertEqual(normalize_provenance_tier(self._row(inv, fid)), "model_asserted", ftype)
-        # An explicit caller tier still wins.
-        fid = _j(server.investigation_store(
-            investigation_id=inv, finding_type="gap", text="gap with a human tier",
-            source="agent", confidence="low", evidence_provenance_tier="human_authored"))["finding_id"]
+        # An explicit caller tier still wins. human_authored needs a caller bound to a credential granted it (M0).
+        with mock.patch.dict(os.environ, {"LOCI_TIER_GRANTS": '{"owner-gateway": ["human_authored"]}'}), \
+                caller_identity.bound("owner-gateway"):
+            fid = _j(server.investigation_store(
+                investigation_id=inv, finding_type="gap", text="gap with a human tier",
+                source="agent", confidence="low", evidence_provenance_tier="human_authored"))["finding_id"]
         self.assertEqual(normalize_provenance_tier(self._row(inv, fid)), "human_authored")
         # Observed rows from a caller keep the legacy (defaulted) display tier.
         fid = _j(server.investigation_store(
