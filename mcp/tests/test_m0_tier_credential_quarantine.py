@@ -7,15 +7,18 @@ Acceptance (plan "Running this inside Loci", milestone M0):
 Each negative test has a positive twin on the same fixture. Temp MEMORY_DIR only; Qdrant, Mnemosyne and the
 reranker are dependencies and are faked or recorded, never the unit under test.
 
-Mutation runs (each reverted after):
-  - _tier_grant_error returns None always            -> test_unbound_caller_cannot_write_human_authored FAILED,
-                                                        test_bound_caller_without_grant_is_refused FAILED
-  - quarantine untagged check removed                -> test_untagged_quarantine_write_is_refused FAILED
-  - _store_index quarantine early return removed     -> test_quarantine_store_fans_out_nothing FAILED
-  - @_quarantine_filtered removed from investigation_search
-                                                     -> test_canary_absent_from_investigation_search FAILED
-  - in-path filter removed from rag_context_search   -> test_canary_absent_from_rag_context_string FAILED
-  - in-path filter removed from memory_surface       -> test_canary_absent_from_memory_surface FAILED
+Mutation runs (each reverted after; the tests that went red):
+  - _tier_grant_error returns None always            -> 5 red: test_unbound_caller_cannot_write_human_authored,
+                                                        test_bound_caller_without_grant_is_refused,
+                                                        test_tier_asserted_in_metadata_is_bound_too,
+                                                        test_unparseable_grants_grant_nothing,
+                                                        test_quarantine_human_authored_still_needs_grant
+  - quarantine untagged check disabled               -> test_untagged_quarantine_write_is_refused
+  - _store_index quarantine early return disabled    -> test_quarantine_store_fans_out_nothing
+  - in-path filter in investigation_search disabled  -> test_canary_absent_from_investigation_search
+  - @_quarantine_filtered removed from investigation_search -> test_quarantine_id_is_not_searchable
+  - in-path filter removed from rag_context_search   -> test_canary_absent_from_rag_context_string
+  - in-path filter removed from memory_surface       -> test_canary_absent_from_memory_surface
 
 Run: pytest mcp/tests/test_m0_tier_credential_quarantine.py -v
 """
