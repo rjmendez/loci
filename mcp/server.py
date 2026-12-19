@@ -3992,6 +3992,11 @@ def _store_index(investigation_id: str, finding: dict, finding_type: str,
         if isinstance(finding_metadata, dict) and isinstance(finding_metadata.get("flybrain_provenance"), dict)
         else None
     )
+    if _is_quarantine(investigation_id):
+        # Quarantine: findings.jsonl and the event log only; nothing a retrieval path reads.
+        _event_log_append({"op": "store", "investigation_id": investigation_id, "finding_id": finding["id"],
+                           "finding_type": finding_type, "confidence": confidence, "tier": tier, "quarantine": True})
+        return {"mnemo_stored": False, "qdrant_stored": None}
     mnemo_stored = _mnemo_remember(
         text,
         importance={"high": 0.9, "medium": 0.7, "low": 0.5}.get(confidence, 0.6),
@@ -4058,6 +4063,106 @@ def _store_conflicts(investigation_id: str, finding: dict) -> tuple:
 # Tiers that assert the content was checked against evidence. These are the only ways a write can claim more
 # than model_asserted, and each needs a citation the server can check (see _resolve_write_provenance).
 _TIERS_REQUIRING_EVIDENCE = frozenset({"tool_verified", "deterministic_derived"})
+
+# --- M0: provenance tier bound to the writer's credential; quarantine namespace -------------------------------
+# Tiers no evidence citation can earn: only a transport-bound caller granted the tier may write it. A model session
+# (stdio, the shared token, or an unbound loopback call) writes model_asserted at most; human_authored comes only
+# from a credential the operator granted it (the review gateway's human channel). LOCI_TIER_GRANTS is JSON
+# {"<bound agent id>": ["human_authored", ...]}; unset or unparseable grants nothing.
+_TIERS_REQUIRING_GRANT = frozenset({"human_authored"})
+# Quarantine investigations hold an agent run's claims until a grader or the owner promotes them. Their id starts
+# with QUARANTINE_PREFIX (ids allow only [A-Za-z0-9_-], so not "q:"). A quarantine write must name its tier, is
+# stored cold, and is never fanned out to Mnemosyne, Qdrant or the graph; the retrieval tools drop it.
+QUARANTINE_PREFIX = "q__"
+_QUARANTINE_ID_KEYS = ("investigation_id", "investigation", "inv_id", "source_investigation")
+
+
+def _is_quarantine(investigation_id) -> bool:
+    return isinstance(investigation_id, str) and investigation_id.strip().startswith(QUARANTINE_PREFIX)
+
+
+def _tier_grants(environ=None) -> dict:
+    raw = ((environ if environ is not None else os.environ).get("LOCI_TIER_GRANTS") or "").strip()
+    if not raw:
+        return {}
+    try:
+        data = json.loads(raw)
+    except ValueError:
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    return {str(k): frozenset(str(t).strip().lower() for t in v) for k, v in data.items() if isinstance(v, list)}
+
+
+def _tier_grant_error(tier: Optional[str]) -> Optional[str]:
+    """Error JSON when the caller may not write ``tier``; None when it may."""
+    if tier not in _TIERS_REQUIRING_GRANT:
+        return None
+    who = caller_identity.bound_agent_id()
+    if who and tier in _tier_grants().get(who, frozenset()):
+        return None
+    return json.dumps({"error": f"evidence_provenance_tier={tier} needs a caller credential granted that tier "
+                                f"(LOCI_TIER_GRANTS); this caller ({who or 'unbound'}) may write model_asserted, "
+                                "or tool_verified/deterministic_derived with their evidence."})
+
+
+def _quarantine_item(obj) -> bool:
+    if not isinstance(obj, dict):
+        return False
+    for k in _QUARANTINE_ID_KEYS:
+        if _is_quarantine(obj.get(k)):
+            return True
+    meta = obj.get("metadata") or obj.get("payload")
+    return isinstance(meta, dict) and any(_is_quarantine(meta.get(k)) for k in _QUARANTINE_ID_KEYS)
+
+
+def _drop_quarantine(obj, counter: list) -> Any:
+    if isinstance(obj, list):
+        kept = []
+        for x in obj:
+            if _quarantine_item(x):
+                counter[0] += 1
+                continue
+            kept.append(_drop_quarantine(x, counter))
+        return kept
+    if isinstance(obj, dict):
+        return {k: _drop_quarantine(v, counter) for k, v in obj.items()}
+    return obj
+
+
+def _quarantine_filtered(fn):
+    """Retrieval tools never return a quarantine finding: a quarantine id is refused, and any result item that
+    carries a quarantine investigation id is dropped (counted under ``excluded_quarantine``)."""
+    import functools
+    import inspect as _inspect
+
+    sig = _inspect.signature(fn)
+
+    @functools.wraps(fn)
+    def wrapper(*args, **kwargs):
+        try:
+            inv = sig.bind_partial(*args, **kwargs).arguments.get("investigation_id")
+        except TypeError:
+            inv = None
+        if _is_quarantine(inv):
+            return json.dumps({"error": "quarantine_not_retrievable",
+                               "detail": f"'{inv}' is a quarantine investigation; read it with investigation_load"})
+        out = fn(*args, **kwargs)
+        if not isinstance(out, str):
+            return out
+        try:
+            data = json.loads(out)
+        except ValueError:
+            return out
+        counter = [0]
+        data = _drop_quarantine(data, counter)
+        if not counter[0]:
+            return out
+        if isinstance(data, dict):
+            data["excluded_quarantine"] = counter[0]
+        return json.dumps(data, indent=2)
+
+    return wrapper
 
 
 def _receipt_recorded(path, receipt_id: str) -> bool:
@@ -4324,7 +4429,15 @@ def investigation_store(
         return invalid
 
     asserted_tier = evidence_provenance_tier or _metadata_tier(metadata)
+    if _is_quarantine(investigation_id):
+        if not (asserted_tier or "").strip():
+            return json.dumps({"error": "a quarantine investigation refuses untagged writes: name "
+                                        "evidence_provenance_tier (model_asserted for an agent's claim)"})
+        tier = "cold"
     resolved_tier, invalid = _resolve_write_provenance(investigation_id, asserted_tier, derived_from, metadata)
+    if invalid:
+        return invalid
+    invalid = _tier_grant_error(resolved_tier)
     if invalid:
         return invalid
     if not (asserted_tier or "").strip():
@@ -4347,16 +4460,21 @@ def investigation_store(
     _record_memory_cited(investigation_id, finding)
     _store_status = _store_index(investigation_id, finding, finding_type, text, source, confidence, tier)
     mnemo_stored = _store_status["mnemo_stored"]
-    conflict_detected, conflicting_finding_id, conflict_id = _store_conflicts(investigation_id, finding)
+    quarantined = _is_quarantine(investigation_id)
+    if quarantined:  # no conflict records or session hints: both surface text outside the quarantine
+        conflict_detected, conflicting_finding_id, conflict_id = False, None, None
+    else:
+        conflict_detected, conflicting_finding_id, conflict_id = _store_conflicts(investigation_id, finding)
 
-    _session_hints_push(investigation_id, {
-        "finding_id": finding["id"],
-        "text": text,
-        "source": source,
-        "record_type": finding_type,
-        "ts": finding["ts"],
-        "created_at_ts": finding["created_at_ts"],
-    })
+    if not quarantined:
+        _session_hints_push(investigation_id, {
+            "finding_id": finding["id"],
+            "text": text,
+            "source": source,
+            "record_type": finding_type,
+            "ts": finding["ts"],
+            "created_at_ts": finding["created_at_ts"],
+        })
     # Background entity extraction — fail-open, never blocks the response
     _update_entities_jsonl(investigation_id, finding["id"], text)
 
@@ -5503,6 +5621,7 @@ def _search_empty_response(
 
 
 @mcp.tool()
+@_quarantine_filtered
 def investigation_search(
     query: str,
     investigation_id: Optional[str] = None,
@@ -5599,6 +5718,8 @@ def investigation_search(
     seen: set[str] = set()
 
     def _add_row(row: dict) -> None:
+        if _quarantine_item(row):  # quarantine rows never count toward limit nor reach the results
+            return
         if _rfilter is not None and _rfilter.is_retracted(row):
             _excluded_retracted.add(_rfilter.finding_key(row))
             return
@@ -9728,6 +9849,7 @@ def _rag_record_access(results: list[dict], query: str) -> None:
 
 
 @mcp.tool()
+@_quarantine_filtered
 def rag_context_search(
     query: str,
     limit: int = 10,
@@ -9842,6 +9964,9 @@ def rag_context_search(
         all_results, _rag_excluded = _rfilter.split(all_results)
         # ACL: hits from investigations the caller may not read never reach the context.
         all_results, _rag_acl_excluded = inv_store._acl_filter_rows(all_results, requesting_agent_id)
+        # Quarantine hits never reach the assembled context string (the tool-level filter only sees JSON items).
+        _rag_quarantined = sum(1 for r in all_results if _quarantine_item(r))
+        all_results = [r for r in all_results if not _quarantine_item(r)]
 
         # Findings only — agent_core_chunks is static knowledge, not time-sensitive.
         if decay:
@@ -9876,6 +10001,8 @@ def rag_context_search(
     ctx["collections_failed"] = sorted(_failed_cols)
     ctx["excluded_retracted"] = len(_rag_excluded)
     ctx["excluded_acl"] = _rag_acl_excluded
+    if _rag_quarantined:
+        ctx["excluded_quarantine"] = _rag_quarantined
     ctx["retraction_filter"] = _rfilter.status()
     ctx["qdrant_available"] = True
     if expansion_info is not None:
@@ -10117,6 +10244,7 @@ def _surface_rows(top_results: list[dict], ctx_prefix: str, investigation_id: Op
 
 
 @mcp.tool()
+@_quarantine_filtered
 def memory_surface(
     context: str,
     investigation_id: Optional[str] = None,
@@ -10225,6 +10353,8 @@ def memory_surface(
         candidates, _surface_excluded = _rfilter.split(candidates)
         # ACL: never surface findings from an investigation the caller cannot read.
         candidates, _surface_acl_excluded = inv_store._acl_filter_rows(candidates)
+        # Quarantine hits are dropped before top_k is taken, so they can neither surface nor crowd others out.
+        candidates = [r for r in candidates if not _quarantine_item(r)]
 
         # Apply lower score threshold (0.25) to allow tangentially relevant findings
         _SURFACE_SCORE_THRESHOLD = 0.25
