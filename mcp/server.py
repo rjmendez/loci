@@ -4104,9 +4104,11 @@ def audit_receipt_lookup(receipt_ids: str, investigation_id: Optional[str] = Non
 
     Returns:
         JSON ``{"receipts": {id: {"recorded": bool, "evidence": bool, "tool": ..., "ts": ...,
-        "investigation_id": ..., "output_sha256": ...}}}``. ``recorded`` means an entry with that id exists;
-        ``evidence`` means a tool_verified finding may cite it. The audited tool's output is not returned, only
-        its sha256. A malformed list, a non-string id or more than 100 ids returns ``{"error": ...}``.
+        "investigation_id": ...}}}``. ``recorded`` means an entry with that id exists; ``evidence`` means a
+        tool_verified finding may cite it. Nothing of the audited tool's output is returned, not even a hash.
+        Like investigation_store's gate, this does not bind a receipt to the claim it is cited for: any
+        recorded evidence receipt qualifies. A malformed list, a non-string id, a malformed investigation_id
+        or more than 100 ids returns ``{"error": ...}``.
     """
     text = (receipt_ids or "").strip()
     try:
@@ -4117,7 +4119,10 @@ def audit_receipt_lookup(receipt_ids: str, investigation_id: Optional[str] = Non
         return json.dumps({"error": "receipt_ids must be a JSON list of non-empty strings"})
     if len(ids) > _RECEIPT_LOOKUP_MAX:
         return json.dumps({"error": f"at most {_RECEIPT_LOOKUP_MAX} receipt ids per call, got {len(ids)}"})
-    scope = investigation_id if investigation_id and _load_manifest(investigation_id) else None
+    try:
+        scope = investigation_id if investigation_id and _load_manifest(investigation_id) else None
+    except ValueError as exc:                                   # a malformed investigation id: JSON, not a raise
+        return json.dumps({"error": f"investigation_id: {exc}"})
     out: dict = {}
     for rid in (i.strip() for i in ids):
         entry = None
@@ -4133,7 +4138,6 @@ def audit_receipt_lookup(receipt_ids: str, investigation_id: Optional[str] = Non
             "recorded": True,
             "evidence": bool(scope and _receipt_known(scope, rid)) or _receipt_known_global(rid),
             "tool": entry.get("tool"), "ts": entry.get("ts"), "investigation_id": entry.get("investigation_id"),
-            "output_sha256": hashlib.sha256(str(entry.get("output", "")).encode("utf-8")).hexdigest(),
         }
     return json.dumps({"receipts": out})
 

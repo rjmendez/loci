@@ -4,11 +4,10 @@ Mutation runs (each reverted after):
   - `evidence` hard-coded True                      -> test_a_receipt_that_cannot_be_evidence_is_recorded_but_not_evidence FAILED
   - investigation log never searched                -> test_an_investigation_receipt_is_found_only_when_that_investigation_is_named FAILED
   - the 100-id cap removed                          -> test_more_than_100_ids_is_an_error FAILED
-  - output_sha256 computed over the wrong field     -> test_a_global_receipt_reports_tool_time_and_the_output_hash FAILED
+  - the ValueError guard removed                    -> test_a_malformed_investigation_id_is_an_error_json_not_a_raise FAILED
 
 Run: pytest mcp/tests/test_audit_receipt_lookup.py -v
 """
-import hashlib
 import json
 import sys
 import tempfile
@@ -59,10 +58,10 @@ class AuditReceiptLookupTest(unittest.TestCase):
         return json.loads(server.audit_receipt_lookup(json.dumps(ids) if isinstance(ids, list) else ids,
                                                        investigation_id))
 
-    def test_a_global_receipt_reports_tool_time_and_the_output_hash(self) -> None:
+    def test_a_global_receipt_reports_tool_and_time(self) -> None:
         self.assertEqual(self._lookup([GLOBAL]), {"receipts": {GLOBAL: {
             "recorded": True, "evidence": True, "tool": "redis-cli", "ts": "2026-10-31T01:00:00+00:00",
-            "investigation_id": "inv", "output_sha256": hashlib.sha256(b"PONG").hexdigest()}}})
+            "investigation_id": "inv"}}})
 
     def test_a_made_up_receipt_is_not_recorded(self) -> None:
         self.assertEqual(self._lookup(["rcpt-20261031-fabricated00"]),
@@ -93,6 +92,19 @@ class AuditReceiptLookupTest(unittest.TestCase):
         self.assertEqual(json.loads(server.audit_receipt_lookup(json.dumps([f"x{i}" for i in range(101)]))),
                          {"error": "at most 100 receipt ids per call, got 101"})
         self.assertEqual(len(self._lookup([f"x{i}" for i in range(100)])["receipts"]), 100)
+
+    def test_a_malformed_investigation_id_is_an_error_json_not_a_raise(self) -> None:
+        def invalid(_iid):
+            raise ValueError("Invalid investigation_id")
+
+        with mock.patch.object(server, "_load_manifest", invalid):
+            self.assertEqual(json.loads(server.audit_receipt_lookup(json.dumps([GLOBAL]), "../x")),
+                             {"error": "investigation_id: Invalid investigation_id"})
+        self.assertEqual(self._lookup([GLOBAL])["receipts"][GLOBAL]["recorded"], True)       # twin: no id, no error
+
+    def test_no_part_of_the_audited_output_is_returned(self) -> None:
+        self.assertNotIn("PONG", server.audit_receipt_lookup(json.dumps([GLOBAL])))
+        self.assertNotIn("output", self._lookup([GLOBAL])["receipts"][GLOBAL])
 
     def test_the_lookup_writes_nothing(self) -> None:
         self._lookup([GLOBAL, INV, HOOK, "rcpt-20261031-fabricated00"], investigation_id="inv")
