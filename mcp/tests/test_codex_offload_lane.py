@@ -62,44 +62,51 @@ def _out(capsys):
 # --- argv ----------------------------------------------------------------------------------------------------------
 
 def test_cloud_argv_is_ephemeral_read_only_and_reads_stdin():
-    cmd, backend, model = C.build_exec_cmd(EXE, "W", "W/o.txt", local_only=False, no_loci=False, env={})
+    cmd, backend, model = C.build_exec_cmd(EXE, "W", "W/o.txt", local_only=False, env={})
     assert cmd == [EXE, "exec", "--ephemeral", "--skip-git-repo-check", "--sandbox", "read-only",
-                   "--color", "never", "-C", "W", "-o", "W/o.txt", "-"]
+                   "--color", "never", "-C", "W", "-o", "W/o.txt", "--ignore-user-config", "-"]
     assert (backend, model) == ("codex", None)
 
 
+def test_argv_prefix_list_is_kept_before_exec():
+    cmd, _, _ = C.build_exec_cmd(["node", "codex.js"], "W", "o", local_only=False, env={})
+    assert cmd[:3] == ["node", "codex.js", "exec"]
+
+
 def test_cloud_model_from_env():
-    cmd, backend, model = C.build_exec_cmd(EXE, "W", "o", local_only=False, no_loci=False,
+    cmd, backend, model = C.build_exec_cmd(EXE, "W", "o", local_only=False,
                                            env={"OFFLOAD_CODEX_MODEL": "gpt-5.5-codex"})
     assert cmd[-3:] == ["-m", "gpt-5.5-codex", "-"]
     assert (backend, model) == ("codex", "gpt-5.5-codex")
 
 
-def test_no_loci_drops_user_config_and_its_absence_keeps_it():
-    with_flag, _, _ = C.build_exec_cmd(EXE, "W", "o", local_only=False, no_loci=True, env={})
-    without, _, _ = C.build_exec_cmd(EXE, "W", "o", local_only=False, no_loci=False, env={})
-    assert "--ignore-user-config" in with_flag
-    assert "--ignore-user-config" not in without
+def test_user_config_is_ignored_by_default_and_kept_only_when_opted_in():
+    default, _, _ = C.build_exec_cmd(EXE, "W", "o", local_only=False, env={})
+    opted_in, _, _ = C.build_exec_cmd(EXE, "W", "o", local_only=False, env={"OFFLOAD_CODEX_USER_CONFIG": "1"})
+    other_value, _, _ = C.build_exec_cmd(EXE, "W", "o", local_only=False, env={"OFFLOAD_CODEX_USER_CONFIG": "yes"})
+    assert "--ignore-user-config" in default
+    assert "--ignore-user-config" not in opted_in
+    assert "--ignore-user-config" in other_value
 
 
 def test_local_only_runs_oss_with_configured_model():
-    cmd, backend, model = C.build_exec_cmd(EXE, "W", "o", local_only=True, no_loci=False,
+    cmd, backend, model = C.build_exec_cmd(EXE, "W", "o", local_only=True,
                                            env={"OFFLOAD_CODEX_OSS_MODEL": "qwen3-coder:30b"})
     assert cmd[-6:] == ["--oss", "--local-provider", "ollama", "-m", "qwen3-coder:30b", "-"]
     assert (backend, model) == ("codex-oss-ollama", "qwen3-coder:30b")
 
 
 def test_local_only_without_model_is_refused():
-    cmd, why, model = C.build_exec_cmd(EXE, "W", "o", local_only=True, no_loci=False, env={})
+    cmd, why, model = C.build_exec_cmd(EXE, "W", "o", local_only=True, env={})
     assert cmd is None
     assert why == "--local-only needs OFFLOAD_CODEX_OSS_MODEL (refusing to send the prompt to the cloud)"
     assert model is None
 
 
 def test_local_only_rejects_unknown_provider_and_accepts_lmstudio():
-    bad, why, _ = C.build_exec_cmd(EXE, "W", "o", local_only=True, no_loci=False,
+    bad, why, _ = C.build_exec_cmd(EXE, "W", "o", local_only=True,
                                    env={"OFFLOAD_CODEX_OSS_MODEL": "m", "OFFLOAD_CODEX_OSS_PROVIDER": "openai"})
-    good, backend, _ = C.build_exec_cmd(EXE, "W", "o", local_only=True, no_loci=False,
+    good, backend, _ = C.build_exec_cmd(EXE, "W", "o", local_only=True,
                                         env={"OFFLOAD_CODEX_OSS_MODEL": "m", "OFFLOAD_CODEX_OSS_PROVIDER": "lmstudio"})
     assert bad is None and why == "OFFLOAD_CODEX_OSS_PROVIDER must be one of ollama, lmstudio"
     assert good[-5:-1] == ["--local-provider", "lmstudio", "-m", "m"] and backend == "codex-oss-lmstudio"
@@ -108,26 +115,48 @@ def test_local_only_rejects_unknown_provider_and_accepts_lmstudio():
 # --- ask -----------------------------------------------------------------------------------------------------------
 
 def test_ask_returns_final_message_and_removes_workdir(codex, capsys):
-    rc = C.ask("explain X", local_only=False, no_loci=True, env={"OFFLOAD_CODEX_BIN": EXE})
+    rc = C.ask("explain X", local_only=False, env={"OFFLOAD_CODEX_BIN": EXE})
     assert rc == 0
     assert _out(capsys) == {"answer": "the answer", "backend": "codex", "model": None}
     assert len(codex.calls) == 1
     call = codex.calls[0]
     assert call["input"] == "explain X"
-    assert call["timeout"] is None
+    assert call["timeout"] == 170.0
     assert call["cmd"][:2] == [EXE, "exec"] and "--ignore-user-config" in call["cmd"]
     assert not os.path.exists(codex.workdirs[0])
 
 
+def test_ask_timeout_env_sets_the_deadline_and_bad_values_fall_back(codex, capsys):
+    for raw, want in (("45", 45.0), ("0", 170.0), ("-3", 170.0), ("soon", 170.0), ("", 170.0)):
+        codex.calls.clear()
+        C.ask("q", local_only=False, env={"OFFLOAD_CODEX_BIN": EXE, "OFFLOAD_CODEX_TIMEOUT_S": raw})
+        capsys.readouterr()
+        assert codex.calls[0]["timeout"] == want, raw
+
+
+def test_ask_timeout_is_an_error_and_removes_workdir(monkeypatch, capsys):
+    seen = []
+
+    def hang(cmd, input, timeout):
+        seen.append(cmd[cmd.index("-C") + 1])
+        raise C.subprocess.TimeoutExpired(cmd, timeout)
+
+    monkeypatch.setattr(C, "_run", hang)
+    rc = C.ask("q", local_only=False, env={"OFFLOAD_CODEX_BIN": EXE, "OFFLOAD_CODEX_TIMEOUT_S": "7"})
+    assert rc == 3
+    assert _out(capsys) == {"error": "codex exec timed out after 7s"}
+    assert not os.path.exists(seen[0])
+
+
 def test_ask_local_only_without_model_never_runs_codex(codex, capsys):
-    rc = C.ask("explain X", local_only=True, no_loci=False, env={"OFFLOAD_CODEX_BIN": EXE})
+    rc = C.ask("explain X", local_only=True, env={"OFFLOAD_CODEX_BIN": EXE})
     assert rc == 2
     assert _out(capsys) == {"error": "--local-only needs OFFLOAD_CODEX_OSS_MODEL (refusing to send the prompt to the cloud)"}
     assert codex.calls == []
 
 
 def test_ask_local_only_with_model_runs_oss(codex, capsys):
-    rc = C.ask("explain X", local_only=True, no_loci=False,
+    rc = C.ask("explain X", local_only=True,
                env={"OFFLOAD_CODEX_BIN": EXE, "OFFLOAD_CODEX_OSS_MODEL": "qwen3-coder:30b"})
     assert rc == 0
     assert _out(capsys) == {"answer": "the answer", "backend": "codex-oss-ollama", "model": "qwen3-coder:30b"}
@@ -136,23 +165,79 @@ def test_ask_local_only_with_model_runs_oss(codex, capsys):
 
 def test_ask_nonzero_exit_is_an_error_with_stderr_tail(codex, capsys):
     codex.rc, codex.err = 1, "boom:\n  rate limited\n"
-    rc = C.ask("q", local_only=False, no_loci=False, env={"OFFLOAD_CODEX_BIN": EXE})
+    rc = C.ask("q", local_only=False, env={"OFFLOAD_CODEX_BIN": EXE})
     assert rc == 1
     assert _out(capsys) == {"error": "codex exec exited 1: boom: rate limited"}
 
 
 def test_ask_without_final_message_is_an_error(codex, capsys):
     codex.answer = "   \n"
-    rc = C.ask("q", local_only=False, no_loci=False, env={"OFFLOAD_CODEX_BIN": EXE})
+    rc = C.ask("q", local_only=False, env={"OFFLOAD_CODEX_BIN": EXE})
     assert rc == 1
     assert _out(capsys) == {"error": "codex exec wrote no final message"}
 
 
 def test_ask_empty_prompt_never_runs_codex(codex, capsys):
-    rc = C.ask("  \n", local_only=False, no_loci=False, env={"OFFLOAD_CODEX_BIN": EXE})
+    rc = C.ask("  \n", local_only=False, env={"OFFLOAD_CODEX_BIN": EXE})
     assert rc == 2
     assert _out(capsys) == {"error": "empty prompt"}
     assert codex.calls == []
+
+
+# --- Windows shim, stale workdirs ----------------------------------------------------------------------------------
+
+def _npm_layout(tmp_path):
+    shim = tmp_path / "codex.CMD"
+    shim.write_text("@echo off\r\n", encoding="utf-8")
+    js = tmp_path / "node_modules" / "@openai" / "codex" / "bin" / "codex.js"
+    js.parent.mkdir(parents=True)
+    js.write_text("// entry\n", encoding="utf-8")
+    return shim, js
+
+
+def test_windows_cmd_shim_runs_node_on_the_package_entry(tmp_path):
+    shim, js = _npm_layout(tmp_path)
+    assert C.codex_argv0(str(shim), platform="win32", node="N.exe") == ["N.exe", str(js)]
+
+
+def test_cmd_shim_without_its_package_or_on_other_platforms_runs_as_given(tmp_path, monkeypatch):
+    monkeypatch.setattr(C.shutil, "which", lambda name: None)
+    shim, _js = _npm_layout(tmp_path)
+    lonely = tmp_path / "other" / "codex.cmd"
+    lonely.parent.mkdir()
+    lonely.write_text("", encoding="utf-8")
+    assert C.codex_argv0(str(lonely), platform="win32", node="N.exe") == [str(lonely)]
+    assert C.codex_argv0(str(shim), platform="linux", node="N.exe") == [str(shim)]
+    assert C.codex_argv0(str(shim), platform="win32", node=None) == [str(shim)]    # no node on PATH: the shim itself
+
+
+def test_native_executable_runs_as_given_on_windows(tmp_path):
+    _npm_layout(tmp_path)
+    exe = tmp_path / "codex.exe"
+    exe.write_text("", encoding="utf-8")
+    assert C.codex_argv0(str(exe), platform="win32", node="N.exe") == [str(exe)]
+
+
+def test_ask_sweeps_a_workdir_left_by_a_killed_turn(codex, tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(C.tempfile, "gettempdir", lambda: str(tmp_path))
+    leaked = tmp_path / "codex-lane-leaked"
+    leaked.mkdir()
+    os.utime(leaked, (1000.0, 1000.0))
+    assert C.ask("q", local_only=False, env={"OFFLOAD_CODEX_BIN": EXE}) == 0
+    capsys.readouterr()
+    assert list(tmp_path.iterdir()) == []        # the leaked dir is gone and this turn's own dir was removed
+
+
+def test_sweep_removes_only_old_codex_lane_dirs(tmp_path, monkeypatch):
+    monkeypatch.setattr(C.tempfile, "gettempdir", lambda: str(tmp_path))
+    old, fresh, other = tmp_path / "codex-lane-old", tmp_path / "codex-lane-new", tmp_path / "unrelated-old"
+    for d in (old, fresh, other):
+        d.mkdir()
+    os.utime(old, (1000.0, 1000.0))
+    os.utime(other, (1000.0, 1000.0))
+    os.utime(fresh, (1000.0 + C.STALE_WORKDIR_S - 1, 1000.0 + C.STALE_WORKDIR_S - 1))
+    C._sweep_stale_workdirs(now=1000.0 + C.STALE_WORKDIR_S + 1)
+    assert [p.name for p in sorted(tmp_path.iterdir())] == ["codex-lane-new", "unrelated-old"]
 
 
 # --- health --------------------------------------------------------------------------------------------------------
@@ -165,6 +250,12 @@ def test_health_signed_in(codex, capsys):
 
 def test_health_not_signed_in_fails(codex, capsys):
     codex.status_rc, codex.status_out = 1, "Not logged in"
+    assert C.health({"OFFLOAD_CODEX_BIN": EXE}) == 4
+    assert _out(capsys) == {"error": "codex is not signed in and OFFLOAD_CODEX_OSS_MODEL is unset"}
+
+
+def test_health_not_logged_in_text_with_exit_zero_fails(codex, capsys):
+    codex.status_rc, codex.status_out = 0, "Not logged in"
     assert C.health({"OFFLOAD_CODEX_BIN": EXE}) == 4
     assert _out(capsys) == {"error": "codex is not signed in and OFFLOAD_CODEX_OSS_MODEL is unset"}
 

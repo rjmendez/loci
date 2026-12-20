@@ -174,14 +174,22 @@ role_sessions = { coding = "codex" }
 [offload_lane.codex]
 command = ["python", "<repo>/scripts/codex_offload_lane.py"]
 allow_cloud = true          # Codex's own models are OpenAI's cloud; false sends --local-only
-ask_args = ["--no-loci"]    # codex --ignore-user-config: no MCP servers (Loci) inside the lane turn
+ask_args = ["--no-loci"]    # accepted; `--ignore-user-config` (no MCP servers, so no Loci) is now always on
 timeout_s = 300
 ```
+
+**Security:** `--sandbox read-only` blocks writes, not reads. A prompt carrying injected text can make the agent
+read anything the user account can read (`~/.codex/auth.json`, other token files) and return it in the answer. Send the
+lane only prompts you trust, and treat its output as untrusted. Whether the sandbox is enforced on Windows is unverified.
 
 - `health` exits 0 when `codex login status` reports a sign-in, or when `OFFLOAD_CODEX_OSS_MODEL` is set.
 - `--local-only` (sent while `allow_cloud = false`) never reaches OpenAI: it runs `codex exec --oss
   --local-provider $OFFLOAD_CODEX_OSS_PROVIDER` (default `ollama`) with `-m $OFFLOAD_CODEX_OSS_MODEL`,
   and is refused (lane falls back) when that model is unset.
+- `OFFLOAD_CODEX_TIMEOUT_S` (default 170, below the lane's 180) bounds one `codex exec`; `OFFLOAD_CODEX_USER_CONFIG=1`
+  keeps the user's Codex config (MCP servers) in the turn. On Windows the `codex.cmd` shim is bypassed
+  (`node <pkg>/bin/codex.js`) so arguments never go through cmd.exe; leftover `codex-lane-*` temp dirs older than
+  1 h are swept at the start of each ask (a killed turn never reaches its cleanup).
 - `OFFLOAD_CODEX_MODEL` sets `-m` for cloud turns; `OFFLOAD_CODEX_BIN` names the executable (default
   `codex` on PATH). These pass the lane's environment filter because they start with `OFFLOAD_`.
   `OPENAI_API_KEY` and `CODEX_HOME` do not: list them in `env_passthrough` only if the sign-in uses them.
