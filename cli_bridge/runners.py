@@ -10,6 +10,7 @@ afterwards), no MCP servers, no tools, no user/project instruction files.
 from __future__ import annotations
 
 import asyncio
+import logging
 import os
 import re
 import shutil
@@ -30,6 +31,8 @@ from .parsers import (
     parse_copilot,
 )
 
+log = logging.getLogger("cli_bridge")
+
 # claude -p's default system prompt carries git status and account details of
 # the host; a fixed neutral one keeps those out of answers served to callers.
 CLAUDE_SYSTEM_PROMPT = "You are a text-only assistant. Answer the request directly."
@@ -37,8 +40,50 @@ CLAUDE_SYSTEM_PROMPT = "You are a text-only assistant. Answer the request direct
 # CreateProcess caps a command line at 32767 chars; copilot takes the prompt in argv.
 COPILOT_MAX_PROMPT_CHARS = 30000
 
-# Bridge secrets never reach a child CLI.
-_CHILD_ENV_DROP = ("CLI_BRIDGE_API_KEY", "CLI_BRIDGE_CLAUDE_API_KEY")
+# codex features that give the model a way to run code, read files or reach out
+# (codex-cli 0.179.0 `codex features list`). code_mode_host off makes code mode
+# fail closed ("Code mode will fail closed").
+CODEX_DISABLED_FEATURES = (
+    "plugins",
+    "apps",
+    "shell_tool",
+    "unified_exec",
+    "code_mode_host",
+    "view_image",
+    "browser_use",
+    "computer_use",
+    "in_app_browser",
+    "image_generation",
+    "multi_agent",
+    "goals",
+)
+CODEX_DISABLED_FEATURES_ARGS = tuple(
+    a for feature in CODEX_DISABLED_FEATURES for a in ("--disable", feature)
+)
+
+# Child CLIs get an allowlisted environment, not the bridge's: the bridge's env
+# file can hold other CLIs' tokens (COPILOT_GITHUB_TOKEN) and the bridge key.
+# Names compare case-insensitively (Windows env names are).
+CHILD_ENV_COMMON = frozenset(
+    n.upper()
+    for n in (
+        "PATH", "PATHEXT", "SYSTEMROOT", "SYSTEMDRIVE", "WINDIR", "COMSPEC",
+        "USERPROFILE", "HOMEDRIVE", "HOMEPATH", "HOME", "USERNAME", "USERDOMAIN",
+        "COMPUTERNAME", "APPDATA", "LOCALAPPDATA", "PROGRAMDATA", "PROGRAMFILES",
+        "PROGRAMFILES(X86)", "PROGRAMW6432", "COMMONPROGRAMFILES",
+        "COMMONPROGRAMFILES(X86)", "COMMONPROGRAMW6432", "ALLUSERSPROFILE",
+        "PUBLIC", "TEMP", "TMP", "TMPDIR", "OS", "PROCESSOR_ARCHITECTURE",
+        "NUMBER_OF_PROCESSORS", "LANG", "LC_ALL", "LC_CTYPE", "TZ", "TERM",
+        "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME", "XDG_STATE_HOME",
+        "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "SSL_CERT_FILE", "SSL_CERT_DIR",
+        "NODE_EXTRA_CA_CERTS",
+    )
+)
+CHILD_ENV_PER_MODEL = {
+    "cli-codex": frozenset({"CODEX_HOME"}),
+    "cli-copilot": frozenset({"COPILOT_GITHUB_TOKEN", "GH_TOKEN", "GITHUB_TOKEN", "COPILOT_HOME", "XDG_CONFIG_HOME"}),
+    "cli-claude": frozenset({"CLAUDE_CONFIG_DIR"}),
+}
 
 
 class BadRequestError(Exception):
@@ -175,14 +220,19 @@ def build_invocation(
             "--ephemeral",
             "--skip-git-repo-check",
             "--ignore-user-config",
-            # plugins/apps carry their own MCP servers, which --ignore-user-config leaves on
-            "--disable",
-            "plugins",
-            "--disable",
-            "apps",
+            # plugins/apps carry their own MCP servers, which --ignore-user-config
+            # leaves on; they are the first two of CODEX_DISABLED_FEATURES below.
             # no AGENTS.md from a parent repo (the temp dir sits under $HOME)
             "-c",
             "project_doc_max_bytes=0",
+            # Remove every tool that can touch the host. The read-only sandbox
+            # still allows reads, and with the shell tool on, only codex's
+            # default approval policy (ask a human; exec rejects) stood between
+            # a prompt and a file read. approval_policy="never" is deliberately
+            # NOT set: it would let a surviving tool run unasked.
+            *CODEX_DISABLED_FEATURES_ARGS,
+            "-c",
+            'web_search="disabled"',
             "-s",
             "read-only",
             "-C",
@@ -236,6 +286,9 @@ def build_invocation(
             "--strict-mcp-config",
             "--mcp-config",
             '{"mcpServers":{}}',
+            # --tools "" removes the built-in tools; the deny-all rule stays as a second fence
+            "--tools",
+            "",
             "--disallowedTools",
             "*",
             "--max-budget-usd",
@@ -294,8 +347,10 @@ def run_subprocess(
     )
 
 
-def child_env(base: Mapping[str, str], env_set: Mapping[str, str]) -> dict[str, str]:
-    env = {k: v for k, v in base.items() if k not in _CHILD_ENV_DROP}
+def child_env(model: str, base: Mapping[str, str], env_set: Mapping[str, str]) -> dict[str, str]:
+    """Only allowlisted variables from ``base``, plus the invocation's own."""
+    allowed = CHILD_ENV_COMMON | CHILD_ENV_PER_MODEL[model]
+    env = {k: v for k, v in base.items() if k.upper() in allowed}
     env.update(env_set)
     return env
 
@@ -317,7 +372,10 @@ class CliRunner:
         """Validate before queueing: bad requests fail fast, without a slot."""
         if model not in MODELS:
             raise KeyError(model)
-        return flatten_messages(messages)
+        prompt = flatten_messages(messages)
+        if "\x00" in prompt:
+            raise BadRequestError("invalid_request", "message content contains a NUL character")
+        return prompt
 
     def _run_sync(self, model: str, prompt: str) -> Completion:
         binary = resolve_binary(model, self.config, self.which)
@@ -329,7 +387,7 @@ class CliRunner:
                 inv.argv,
                 inv.stdin,
                 tmpdir,
-                child_env(self.base_env, inv.env_set),
+                child_env(model, self.base_env, inv.env_set),
                 self.config.timeout_s,
             )
             try:
@@ -349,10 +407,13 @@ class CliRunner:
                 if proc.returncode != 0 and lines and is_unavailable_message(lines[-1]):
                     # e.g. copilot: 'Error: No supported model available', exit 1
                     raise CliUnavailableError(lines[-1]) from exc
-                tail = proc.stderr.strip()[-400:]
-                raise CliOutputError(
-                    f"{exc} (exit {proc.returncode}; stderr tail: {tail!r})"
-                ) from exc
+                # The stderr tail can hold local paths and CLI diagnostics: it is
+                # logged here and never returned to the HTTP caller.
+                log.warning(
+                    "%s failed: %s (exit %s); stderr tail: %r",
+                    model, exc, proc.returncode, proc.stderr.strip()[-400:],
+                )
+                raise CliOutputError(f"{exc} (exit {proc.returncode})") from exc
         finally:
             shutil.rmtree(tmpdir, ignore_errors=True)
 
@@ -365,8 +426,10 @@ class CliRunner:
         try:
             binary = resolve_binary(model, self.config, self.which)
         except CliUnavailableError as exc:
-            return {"binary": None, "login": "unknown", "detail": str(exc)}
-        info: dict = {"binary": binary[-1], "login": "unknown"}
+            # the message names the binary and the env var to set, never a path
+            return {"binary": "missing", "login": "unknown", "detail": str(exc)}
+        # /health is unauthenticated: report that the binary exists, not where.
+        info: dict = {"binary": "found", "login": "unknown"}
         if model == "cli-copilot":
             # copilot has no non-interactive login-status command; a call answers it.
             return info
@@ -374,9 +437,9 @@ class CliRunner:
         cwd = self.config.workdir
         Path(cwd).mkdir(parents=True, exist_ok=True)
         try:
-            res = self.exec_fn(argv, None, cwd, child_env(self.base_env, {}), 30.0)
+            res = self.exec_fn(argv, None, cwd, child_env(model, self.base_env, {}), 30.0)
         except (CliTimeoutError, OSError) as exc:
-            info["detail"] = str(exc)
+            log.warning("%s login status check failed: %s", model, exc)
             return info
         text = (res.stdout + "\n" + res.stderr).strip()
         if model == "cli-codex":

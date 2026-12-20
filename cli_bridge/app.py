@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import hmac
 import json
+import logging
 import time
 import uuid
 from typing import Any
@@ -22,6 +23,8 @@ from .parsers import CliOutputError, CliRunError, CliUnavailableError, Completio
 from .runners import BadRequestError, CliRunner, CliTimeoutError
 
 HEALTH_CACHE_S = 60.0
+
+log = logging.getLogger("cli_bridge")
 
 
 def _error(status: int, code: str, message: str, etype: str | None = None) -> JSONResponse:
@@ -84,6 +87,8 @@ def create_app(config: BridgeConfig, runner: CliRunner | None = None) -> FastAPI
     app = FastAPI(title="cli-bridge", docs_url=None, redoc_url=None, openapi_url=None)
     slots = {m: asyncio.Semaphore(config.max_inflight[m]) for m in MODELS}
     health_cache: dict[str, Any] = {"at": 0.0, "models": None}
+    # One refresh at a time: concurrent stale /health calls share one CLI probe.
+    health_lock = asyncio.Lock()
     expected = f"Bearer {config.api_key}".encode()
 
     def _authorized(request: Request) -> bool:
@@ -92,10 +97,11 @@ def create_app(config: BridgeConfig, runner: CliRunner | None = None) -> FastAPI
 
     @app.get("/health")
     async def health():
-        now = time.monotonic()
-        if health_cache["models"] is None or now - health_cache["at"] > HEALTH_CACHE_S:
-            health_cache["models"] = await runner.login_status()
-            health_cache["at"] = now
+        async with health_lock:
+            now = time.monotonic()
+            if health_cache["models"] is None or now - health_cache["at"] > HEALTH_CACHE_S:
+                health_cache["models"] = await runner.login_status()
+                health_cache["at"] = time.monotonic()
         return {"status": "ok", "models": health_cache["models"]}
 
     @app.get("/v1/models")
@@ -152,6 +158,13 @@ def create_app(config: BridgeConfig, runner: CliRunner | None = None) -> FastAPI
             return _error(504, "cli_timeout", str(exc), "timeout")
         except (CliRunError, CliOutputError) as exc:
             return _error(502, "cli_error", str(exc), "api_error")
+        except OSError as exc:
+            # Popen failed: binary removed after it was resolved, not executable, ...
+            log.warning("%s could not be started: %s", model, exc)
+            return _error(503, "cli_unavailable", f"{model}: the CLI could not be started", "service_unavailable")
+        except ValueError:
+            log.exception("%s: unexpected ValueError", model)
+            return _error(500, "internal_error", f"{model}: internal error", "api_error")
         finally:
             slot.release()
 

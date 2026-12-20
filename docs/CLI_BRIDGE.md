@@ -6,15 +6,31 @@ signed-in `codex`, `copilot` and `claude` CLIs. One process, loopback only
 (`cli-codex`, `cli-copilot`, `cli-claude` model names), which gives per-client
 virtual keys and budgets.
 
-It is a **text-only** adapter: no tool calls, no MCP, no file access. Agentic
-work with these CLIs (tools, Loci/ARTEX MCP) happens only when a CLI runs as
-itself, interactively or as a Cairn worker.
+It is a **text-only** adapter: requests with tools are refused and the CLIs
+are started with their tools and MCP switched off by flag (below). What is
+enforced, per CLI:
+
+| CLI | tools offered to the model | checked live (2026-12-20, canary file read) |
+|---|---|---|
+| codex | shell, unified exec, code-mode host, browser, computer use, image tools, multi-agent, goals, plugins/apps and web search disabled by `--disable`/`-c`; code mode fails closed. Only codex's built-in MCP resource listing remains (no resources). Sandbox `read-only`. | answered `NO_TOOLS`, canary not read |
+| claude | `--tools ""` (no built-in tools) plus `--disallowedTools '*'`, no MCP servers | answered `NO_TOOLS`, canary not read |
+| copilot | no `--allow-*` flag, so `-p` denies every tool call; user MCP servers from `~/.copilot/mcp-config.json` still load | **unverified**: the account was over quota |
+
+The CLIs still run as the signed-in user, so this is defence by flags, not an
+OS sandbox. Agentic work with these CLIs (tools, Loci/ARTEX MCP) happens only
+when a CLI runs as itself, interactively or as a Cairn worker.
+
+> **cli-copilot is unverified.** No successful copilot answer has been captured
+> (the account was over its monthly quota); the success parser follows the
+> copilot-sdk event schema and its test input is synthetic. Keep `cli-copilot`
+> out of any routed or relied-on config until a real capture and a live
+> tool-denial / `@file` canary are committed.
 
 ## API
 
 | Route | Auth | Result |
 |---|---|---|
-| `GET /health` | none | `{"status":"ok","models":{"cli-codex":{"binary":..,"login":"logged_in"}, ..}}` (login checked at most once a minute; copilot reports `unknown`, it has no login-status command) |
+| `GET /health` | none | `{"status":"ok","models":{"cli-codex":{"binary":"found","login":"logged_in"}, ..}}` (`binary` is `found`/`missing`, never a path; login probed at most once a minute, one probe at a time; copilot reports `unknown`, it has no login-status command) |
 | `GET /v1/models` | bearer | exactly `cli-codex`, `cli-copilot`, `cli-claude` |
 | `POST /v1/chat/completions` | bearer | OpenAI chat shape |
 
@@ -30,9 +46,11 @@ Errors (`{"error":{"message","type","code"}}`):
 | 400 | `prompt_too_long` | cli-copilot prompt > 30000 chars (copilot takes it in argv) |
 | 404 | `model_not_found` | model not one of the three |
 | 429 | `queue_timeout` | per-model cap full for `CLI_BRIDGE_QUEUE_TIMEOUT_S` |
-| 503 | `cli_unavailable` | binary missing, not signed in, quota/auth error; `message` is the CLI's own text |
+| 400 | `invalid_request` | bad body, or a NUL character in the prompt |
+| 503 | `cli_unavailable` | binary missing or cannot be started, not signed in, quota/auth error; `message` is the CLI's own text |
 | 504 | `cli_timeout` | the CLI ran past `CLI_BRIDGE_TIMEOUT_S` (process tree killed) |
-| 502 | `cli_error` | the CLI failed or its output did not parse (stderr tail included) |
+| 502 | `cli_error` | the CLI failed or its output did not parse (short message; the stderr tail goes to the bridge log only) |
+| 500 | `internal_error` | unexpected bridge error (details in the bridge log) |
 
 There is never a fake completion: no parsed answer means an error status.
 
@@ -51,12 +69,20 @@ is, then each other turn as `[role]: content`, separated by blank lines.
 ## How each CLI is run
 
 Every call gets a fresh empty temp dir under `CLI_BRIDGE_WORKDIR`, deleted
-afterwards. `CLI_BRIDGE_API_KEY` and `CLI_BRIDGE_CLAUDE_API_KEY` are removed
-from the child environment.
+afterwards. A child CLI gets an allowlisted environment (system/profile
+variables such as `PATH`, `SystemRoot`, `USERPROFILE`, `APPDATA`, `TEMP`,
+proxies and CA settings) plus only its own variables: `CODEX_HOME` for codex,
+`COPILOT_GITHUB_TOKEN`/`GH_TOKEN`/`GITHUB_TOKEN`/`COPILOT_HOME` for copilot,
+`CLAUDE_CONFIG_DIR` (and `ANTHROPIC_API_KEY` from `CLI_BRIDGE_CLAUDE_API_KEY`)
+for claude. The bridge key and every other variable stay out.
 
 ```
 codex exec --json --ephemeral --skip-git-repo-check --ignore-user-config
-      --disable plugins --disable apps -c project_doc_max_bytes=0
+      -c project_doc_max_bytes=0
+      --disable plugins --disable apps --disable shell_tool --disable unified_exec
+      --disable code_mode_host --disable view_image --disable browser_use
+      --disable computer_use --disable in_app_browser --disable image_generation
+      --disable multi_agent --disable goals -c 'web_search="disabled"'
       -s read-only -C <tmp> -o <tmp>/last.txt -          # prompt on stdin
 copilot -p <prompt> --output-format json -s --no-ask-user --stream off
       --no-custom-instructions --disable-builtin-mcps --no-color
@@ -64,7 +90,7 @@ copilot -p <prompt> --output-format json -s --no-ask-user --stream off
 claude -p [--bare] --output-format json --no-session-persistence
       --setting-sources "" --system-prompt "<neutral text-only prompt>"
       --strict-mcp-config --mcp-config '{"mcpServers":{}}'
-      --disallowedTools '*' --max-budget-usd $CLI_BRIDGE_CLAUDE_MAX_BUDGET_USD
+      --tools "" --disallowedTools '*' --max-budget-usd $CLI_BRIDGE_CLAUDE_MAX_BUDGET_USD
       # prompt on stdin; env CLAUDE_CODE_DISABLE_AUTO_MEMORY=1
 ```
 
@@ -75,6 +101,16 @@ codex-cli 0.179.0, Copilot CLI 1.0.129, Claude Code 2.1.353):
   comes from an installed plugin; `--disable plugins --disable apps` stops it.
   The temp dir sits under `$HOME`, a git repo here, so codex loaded
   `~/AGENTS.md`; `project_doc_max_bytes=0` stops that.
+* codex: with only `-s read-only`, the model still had its shell tool and
+  issued a `type <file>` read; it failed only because codex's default approval
+  policy asks a human and `exec` rejects the request. Read-only allows reads, so
+  the tools themselves are now disabled (`codex features list` names them).
+  `approval_policy="never"` is deliberately not set: it would let any tool a
+  future codex adds run without asking. With the flags above, a prompt asking
+  codex to read a canary file got `NO_TOOLS` (the code-mode `exec` call fails
+  with "code-mode host is disabled").
+* claude: `--tools ""` is the documented way to remove built-in tools; the
+  `--disallowedTools '*'` deny rule stays as a second fence.
 * claude -p in a temp dir under `$HOME` loaded `~/CLAUDE.md`, the auto-memory
   index and the home repo's git status into context, so answers served to
   callers could quote them. `--setting-sources ""` drops CLAUDE.md,
@@ -124,7 +160,10 @@ pwsh -File scripts\cli_bridge_run.ps1 -Python C:\path\to\venv\Scripts\python.exe
 
 # background: PID in %USERPROFILE%\tmp\cli-bridge\cli-bridge.pid, logs in ...\logs
 pwsh -File scripts\cli_bridge_run.ps1 -Python C:\path\to\venv\Scripts\python.exe -Background
-pwsh -File scripts\cli_bridge_run.ps1 -Stop     # stops that PID (and its venv child) only
+pwsh -File scripts\cli_bridge_run.ps1 -Stop
+# -Stop kills only if the PID's start time matches the one recorded in the PID
+# file and its command line (or its venv child's) runs cli_bridge; it prints
+# the victims first. A stale or reused PID is left alone and the file removed.
 
 # check
 curl http://127.0.0.1:4020/health

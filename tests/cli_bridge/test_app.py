@@ -246,13 +246,18 @@ def test_copilot_no_model_capture_exit1_is_503_with_stderr_message(tmp_path):
     assert r.json()["error"]["message"] == "Error: No supported model available"
 
 
-def test_copilot_no_message_other_stderr_is_502_cli_error(tmp_path):
-    r = _copilot_with(tmp_path, ProcResult(1, NO_MODEL_STDOUT, "Error: segfault in renderer\n"))
+def test_copilot_no_message_other_stderr_is_502_cli_error(tmp_path, caplog):
+    stderr = "Error: segfault in renderer at C:\\Users\\someone\\x.js\n"
+    with caplog.at_level("WARNING", logger="cli_bridge"):
+        r = _copilot_with(tmp_path, ProcResult(1, NO_MODEL_STDOUT, stderr))
     assert r.status_code == 502
     assert r.json()["error"]["code"] == "cli_error"
-    assert r.json()["error"]["message"] == (
-        "copilot: no assistant.message (exitCode=1) (exit 1; stderr tail: 'Error: segfault in renderer')"
-    )
+    # the stderr tail stays in the server log, out of the HTTP answer
+    assert r.json()["error"]["message"] == "copilot: no assistant.message (exitCode=1) (exit 1)"
+    assert [rec.getMessage() for rec in caplog.records] == [
+        "cli-copilot failed: copilot: no assistant.message (exitCode=1) (exit 1); "
+        "stderr tail: 'Error: segfault in renderer at C:\\\\Users\\\\someone\\\\x.js'"
+    ]
 
 
 def test_missing_binary_is_503_cli_unavailable(tmp_path):
@@ -282,11 +287,17 @@ def test_codex_argv_exact_and_prompt_on_stdin(tmp_path):
     d = call["cwd"]
     assert call["argv"] == [
         "/opt/bin/codex", "exec", "--json", "--ephemeral", "--skip-git-repo-check", "--ignore-user-config",
-        "--disable", "plugins", "--disable", "apps", "-c", "project_doc_max_bytes=0",
+        "-c", "project_doc_max_bytes=0",
+        "--disable", "plugins", "--disable", "apps", "--disable", "shell_tool", "--disable", "unified_exec",
+        "--disable", "code_mode_host", "--disable", "view_image", "--disable", "browser_use",
+        "--disable", "computer_use", "--disable", "in_app_browser", "--disable", "image_generation",
+        "--disable", "multi_agent", "--disable", "goals", "-c", 'web_search="disabled"',
         "-s", "read-only", "-C", d, "-o", os.path.join(d, "last.txt"), "-",
     ]
     assert call["stdin"] == "Be terse.\n\n[user]: Reply with the word PONG"
     assert call["timeout"] == 600.0
+    # never pinned: with "never" a surviving tool would run without asking
+    assert not any("approval_policy" in a for a in call["argv"])
 
 
 def test_copilot_argv_exact_prompt_in_argv(tmp_path):
@@ -305,7 +316,7 @@ def test_copilot_argv_exact_prompt_in_argv(tmp_path):
 CLAUDE_TAIL = [
     "--output-format", "json", "--no-session-persistence", "--setting-sources", "",
     "--system-prompt", CLAUDE_SYSTEM_PROMPT, "--strict-mcp-config", "--mcp-config", '{"mcpServers":{}}',
-    "--disallowedTools", "*", "--max-budget-usd", "0.50",
+    "--tools", "", "--disallowedTools", "*", "--max-budget-usd", "0.50",
 ]
 
 

@@ -65,7 +65,7 @@ def _json_lines(text: str, cli: str) -> list[dict]:
         try:
             obj = json.loads(line)
         except json.JSONDecodeError as exc:
-            raise CliOutputError(f"{cli}: line {lineno} is not JSON: {line[:120]!r}") from exc
+            raise CliOutputError(f"{cli}: line {lineno} is not JSON") from exc
         if isinstance(obj, dict):
             events.append(obj)
     if not events:
@@ -184,7 +184,7 @@ def parse_claude(stdout: str) -> Completion:
         # Not JSON at all: claude prints plain-text errors (e.g. login) this way.
         if _UNAVAILABLE_RE.search(text):
             raise CliUnavailableError(text[:500]) from exc
-        raise CliOutputError(f"claude: output is not JSON: {text[:120]!r}") from exc
+        raise CliOutputError("claude: output is not JSON") from exc
     if not isinstance(obj, dict) or obj.get("type") != "result":
         raise CliOutputError("claude: JSON is not a result object")
     result = obj.get("result")
