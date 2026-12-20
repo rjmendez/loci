@@ -95,6 +95,11 @@
 # ask_args = ["--no-loci"]              # extra args after `ask --prompt -`; keep a lane prompt from looping back into Loci
 # env_passthrough = []                  # env vars the command may see; the rest of the environment (tokens, API keys) is dropped
 # max_chars = 20000                     # cap on the text returned
+# [offload_lane.codex]                  # OpenAI Codex CLI, one read-only `codex exec` turn per ask (docs/OPERATIONS.md)
+# command = ["python", "/path/to/repo/scripts/codex_offload_lane.py"]
+# allow_cloud = true                    # false: --local-only runs `codex exec --oss` and needs OFFLOAD_CODEX_OSS_MODEL
+# ask_args = ["--no-loci"]              # --ignore-user-config: no MCP servers inside the lane turn
+# timeout_s = 300
 
 [rerank]
 # model = "BAAI/bge-reranker-v2-m3"    # default; or the lighter "cross-encoder/ms-marco-MiniLM-L-6-v2"

@@ -159,6 +159,34 @@ ask_args = ["--no-loci"]
 - `loci_health` no longer lists an expected companion (`LOCI_TMUX_COMPANION_SESSIONS`, default `claude,copilot`) as missing when a healthy command lane has that name; it reports `tmux_companion_command_lanes` instead. It reads the lane's cached health only (up to 5 TTLs old) and never runs the command, so the lane shows as missing until a dispatch has probed it.
 - The command must read the prompt from stdin when given `--prompt -`.
 
+##### Codex lane (`codex exec`)
+
+`scripts/codex_offload_lane.py` serves a lane from the OpenAI Codex CLI (`npm install -g @openai/codex`,
+then `codex login` once, as the person who owns the plan). Each ask is one `codex exec` turn:
+`--ephemeral` (no session files), a fresh empty working directory, `--sandbox read-only`, prompt on
+stdin, the final message (`-o`) returned as `{"answer", "backend", "model"}`.
+
+```toml
+[tmux_offload]
+enabled = true
+role_sessions = { coding = "codex" }
+
+[offload_lane.codex]
+command = ["python", "<repo>/scripts/codex_offload_lane.py"]
+allow_cloud = true          # Codex's own models are OpenAI's cloud; false sends --local-only
+ask_args = ["--no-loci"]    # codex --ignore-user-config: no MCP servers (Loci) inside the lane turn
+timeout_s = 300
+```
+
+- `health` exits 0 when `codex login status` reports a sign-in, or when `OFFLOAD_CODEX_OSS_MODEL` is set.
+- `--local-only` (sent while `allow_cloud = false`) never reaches OpenAI: it runs `codex exec --oss
+  --local-provider $OFFLOAD_CODEX_OSS_PROVIDER` (default `ollama`) with `-m $OFFLOAD_CODEX_OSS_MODEL`,
+  and is refused (lane falls back) when that model is unset.
+- `OFFLOAD_CODEX_MODEL` sets `-m` for cloud turns; `OFFLOAD_CODEX_BIN` names the executable (default
+  `codex` on PATH). These pass the lane's environment filter because they start with `OFFLOAD_`.
+  `OPENAI_API_KEY` and `CODEX_HOME` do not: list them in `env_passthrough` only if the sign-in uses them.
+- Cloud turns are billed to the Codex sign-in (ChatGPT plan or API key), not to LiteLLM.
+
 ### Opt-in heavier Ollama generation tags
 
 The checked-in default stays `qwen2.5:3b`. If you want a local abliterated tier,
