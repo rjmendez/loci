@@ -9,6 +9,7 @@
     python -m mlops.artex_distill ingest --data-dir D:/artex_distill --sweep-legacy     # plan only
     python -m mlops.artex_distill coverage-export --data-dir D:/artex_distill [--out PATH]
     python -m mlops.artex_distill recall [--dry-run | --write] [--limit 500]            # every ARTEX task
+    python -m mlops.artex_distill scorecard --data-dir D:/artex_distill [--dry-run | --write]   # build vs build
 
 Exit: 0 exported and the promotion gate is satisfied; 1 exported but the gate holds (too few test
 rows, no split possible); 2 input, extract, config, accounting or gate self-check error.
@@ -22,6 +23,8 @@ Loci, no ledger, no file; stdout carries aggregates only (no claim, fact or anch
 stores into the Loci investigation and appends ``<data-dir>/ingest/write_ledger.jsonl``.
 ``recall`` (zero LLM; recall.py) lands every task's goals, facts, findings and run statistics in the
 separate investigation ``artex-results``; dry run by default, exit 2 when any store failed.
+``scorecard`` (zero LLM; scorecard.py) measures finished tasks and compares ARTEX builds; dry run by default,
+exit 2 when a finding could not be planned or written with ``--write``.
 ``coverage-export`` folds the live Loci export into ``inputs/coverage.jsonl`` (+ ``coverage_<sha8>.jsonl``).
 """
 from __future__ import annotations
@@ -36,6 +39,7 @@ from pathlib import Path
 from typing import Sequence
 
 from . import coverage_export, ingest, loci_write, recall
+from . import scorecard
 from .config import CONFIG_DIR
 from .errors import ArtexDistillError
 from .export import ExportInputs, run_export
@@ -252,6 +256,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     q.add_argument("--distro", default="Debian")
     q.add_argument("--container", default="artex-postgres-1")
     q.add_argument("--timeout", type=float, default=120.0, help="seconds per extract query")
+    scorecard.add_parser(sub)
     add_next_slate(sub)
     a = ap.parse_args(argv)
     try:
@@ -264,12 +269,14 @@ def main(argv: Sequence[str] | None = None) -> int:
             return run_ingest(a)
         if a.cmd == "recall":
             return run_recall(a)
+        if a.cmd == "scorecard":
+            return scorecard.run(a, subprocess_runner, make_loci_client)
         if a.cmd == "next-slate":
             return _print(run_next_slate(a, subprocess_runner)) or 0
         if a.cmd == "coverage-export":
             return run_coverage_export(a)
         if a.cmd != "export":
-            ap.error("give --check or a command (export, router, ingest, recall, coverage-export)")
+            ap.error("give --check or a command (export, router, ingest, recall, coverage-export, scorecard, next-slate)")
         manifest, _ = run_export(a.data_dir, a.run_id, _inputs(a), subprocess_runner, config_dir=a.config_dir,
                                  psql=psql_argv(a.distro, a.container), timeout_s=a.timeout)
     except ArtexDistillError as ex:
