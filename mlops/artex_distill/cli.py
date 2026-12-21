@@ -5,16 +5,26 @@
     python -m mlops.artex_distill router --data-dir D:/artex_distill [--run-id ID] [--ledger PATH]
         [--shadow PATH ...] [--governor-audit PATH] [--coverage PATH] [--caps-json PATH]
         [--split-at ISO | --holdout-frac 0.3] [--replay-plan] [--timeout 120] [--spendlogs-env VAR]
+    python -m mlops.artex_distill ingest --data-dir D:/artex_distill [--dry-run | --write] [--registry T-FW-D]
+    python -m mlops.artex_distill ingest --data-dir D:/artex_distill --sweep-legacy     # plan only
+    python -m mlops.artex_distill coverage-export --data-dir D:/artex_distill [--out PATH]
 
 Exit: 0 exported and the promotion gate is satisfied; 1 exported but the gate holds (too few test
 rows, no split possible); 2 input, extract, config, accounting or gate self-check error.
 
 Sources default to ``<data-dir>/inputs/``: ``registries/*-registry.jsonl``, ``coverage.jsonl``,
 ``ledger.jsonl``, ``slates/*``, ``pinned/`` (the staged tree at the pinned commit).
+
+``ingest`` (zero LLM; ingest.py, loci_write.py) stamps ARTEX task goals against the slate registries and
+the staged trees (``inputs/trees/<task>``). ``--dry-run`` is the default and writes nothing anywhere: no
+Loci, no ledger, no file; stdout carries aggregates only (no claim, fact or anchor text). ``--write``
+stores into the Loci investigation and appends ``<data-dir>/ingest/write_ledger.jsonl``.
+``coverage-export`` folds the live Loci export into ``inputs/coverage.jsonl`` (+ ``coverage_<sha8>.jsonl``).
 """
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import sys
 import tempfile
@@ -22,10 +32,14 @@ import traceback
 from pathlib import Path
 from typing import Sequence
 
+from . import coverage_export, ingest, loci_write
 from .config import CONFIG_DIR
 from .errors import ArtexDistillError
 from .export import ExportInputs, run_export
-from .extract_artex import psql_argv, subprocess_runner
+from .extract_artex import fetch, psql_argv, subprocess_runner
+from .extract_loci import read_jsonl_counted
+
+make_loci_client = loci_write.McpHttpClient     # tests swap in a recording fake
 
 DEFAULT_LEDGER = Path.home() / ".loci" / "litellm_cost_ledger.jsonl"
 DEFAULT_SHADOWS = (Path("F:/services/litellm/router/shadow_rows.jsonl.1"),
@@ -87,6 +101,70 @@ def _router(a: argparse.Namespace) -> dict:
     return manifest
 
 
+def _loci_plan(client, inv: str, records: list[dict], ledger: Path) -> dict | str:
+    try:
+        folded = loci_write.fold(client.export(inv))
+    except loci_write.LociError as ex:
+        sys.stderr.write(f"artex_distill: {ex}; plan skipped\n")
+        return "loci_unreachable"
+    acts = loci_write.plan(records, folded)
+    return dict(loci_write.plan_counts(acts),
+                reconcile=len(loci_write.pending_supersedes(loci_write.read_ledger(ledger), folded)))
+
+
+def run_ingest(a: argparse.Namespace) -> int:
+    data_dir = Path(a.data_dir)
+    ledger = data_dir / "ingest" / "write_ledger.jsonl"
+    client = make_loci_client()
+    if a.sweep_legacy:
+        if a.write:
+            raise ArtexDistillError("ingest --sweep-legacy --write is not implemented yet (plan only)")
+        _print({"schema": "artex-ingest-run/v1", "mode": "sweep_legacy_plan", "investigation": a.investigation,
+                "legacy": loci_write.legacy_plan(loci_write.fold(client.export(a.investigation)))})
+        return 0
+    entries, map_sha = ingest.load_ingest_map(a.map, data_dir)
+    if a.registry:
+        unknown = sorted(set(a.registry) - {e.registry for e in entries})
+        if unknown:
+            raise ArtexDistillError(f"ingest: --registry {unknown} not in the ingest map")
+        entries = [e for e in entries if e.registry in a.registry]
+    bad = ingest.map_mismatches(Path(a.config_dir) / "slate_task_map.toml", entries)
+    if bad:
+        raise ArtexDistillError("ingest map disagrees with slate_task_map: " + "; ".join(bad))
+    regs = {}
+    for e in entries:
+        if not Path(e.tree).is_dir():
+            raise ArtexDistillError(f"ingest: tree for {e.registry} (task {e.task_id}) missing: {e.tree}")
+        regs[e.registry] = read_jsonl_counted(data_dir / "inputs" / "registries" / f"{e.registry}-registry.jsonl",
+                                              e.registry)
+    psql = psql_argv(a.distro, a.container)
+    tables, shas = {}, {}
+    for t in ingest.TABLES:
+        tables[t], data = fetch(subprocess_runner, psql, a.timeout, t)
+        shas[t] = hashlib.sha256(data).hexdigest()
+    results = ingest.compute(entries, regs, tables)
+    records = [r for res in results for r in res.records]
+    out = {"schema": "artex-ingest-run/v1", "mode": "write" if a.write else "dry_run",
+           "investigation": a.investigation, "map_sha256": map_sha, "extract_sha256": shas,
+           "extract_rows": {t: len(v) for t, v in tables.items()},
+           "registries": {res.entry.registry: res.aggregates(regs[res.entry.registry]) for res in results}}
+    if a.write:
+        out["write"] = loci_write.write(client, records, ledger, a.investigation)
+    else:
+        out["plan"] = _loci_plan(client, a.investigation, records, ledger)
+    _print(out)
+    return 0
+
+
+def run_coverage_export(a: argparse.Namespace) -> int:
+    lines, counts = coverage_export.select(make_loci_client().export(a.investigation))
+    out = Path(a.out) if a.out else Path(a.data_dir) / "inputs" / "coverage.jsonl"
+    sha, copy = coverage_export.write(lines, out)
+    _print({"schema": "artex-coverage-export/v1", "investigation": a.investigation, "counts": counts,
+            "sha256": sha, "out": out.as_posix(), "copy": copy.as_posix()})
+    return 0
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     ap = argparse.ArgumentParser(prog="python -m mlops.artex_distill", description="ARTEX distillation export")
     ap.add_argument("--check", action="store_true", help="self-test on synthetic fixtures")
@@ -122,6 +200,23 @@ def main(argv: Sequence[str] | None = None) -> int:
     r.add_argument("--distro", default="Debian")
     r.add_argument("--container", default="artex-postgres-1")
     r.add_argument("--timeout", type=float, default=120.0)
+    i = sub.add_parser("ingest", help="stamp ARTEX goals against the slate registries (dry run by default)")
+    i.add_argument("--data-dir", required=True, type=Path)
+    mode = i.add_mutually_exclusive_group()
+    mode.add_argument("--dry-run", action="store_true", help="compute and print aggregates; write nothing (default)")
+    mode.add_argument("--write", action="store_true", help="store into Loci and append the write ledger")
+    i.add_argument("--sweep-legacy", action="store_true", help="plan for legacy v1/v2 findings (plan only)")
+    i.add_argument("--registry", action="append", default=[])
+    i.add_argument("--map", type=Path, default=CONFIG_DIR / "ingest_map.toml")
+    i.add_argument("--config-dir", type=Path, default=CONFIG_DIR)
+    i.add_argument("--investigation", default=loci_write.INVESTIGATION)
+    i.add_argument("--distro", default="Debian")
+    i.add_argument("--container", default="artex-postgres-1")
+    i.add_argument("--timeout", type=float, default=120.0, help="seconds per extract query")
+    c = sub.add_parser("coverage-export", help="live Loci export -> inputs/coverage.jsonl")
+    c.add_argument("--data-dir", required=True, type=Path)
+    c.add_argument("--out", type=Path)
+    c.add_argument("--investigation", default=loci_write.INVESTIGATION)
     a = ap.parse_args(argv)
     try:
         if a.check:
@@ -129,8 +224,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         if a.cmd == "router":
             _print(_router(a))
             return 0
+        if a.cmd == "ingest":
+            return run_ingest(a)
+        if a.cmd == "coverage-export":
+            return run_coverage_export(a)
         if a.cmd != "export":
-            ap.error("give --check, the export command or the router command")
+            ap.error("give --check or a command (export, router, ingest, coverage-export)")
         manifest, _ = run_export(a.data_dir, a.run_id, _inputs(a), subprocess_runner, config_dir=a.config_dir,
                                  psql=psql_argv(a.distro, a.container), timeout_s=a.timeout)
     except ArtexDistillError as ex:
