@@ -228,10 +228,7 @@ def test_a_file_swapped_for_a_link_before_it_is_opened_is_refused(staged, tmp_pa
 def test_containment_is_decided_by_identity_not_path_text(tmp_path):
     """Windows compares path text without regard to case: the Kelvin sign folds to K. Two folders, one name to it."""
     (tmp_path / "K").mkdir()
-    try:
-        (tmp_path / "\u212a").mkdir()
-    except OSError as e:
-        pytest.skip(f"this file system refuses the name: {e.strerror}")
+    (tmp_path / "\u212a").mkdir()
     (tmp_path / "\u212a" / "f").write_bytes(b"x")
     (tmp_path / "K" / "f").write_bytes(b"x")
     root_id = S._identity(os.stat(tmp_path / "K"))
