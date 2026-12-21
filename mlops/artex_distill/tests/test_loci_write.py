@@ -8,6 +8,11 @@ Proving mutations (each run, each turned the named test red, each reverted):
                                                                         test_fold_drops_retracted_and_applies_last_resolution
   * run_ingest: call loci_write.write in dry-run mode too            -> test_dry_run_writes_nothing
   * McpHttpClient._call: put str(e) in the LociError message         -> test_mcp_client_never_prints_auth
+  * _load_transport: ignore the new name (new = None)                -> test_http_session_uses_new_transport_name
+  * _load_transport: drop the old-name fallback (old = None)         -> test_http_session_falls_back_to_old_transport_name
+  * _call: drop ``except LociImportError: raise`` (becomes LociError) -> test_http_session_import_failures_are_a_distinct_loud_error
+  * pending_supersedes: drop the derived_from scan                   -> test_crash_reconcile
+  * pending_supersedes: drop the same-slot condition                 -> test_pending_supersedes_from_derived_from
 """
 import hashlib
 import json
@@ -85,7 +90,8 @@ def test_crash_reconcile(tmp_path):
     assert W.write(fake, sc.compute(), ledger, INV) == {"store": 0, "skip_noop": 3, "supersede": 0, "reconciled": 1}
     assert fake.calls == [("export", INV), ("resolve", "fid-001", "superseded", "fid-004")]
 
-    # twin: the same state without the ledger -> nothing to reconcile, no resolve
+    # the ledger is gone (the process died between the store and the ledger append): the new finding's
+    # derived_from still names the live old one, so Loci's own export reconciles it
     fake2 = X.FakeLoci()
     W.write(fake2, X.build(tmp_path / "b").compute(), tmp_path / "l2.jsonl", INV)
     fake2.drop_resolves = True
@@ -94,7 +100,167 @@ def test_crash_reconcile(tmp_path):
     fake2.drop_resolves = False
     fake2.reset_calls()
     W.write(fake2, sc.compute(), tmp_path / "l2.jsonl", INV)
-    assert fake2.calls == [("export", INV)]
+    assert fake2.calls == [("export", INV), ("resolve", "fid-001", "superseded", "fid-004")]
+
+    # twin: no ledger and nothing derived from a live finding -> nothing to reconcile, no resolve
+    fake3 = X.FakeLoci()
+    W.write(fake3, X.build(tmp_path / "c").compute(), tmp_path / "l3.jsonl", INV)
+    fake3.reset_calls()
+    W.write(fake3, sc.compute(), tmp_path / "l3.jsonl", INV)
+    assert fake3.calls[0] == ("export", INV) and [c[0] for c in fake3.calls] == ["export", "store", "resolve"]
+
+
+def _v3(fid, key, ts, derived=None, goal=2, res=None):
+    f = {"id": fid, "ts": ts, "tags": ["ingest-v3"], "derived_from": derived or [],
+         "metadata": {"ingest_key": key, "artex_task": 1, "artex_goal": goal}}
+    if res:
+        f["resolution"] = res
+    return f
+
+
+def test_pending_supersedes_from_derived_from():
+    old, new = _v3("old", "k1", "1"), _v3("new", "k2", "2", derived=["old"])
+    assert W.pending_supersedes([], W.fold({"findings": [old, new]})) == [("old", "new")]
+
+    # twins: each differs from the positive case in one thing and yields no reconcile
+    def pend(*fs):
+        return W.pending_supersedes([], W.fold({"findings": list(fs)}))
+    assert pend(_v3("old", "k1", "1", res="superseded"), new) == []                       # old already closed
+    assert pend(_v3("old", "k1", "1", goal=3), new) == []                                 # another goal slot
+    assert pend(_v3("old", "k2", "1"), new) == []                                         # same ingest key
+    assert pend(dict(old, tags=[]), new) == []                                            # old is not ingest-v3
+    assert pend(old, dict(new, derived_from=["elsewhere"])) == []                         # names nothing live
+    assert pend(old, _v3("new", "k2", "2", derived=["old"], res="superseded")) == []      # new is not live
+    # the ledger and derived_from naming the same pair give it once
+    led = [{"finding_id": "new", "superseded_id": "old"}]
+    assert W.pending_supersedes(led, W.fold({"findings": [old, new]})) == [("old", "new")]
+
+
+# ------------------------------------------------------------------ MCP transport import shapes
+
+def _stub_sdk(monkeypatch, *, new=None, old=None, client_session=True):
+    """Install fake mcp / httpx2 modules that record every call into the returned list."""
+    import sys
+    import types
+    rec = []
+
+    class Sess:
+        def __init__(self, read, write):
+            rec.append(("session", read, write))
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *a):
+            return False
+
+        async def initialize(self):
+            rec.append(("initialize",))
+
+    class Client:
+        def __init__(self, **kw):
+            rec.append(("http_client", kw))
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *a):
+            return False
+
+    mods = {name: types.ModuleType(name) for name in ("mcp", "mcp.client", "mcp.client.streamable_http", "httpx2")}
+    if client_session:
+        mods["mcp"].ClientSession = Sess
+    mods["mcp"].client = mods["mcp.client"]
+    mods["mcp.client"].streamable_http = mods["mcp.client.streamable_http"]
+    mods["httpx2"].AsyncClient = Client
+    mods["httpx2"].Timeout = lambda t, read=None: ("timeout", t, read)
+    sh = mods["mcp.client.streamable_http"]
+
+    @asynccontextmanager
+    async def new_fn(url, *, http_client=None):
+        rec.append(("new_transport", url, type(http_client).__name__))
+        yield ("R", "W", lambda: None)
+
+    @asynccontextmanager
+    async def old_fn(url, headers=None, timeout=30, sse_read_timeout=300):
+        rec.append(("old_transport", url, headers, timeout, sse_read_timeout))
+        yield ("R", "W", lambda: None)
+
+    if new:
+        sh.streamable_http_client = new_fn
+    if old:
+        sh.streamablehttp_client = old_fn
+    for name, mod in mods.items():
+        monkeypatch.setitem(sys.modules, name, mod)
+    return rec
+
+
+def _open(headers):
+    import asyncio
+
+    async def go():
+        async with W.http_session("http://loci.invalid:9/mcp", headers, 30.0) as s:
+            return type(s).__name__
+    return asyncio.run(go())
+
+
+def test_http_session_uses_new_transport_name(monkeypatch):
+    rec = _stub_sdk(monkeypatch, new=True)
+    assert _open({"Authorization": "x"}) == "Sess"
+    assert rec == [("http_client", {"headers": {"Authorization": "x"}, "timeout": ("timeout", 30.0, 30.0)}),
+                   ("new_transport", "http://loci.invalid:9/mcp", "Client"),
+                   ("session", "R", "W"), ("initialize",)]
+    # twin: with both names installed (mcp 1.x) the new one is still the one used
+    rec = _stub_sdk(monkeypatch, new=True, old=True)
+    _open({})
+    assert [r[0] for r in rec] == ["http_client", "new_transport", "session", "initialize"]
+    assert rec[0][1]["headers"] is None
+
+
+def test_http_session_falls_back_to_old_transport_name(monkeypatch):
+    rec = _stub_sdk(monkeypatch, old=True)
+    assert _open({"Authorization": "x"}) == "Sess"
+    assert rec == [("old_transport", "http://loci.invalid:9/mcp", {"Authorization": "x"}, 30.0, 30.0),
+                   ("session", "R", "W"), ("initialize",)]
+
+
+def test_http_session_import_failures_are_a_distinct_loud_error(monkeypatch, tmp_path, capsys):
+    import pytest
+    _stub_sdk(monkeypatch)                                                    # neither transport name
+    with pytest.raises(W.LociImportError, match="neither streamable_http_client nor streamablehttp_client"):
+        _open({})
+    _stub_sdk(monkeypatch, new=True, client_session=False)
+    with pytest.raises(W.LociImportError, match=r"mcp SDK not importable: ClientSession \(ImportError\)"):
+        _open({})
+    assert not issubclass(W.LociImportError, W.LociError)
+
+    # through the client and the CLI: not LociError, so not "loci_unreachable"; exit 2 with the reason
+    cfg = _claude_json(tmp_path)
+    sc, data, m = _data_dir(tmp_path)
+    _stub_sdk(monkeypatch)
+    rc, _ = _run(monkeypatch, sc, W.McpHttpClient(config_path=cfg), data, m)
+    out, err = capsys.readouterr()
+    assert (rc, out) == (2, "")
+    assert err == "artex_distill: mcp SDK has neither streamable_http_client nor streamablehttp_client\n"
+    assert F.MARKER not in err
+
+    # twin: a transport that is importable but refuses the connection is still "loci_unreachable"
+    _stub_sdk(monkeypatch, new=True)
+
+    @asynccontextmanager
+    async def refused(url, headers, timeout):
+        raise ConnectionError("down")
+        yield  # pragma: no cover
+
+    rc, _ = _run(monkeypatch, sc, W.McpHttpClient(config_path=cfg, session_factory=refused), data, m)
+    out, err = capsys.readouterr()
+    assert (rc, json.loads(out)["plan"]) == (0, "loci_unreachable")
+
+
+def test_installed_sdk_exposes_a_transport():
+    import mcp
+    client_session, open_streams = W._load_transport()
+    assert client_session is mcp.ClientSession and callable(open_streams)
 
 
 def test_fold_drops_retracted_and_applies_last_resolution():

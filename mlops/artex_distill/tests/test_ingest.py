@@ -10,6 +10,8 @@ Proving mutations (each run, each turned the named test red, each reverted):
   * _slate: drop the anchor_unverified condition                     -> test_registry_flag_not_trusted
   * _candidates: compare the unstripped ``Path:`` token              -> test_task15_goal_text_without_gid_prefix_joins
   * map_mismatches: always return []                                 -> test_slate_task_map_matches_ingest_map
+  * compute: subsystem = anchor.split("/", 1)[0]                     -> test_subsystem_needs_a_directory
+  * anchors.subsystem_of: return the whole name when it has no "/"   -> test_subsystem_needs_a_directory
 """
 import pytest
 
@@ -227,12 +229,15 @@ def test_unknown_task_is_a_config_error(tmp_path):
 def test_slate_task_map_matches_ingest_map(tmp_path):
     entries, _ = ingest.load_ingest_map(CONFIG_DIR / "ingest_map.toml", tmp_path)
     assert [(e.registry, e.task_id, e.kind, e.tree) for e in entries] == [
-        ("T-FW-D", 15, "text", tmp_path / "inputs" / "trees" / "15")]
+        ("T-FW-D", 15, "text", tmp_path / "inputs" / "trees" / "15"),
+        ("T-FW-E", 12, "image", tmp_path / "inputs" / "trees" / "12")]
     assert ingest.map_mismatches(CONFIG_DIR / "slate_task_map.toml", entries) == []
     # twin: a slate map that still names task 10 is caught
     bad = tmp_path / "slate_task_map.toml"
-    bad.write_text('[registries]\n"T-FW-D" = "task:10"\n', encoding="utf-8")
+    bad.write_text('[registries]\n"T-FW-D" = "task:10"\n"T-FW-E" = "task:12"\n', encoding="utf-8")
     assert ingest.map_mismatches(bad, entries) == ["T-FW-D: slate_task_map 'task:10' != ingest_map 'task:15'"]
+    bad.write_text('[registries]\n"T-FW-D" = "task:15"\n"T-FW-E" = "task:11"\n', encoding="utf-8")
+    assert ingest.map_mismatches(bad, entries) == ["T-FW-E: slate_task_map 'task:11' != ingest_map 'task:12'"]
 
 
 def test_ingest_map_rejects_bad_entries(tmp_path):
@@ -243,3 +248,29 @@ def test_ingest_map_rejects_bad_entries(tmp_path):
         ingest.load_ingest_map(p, tmp_path)
     p.write_text(p.read_text(encoding="utf-8").replace('"video"', '"image"'), encoding="utf-8")   # twin
     assert [(e.registry, e.kind) for e in ingest.load_ingest_map(p, tmp_path)[0]] == [("R", "image")]
+
+
+def test_subsystem_needs_a_directory(tmp_path):
+    from mlops.artex_distill import fixtures as F
+    from mlops.artex_distill.anchors import subsystem_of, verify_anchor
+    sc = X.build(tmp_path)
+    src = b"int top_fn(void);\n"
+    (sc.tree / "top.c").write_bytes(src)
+    (sc.tree / "zynq" / "top2.c").write_bytes(src)
+    q_flat, q_dir = f"{X.M} what does the top level function declare", f"{X.M} what does the zynq function declare"
+    sha = F.span_sha(src, 1, 1)
+    sc.regs["T-FW-D"] += [X.reg_row("G4", "f6a7b8c9", "top.c:top_fn", q_flat, [["top.c", "1", sha]]),
+                          X.reg_row("G5", "a7b8c9d0", "zynq/top2.c:top_fn", q_dir, [["zynq/top2.c", "1", sha]])]
+    nodes = sc.nodes()
+    nodes += [X.goal(1505, q_flat, "top.c:top_fn"), X.intent(1605, [1505]), X.fact(1705, 9005, f"{X.M} flat decl"),
+              X.goal(1506, q_dir, "zynq/top2.c:top_fn"), X.intent(1606, [1506]), X.fact(1706, 9006, f"{X.M} dir decl")]
+    sc.tables["activity_links"] += [X.link(9005, 1605), X.link(9006, 1606)]
+    recs = sc.compute()
+    flat, nested = X.by_goal(recs, 1505), X.by_goal(recs, 1506)
+    assert (flat["anchor"], flat["subsystem"], flat["verdict_kind"], flat["pre_close_eligible"]) == (
+        "top.c:top_fn", None, "stamped", True)
+    assert (nested["anchor"], nested["subsystem"], nested["verdict_kind"], nested["pre_close_eligible"]) == (
+        "zynq/top2.c:top_fn", "zynq", "stamped", True)
+    assert [subsystem_of(x) for x in ("zynq/egress/a.c", "top.c", "/abs.c", "", None)] == ["zynq", None, None, None, None]
+    assert verify_anchor(sc.tree, "top.c:top_fn").subsystem is None
+    assert verify_anchor(sc.tree, "zynq/top2.c:top_fn").subsystem == "zynq"

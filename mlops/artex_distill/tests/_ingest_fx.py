@@ -137,7 +137,8 @@ class FakeLoci:
         self.stores.append(kw)
         self.findings.append({"id": fid, "ts": f"2026-12-21T00:00:{len(self.findings):02d}+00:00",
                               "tags": kw["tags"].split(","), "metadata": copy.deepcopy(kw["metadata"]),
-                              "resolution": "open", "source": kw["source"], "text": kw["text"]})
+                              "resolution": "open", "source": kw["source"], "text": kw["text"],
+                              "derived_from": list(kw.get("derived_from") or [])})
         return fid
 
     def resolve(self, inv, fid, resolution, note):

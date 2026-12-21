@@ -10,8 +10,14 @@ registry = "T-FW-D"
 task_id = 15
 kind = "text"
 
-# T-FW-E stays off until its template task exists in ARTEX.
-# [[slate]]
-# registry = "T-FW-E"
-# task_id = <template task id>
-# kind = "image"
+# T-FW-E is ARTEX task 12 (FW-E SHARC+ B01 p-code, status done; task 11 is its failed first run and tasks
+# 16/17 are the G1+G4 backfill reruns, none of them the registry's task). The image under audit is
+# sharc_image/sharc2g.ldr (sha256 2eb18f84...a5b24); its tree is the pinned firmware checkout plus that file.
+[[slate]]
+registry = "T-FW-E"
+task_id = 12
+kind = "image"
+
+# Tasks 7 (FW-A), 8 (FW-B), 9 (FW-C) and 10 (FW-D, original run) have no registry: they ran before slate
+# template v1 and only their rendered slate text survives, with no claim_key or span_shas. They are not
+# listed here until a registry exists; nothing is derived for them.

@@ -1,6 +1,6 @@
 # Slate registry name (file stem without -registry) -> split group of the ARTEX task it fed.
-# T-FW-D is the template task 15 (task 10 is the original non-template FW-D run); ingest_map.toml
-# must agree.
+# T-FW-D is the template task 15 (task 10 is the original non-template FW-D run); T-FW-E is task 12 (done;
+# task 11 is its failed first run, tasks 16/17 the G1+G4 backfill reruns). ingest_map.toml must agree.
 schema = "artex-distill/slate-task-map/v1"
 
 [registries]

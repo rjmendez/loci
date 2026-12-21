@@ -35,7 +35,7 @@ from pathlib import Path
 from typing import Mapping
 
 from . import gate as G
-from .anchors import parse_goal_anchor, repo_file, verify_anchor
+from .anchors import parse_goal_anchor, repo_file, subsystem_of, verify_anchor
 from .errors import ArtexDistillError
 from .extract_loci import JsonlSource
 from .rows_common import dumps
@@ -386,7 +386,7 @@ def _slate(entry: SlateEntry, exploration: int, rows: list[Mapping], nodes: list
             reasons.append("image_not_reproduced")
         stamped = dict(base, gid=row.get("gid"), claim_key=row.get("claim_key"), anchor=anchor,
                        claim=row.get("question"), span_shas=spans, repo=row.get("repo"),
-                       subsystem=anchor.split("/", 1)[0] if anchor else None)
+                       subsystem=subsystem_of(anchor_file(tree, anchor)) if anchor else None)
         stamped["span_fail"] = span_fail
         res.records.append(dict(stamped, fact_ids=level, recall_fact_ids=recall, over_linked=bool(over),
                                 verdict_kind=kind, verdict=ev.summaries(level) if kind == "stamped" else "",

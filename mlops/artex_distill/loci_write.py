@@ -50,16 +50,66 @@ class LociClient(Protocol):
 
 # ------------------------------------------------------------------ HTTP client
 
+class LociImportError(ArtexDistillError):
+    """The MCP client SDK cannot be imported (or has neither known transport name).
+
+    Deliberately NOT a :class:`LociError`: a LociError means "Loci did not answer" and the CLI turns it into
+    ``loci_unreachable``. A broken SDK install is a different fault and must stop the run loudly.
+    """
+
+
+def _load_transport():
+    """(ClientSession, open_streams(url, headers, timeout_s)) for the installed mcp SDK.
+
+    mcp 2.x renamed ``streamablehttp_client`` to ``streamable_http_client`` and replaced its ``headers`` /
+    ``timeout`` arguments by an ``http_client``; mcp 1.x has both names. The new name is preferred and the
+    old one is the fallback. Any import failure raises :class:`LociImportError`.
+    """
+    try:
+        from mcp import ClientSession
+    except ImportError as e:
+        raise LociImportError(f"mcp SDK not importable: ClientSession ({type(e).__name__})") from None
+    try:
+        import mcp.client.streamable_http as sh
+    except ImportError as e:
+        raise LociImportError(f"mcp SDK not importable: mcp.client.streamable_http ({type(e).__name__})") from None
+    new = getattr(sh, "streamable_http_client", None)
+    if new is not None:
+        try:
+            import httpx2 as httpx              # mcp 2.x
+        except ImportError:
+            try:
+                import httpx                    # mcp 1.x
+            except ImportError as e:
+                raise LociImportError(f"mcp SDK not importable: httpx ({type(e).__name__})") from None
+
+        @asynccontextmanager
+        async def open_new(url, headers, timeout_s):
+            async with httpx.AsyncClient(headers=headers or None,
+                                         timeout=httpx.Timeout(timeout_s, read=timeout_s)) as client:
+                async with new(url, http_client=client) as streams:
+                    yield streams
+        return ClientSession, open_new
+    old = getattr(sh, "streamablehttp_client", None)
+    if old is None:
+        raise LociImportError("mcp SDK has neither streamable_http_client nor streamablehttp_client")
+
+    @asynccontextmanager
+    async def open_old(url, headers, timeout_s):
+        import warnings
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", DeprecationWarning)
+            cm = old(url, headers=headers or None, timeout=timeout_s, sse_read_timeout=timeout_s)
+        async with cm as streams:
+            yield streams
+    return ClientSession, open_old
+
+
 @asynccontextmanager
 async def http_session(url: str, headers: dict, timeout_s: float):
-    import warnings
-    from mcp import ClientSession
-    from mcp.client.streamable_http import streamablehttp_client
-    with warnings.catch_warnings():
-        warnings.simplefilter("ignore", DeprecationWarning)
-        cm = streamablehttp_client(url, headers=headers or None, timeout=timeout_s, sse_read_timeout=timeout_s)
-    async with cm as (read, write, _):
-        async with ClientSession(read, write) as s:
+    client_session, open_streams = _load_transport()
+    async with open_streams(url, headers, timeout_s) as (read, write, *_):
+        async with client_session(read, write) as s:
             await s.initialize()
             yield s
 
@@ -94,6 +144,8 @@ class McpHttpClient:
                 return await s.call_tool(tool, args)
         try:
             res = asyncio.run(asyncio.wait_for(go(), self.timeout_s))
+        except LociImportError:
+            raise
         except Exception as e:  # noqa: BLE001 -- the message can quote the URL or headers: class only
             raise LociError(f"loci {tool}: {_leaf(e)}") from None
         if getattr(res, "isError", False):
@@ -228,13 +280,30 @@ def read_ledger(path: Path) -> list[dict]:
 
 
 def pending_supersedes(ledger: list[dict], folded: Folded) -> list[tuple[str, str]]:
-    """(old, new) pairs the ledger stored but whose resolve never landed."""
+    """(old, new) pairs whose resolve never landed.
+
+    Two sources: the ledger (a store whose ledger line was written), and Loci itself (a live ingest-v3
+    finding whose ``derived_from`` names a still-live ingest-v3 finding of the same goal slot with another
+    key). The second closes the window where the process died between the store and the ledger append.
+    """
     out = []
     for e in ledger:
         old, new = e.get("superseded_id"), e.get("finding_id")
         if old and new and str(new) in folded.findings and folded.is_open(str(old)) \
                 and (str(old), str(new)) not in out:
             out.append((str(old), str(new)))
+    for new_f in sorted(folded.live(), key=lambda f: str(f.get("ts") or "")):
+        nm = _meta(new_f)
+        if TAG not in (new_f.get("tags") or []) or not nm.get("ingest_key"):
+            continue
+        for old in new_f.get("derived_from") or []:
+            of = folded.findings.get(str(old))
+            if of is None or not folded.is_open(str(old)) or TAG not in (of.get("tags") or []):
+                continue
+            om = _meta(of)
+            if slot(om) == slot(nm) and om.get("ingest_key") != nm["ingest_key"] \
+                    and (str(old), str(new_f["id"])) not in out:
+                out.append((str(old), str(new_f["id"])))
     return out
 
 
