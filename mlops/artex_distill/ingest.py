@@ -49,6 +49,7 @@ KEY_SCHEMA = "artex-ingest/v3"
 TABLES = ("tasks", "ingest_nodes", "activity_links")
 KINDS = ("text", "image")
 VERDICT_KINDS = ("stamped", "recall_ambiguous", "evidence_unlinked", "recall_unreproduced", "divergence")
+INCONCLUSIVE = "inconclusive"      # a goal ending that is neither met nor not met
 JOINS = ("unique", "ambiguous", "none")
 VERDICT_CHARS = 400
 
@@ -391,6 +392,7 @@ class SlateResult:
         reasons = Counter(x for r in self.records for x in r["ineligible_reasons"])
         return {"task": self.entry.task_id, "exploration": self.exploration, "kind": self.entry.kind,
                 "goals": self.goals["total"], "met": self.goals["met"], "open": self.goals["open"],
+                "inconclusive": self.goals["inconclusive"],
                 "join": {j: self.join[j] for j in JOINS}, "join_via": dict(sorted(self.join_via.items())),
                 "records": len(self.records), "eligible": elig,
                 "ineligible_reasons": dict(sorted(reasons.items())),
@@ -429,8 +431,10 @@ def _slate(entry: SlateEntry, exploration: int, rows: list[Mapping], nodes: list
     goals = sorted((n for n in nodes if n.get("kind") == "goal" and _int(n.get("exploration_id")) == exploration),
                    key=lambda n: _int(n["id"]))
     res.goals.update(total=len(goals), met=sum(n.get("state") == "met" for n in goals),
-                     open=sum(n.get("state") == "open" for n in goals))
-    live = [n for n in goals if n.get("state") in ("met", "open")]
+                     open=sum(n.get("state") == "open" for n in goals),
+                     inconclusive=sum(n.get("state") == INCONCLUSIVE for n in goals))
+    # an inconclusive goal still claims its row, so another goal with the same question stays ambiguous
+    live = [n for n in goals if n.get("state") in ("met", "open", INCONCLUSIVE)]
     joins = join_goals(live, rows, mapped)
     ev = Evidence(exploration, nodes, links, [_int(n["id"]) for n in goals])
     repos = {r.get("repo") for r in rows}

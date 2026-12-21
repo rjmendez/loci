@@ -15,6 +15,11 @@ always pooled (sum of bad / sum of of), never averaged.
   tokens_per_proven_goal   input + output tokens from llm_usage / goals met with a strong proof
   guard_denied             tool calls the guard denied / tool results
 
+A goal that ended ``inconclusive`` is neither met nor not met: it is in no ratio above and has its own count,
+``goals_inconclusive`` (a row carries it only when it is not 0, so the rows of older tasks are unchanged). Its tokens
+still count in tokens_per_proven_goal: they were spent and proved nothing.
+``rewrites``: what became of the narrow goals written for a goal that was not ready (rewrites.py). Counts only.
+
 A task counts for a measure unless both numbers are 0: tokens spent with no goal proven are the worst case,
 not a missing one.
 
@@ -85,8 +90,9 @@ from typing import Callable, Mapping, Sequence
 from .config import CONFIG_DIR, _load
 from .errors import ArtexDistillError
 from .extract_artex import fetch, psql_argv
-from .ingest import _int
+from .ingest import INCONCLUSIVE, _int
 from .loci_write import LociClient, LociError, _meta, fold
+from .rewrites import Links, Rewrite, load as load_rewrites
 
 INVESTIGATION = "artex-purple-team-2026-12"
 SOURCE = "artex-scorecard-v1"
@@ -310,6 +316,35 @@ def task_kind(task: Mapping) -> str:
                      "coverage" if task.get("coverage_enabled") is True else "plain"])
 
 
+def proven_goals(tables: Mapping[str, list[Mapping]]) -> set[int]:
+    """Goals with a proving fact of outcome verified or negative, met or not."""
+    nodes = {_int(n["id"]): n for n in tables["scorecard_nodes"]}
+    return {_int(e["dst_id"]) for e in tables["exploration_edges"]
+            if e["rel"] == "proves" and nodes.get(_int(e["dst_id"]), {}).get("kind") == "goal"
+            and nodes.get(_int(e["src_id"]), {}).get("kind") == "fact"
+            and nodes[_int(e["src_id"])].get("outcome") in STRONG}
+
+
+def rewritten(tables: Mapping[str, list[Mapping]], rewrites: Sequence[Rewrite]) -> dict:
+    """What became of the narrow goals: per rewrite its best result so far, and the originals whose every rewrite is
+    proven. Counts only."""
+    links, strong = Links(list(rewrites)), proven_goals(tables)
+    rank = ("not_asked", "not_met", "inconclusive", "weak_proof", "proven")
+    best = {r.claim_key: "not_asked" for r in rewrites}
+    for n in tables["scorecard_nodes"]:
+        row = links.of(_int(n["id"]), n.get("title")) if n["kind"] == "goal" else None
+        if row:
+            got = {"met": "proven" if _int(n["id"]) in strong else "weak_proof",
+                   INCONCLUSIVE: "inconclusive"}.get(n["state"], "not_met")
+            best[row.claim_key] = max(best[row.claim_key], got, key=rank.index)
+    parts: dict[int, list] = {}
+    for r in rewrites:
+        parts.setdefault(r.original, []).append(best[r.claim_key])
+    c = Counter(best.values())
+    return {"rewrites": len(best), **{k: c[k] for k in rank}, "originals": len(parts),
+            "originals_proven": sum(set(p) == {"proven"} for p in parts.values())}
+
+
 def compute(tables: Mapping[str, list[Mapping]], cfg: Mapping, starts: Sequence[tuple[float, str | None]],
             log_since: float | None) -> tuple[list[dict], Counter]:
     """(one row per finished task, how many tasks are in each state). Counts only, no ARTEX text."""
@@ -318,12 +353,10 @@ def compute(tables: Mapping[str, list[Mapping]], cfg: Mapping, starts: Sequence[
         nodes.setdefault(_int(n["exploration_id"]), []).append(n)
     kind_of = {_int(n["id"]): n["kind"] for n in tables["scorecard_nodes"]}
     outcome = {_int(n["id"]): n.get("outcome") for n in tables["scorecard_nodes"] if n["kind"] == "fact"}
-    proven, yielded = set(), set()
+    proven, yielded = proven_goals(tables), set()
     for e in tables["exploration_edges"]:
         s, d = _int(e["src_id"]), _int(e["dst_id"])
-        if e["rel"] == "proves" and kind_of.get(d) == "goal" and outcome.get(s) in STRONG:
-            proven.add(d)
-        elif e["rel"] == "yields" and kind_of.get(s) == "intent" and d in outcome:
+        if e["rel"] == "yields" and kind_of.get(s) == "intent" and d in outcome:
             yielded.add(s)
     tools: dict[int, list[Mapping]] = {}
     for r in tables["scorecard_tools"]:
@@ -350,6 +383,7 @@ def compute(tables: Mapping[str, list[Mapping]], cfg: Mapping, starts: Sequence[
         intents = [n for n in mine if n["kind"] == "intent"]
         facts = [n for n in mine if n["kind"] == "fact"]
         met = {_int(g["id"]) for g in goals if g["state"] == "met"}
+        undecided = sum(g["state"] == INCONCLUSIVE for g in goals)
         by_tool: dict[str, list[int]] = {}
         refused: dict[str, Counter] = {tool: Counter() for tool in REFUSING}
         for r in tools.get(_int(t["exploration_id"]), []):
@@ -361,7 +395,7 @@ def compute(tables: Mapping[str, list[Mapping]], cfg: Mapping, starts: Sequence[
                 refused[tool][refusal_class(r.get("refusal"))] += r["n"]
         calls = sum(n for _, n in by_tool.values())
         m = {"tasks_dead": [int(t["status"] == "failed" or not goals), 1],
-             "goals_not_met": [len(goals) - len(met), len(goals)],
+             "goals_not_met": [len(goals) - len(met) - undecided, len(goals) - undecided],
              "goals_weak_proof": [len(met - proven), len(met)],
              "facts_unrecorded": [sum(f.get("provenance") != "recorded_activity" for f in facts), len(facts)],
              "intents_repeat": [len(repeats(intents, {_int(g["id"]) for g in goals}, yielded)), len(intents)],
@@ -377,6 +411,7 @@ def compute(tables: Mapping[str, list[Mapping]], cfg: Mapping, starts: Sequence[
                      "kind": task_kind(t),
                      "build_state": build_state, "build": image,
                      "restarts": sum(begin < s <= end for s, _ in starts), "m": m,
+                     **({"goals_inconclusive": undecided} if undecided else {}),
                      "tools": dict(sorted(by_tool.items())),
                      "refused": {tool: dict(sorted(c.items())) for tool, c in refused.items() if c}})
     return rows, states
@@ -397,6 +432,7 @@ def _good_row(h: Mapping) -> bool:
     return (type(h.get("task")) is int and type(h.get("created")) is int and isinstance(h.get("status"), str) and _is_number(h.get("finished"))
             and isinstance(h.get("kind"), str) and h.get("build_state") in ("attributed", "mixed", "unattributed")
             and isinstance(h.get("build"), str) == (h["build_state"] == "attributed")
+            and type(h.get("goals_inconclusive", 1)) is int and h.get("goals_inconclusive", 1) > 0
             and isinstance(m, dict) and set(m) == set(MEASURES) and all(map(_is_pair, m.values()))
             and isinstance(tools, dict) and all(map(_is_pair, tools.values()))
             and isinstance(refused, dict) and set(refused) <= set(REFUSING)
@@ -453,7 +489,7 @@ def _key(row: Mapping) -> tuple:
 
 def _empty(row: Mapping) -> bool:
     """A failed task without activity: no count at all."""
-    return row["status"] == "failed" and not any(any(p) for m, p in row["m"].items() if m != "tasks_dead")
+    return row["status"] == "failed" and "goals_inconclusive" not in row and not any(any(p) for m, p in row["m"].items() if m != "tasks_dead")
 
 
 def merge(rows: Sequence[dict], tasks: Sequence[Mapping], history: Sequence[dict]) -> tuple[list[dict], list[dict]]:
@@ -522,7 +558,7 @@ def _ratio(bad: int, of: int) -> float:
 
 
 def aggregate(rows: Sequence[Mapping]) -> dict:
-    out = {"tasks": len(rows), "measures": {}}
+    out = {"tasks": len(rows), "goals_inconclusive": sum(r.get("goals_inconclusive", 0) for r in rows), "measures": {}}
     for m in MEASURES:
         bad, of, v = pooled([samples(r, m) for r in rows])
         out["measures"][m] = {"bad": bad, "of": of, "value": v}
@@ -882,6 +918,7 @@ def run(a: argparse.Namespace, runner: Callable, make_client: Callable[[], LociC
     rows, states = compute(tables, cfg, starts, since)
     pool, fresh = merge(rows, tables["scorecard_tasks"], history)
     looks = compare(pool, cfg, _order(starts), records)
+    rewrites, bad_rewrites = load_rewrites(Path(a.data_dir) / "inputs" / "rewrites")
     new_looks = [{k: v for k, v in c.items() if k not in ("state", "recorded")}
                  for c in looks if c["state"] == "judged" and not c["recorded"]]
     here = {"schema": SCHEMA, "at": round(panel[0], 3), "image": panel[1], "worker": worker} if panel else None
@@ -894,6 +931,7 @@ def run(a: argparse.Namespace, runner: Callable, make_client: Callable[[], LociC
                       "panel_now": names.get(panel[1], panel[1]) if panel else None, "worker_now": worker,
                       "workers_seen": {b: sorted(w) for b, w in sorted(workers.items())}},
            **report(pool, cfg, starts, names, looks, changes),
+           "rewrites": dict(rewritten(tables, rewrites), bad_lines=bad_rewrites),
            "history": {"rows": len(history), "append": len(fresh)},
            "verdicts": {"rows": len(records), "append": len(new_looks)}}
     for w in warnings:

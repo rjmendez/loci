@@ -292,6 +292,7 @@ def test_default_steps_are_real_subcommands(monkeypatch):
     assert [name for name, _ in got] == ["run_recall", "run_ingest", "run_coverage_export", "scorecard", "next-slate"]
     assert [name for name, _, _ in steps] == ["recall", "ingest", "coverage-export", "scorecard", "next-slate"]
     recall, ingest, export, card, slate = (a for _, a in got)
+    assert str(recall.rewrites).replace("\\", "/") == "D:/x/inputs/rewrites"
     assert (recall.write, recall.limit, ingest.write, card.write) == (True, 7, True, True)
     assert [str(a.data_dir).replace("\\", "/") for a in (ingest, export, card, slate)] == ["D:/x"] * 4
     assert (S.ROOT / "mlops" / "artex_distill" / "scheduled.py").is_file()

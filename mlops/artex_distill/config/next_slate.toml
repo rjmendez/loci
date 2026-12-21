@@ -54,6 +54,9 @@ needs = "the audited tree staged where the worker can read it"
 #   lanes = ["juice-shop"]
 #   at = 2026-12-22T09:00:00Z
 #   what = "egress proxy forwards to 172.17.0.2:3000; curl returned 200"
+# A goal ARTEX ended inconclusive is held the same way, by the reason class it carries: data_absent, tooling_gap,
+# policy_blocked, resource_exhausted, or inconclusive_unstated when it carries none this code knows. held.jsonl says
+# in fix_first what has to change; a [[change]] of that class, newer than the ending, releases it.
 
 # A person's verdict on two goals the text comparison cannot settle (ARTEX goal node ids), usually from
 # check.jsonl or pairs.jsonl: same = true drops the goal the other one answers, false keeps both.

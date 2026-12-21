@@ -41,7 +41,8 @@ Steps = Sequence[tuple[str, list[str], int]]
 
 def default_steps(data_dir: str, limit: int) -> Steps:
     base = [sys.executable, "-m", "mlops.artex_distill"]
-    return (("recall", [*base, "recall", "--write", "--limit", str(limit)], 1500),
+    return (("recall", [*base, "recall", "--write", "--limit", str(limit),
+                        "--rewrites", f"{data_dir}/inputs/rewrites"], 1500),
             ("ingest", [*base, "ingest", "--data-dir", data_dir, "--write"], 480),
             ("coverage-export", [*base, "coverage-export", "--data-dir", data_dir], 120),
             ("scorecard", [*base, "scorecard", "--data-dir", data_dir, "--write"], 600),

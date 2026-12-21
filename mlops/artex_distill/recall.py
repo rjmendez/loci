@@ -7,6 +7,7 @@ no span_shas and no pre_close_eligible. Zero LLM.
   * goal, met   -> inferred. Proof = the facts on its ``proves`` edges (an exact join, no text match).
                    ``weak_proof`` when no proving fact has outcome verified or negative: ARTEX called the
                    goal met on a fact that itself says incomplete, blocked or nothing.
+  * goal, inconclusive -> gap, tagged ``inconclusive`` with its reason and what must change first. Neither met nor not met.
   * goal, other -> gap.
   * fact        -> inferred. Facts ARTEX tied to a recorded tool output are tier warm (indexed); the rest
                    are tier cold (searchable by investigation, kept out of semantic recall).
@@ -30,8 +31,9 @@ from collections import Counter
 from typing import Iterable, Mapping
 
 from .errors import ArtexDistillError
-from .ingest import _int, serves
+from .ingest import INCONCLUSIVE, _int, serves
 from .loci_write import LociClient, LociError, _meta, fold
+from .rewrites import Links
 from .rows_common import dumps
 
 INVESTIGATION = "artex-results"
@@ -43,6 +45,8 @@ TABLES = ("recall_nodes", "exploration_edges", "recall_tasks")
 DISMISSED_NOTE = "artex-dismissed"
 REVERTED_NOTE = "artex-reverted"
 STRONG = ("verified", "negative")
+ENDINGS = ("data_absent", "tooling_gap", "policy_blocked", "resource_exhausted")      # ARTEX's reason classes
+ENDING_UNSTATED = "inconclusive_unstated"       # no reason, or one this code does not know
 TEXT_CHARS = 1800
 MAX_CONSECUTIVE_FAILURES = 5
 
@@ -79,6 +83,15 @@ def _one_line(s: str) -> str:
     return " ".join(s.split())
 
 
+def ending(node: Mapping) -> dict | None:
+    """{reason, needs, epoch} of a goal that ended inconclusive, else None. ``epoch`` is None when ARTEX gives no time."""
+    if node.get("kind") != "goal" or node.get("state") != INCONCLUSIVE:
+        return None
+    said = str(node.get("ending_reason") or "").strip().lower()
+    return {"reason": said if said in ENDINGS else ENDING_UNSTATED, "needs": _one_line(str(node.get("ending_needs") or "")),
+            "epoch": _int(node.get("ended_epoch"))}
+
+
 def slot(m: Mapping) -> tuple:
     return (m.get("artex_task"), m.get("kind"), m.get("node"), m.get("created_epoch"))
 
@@ -108,8 +121,9 @@ def _record(task: Mapping, kind: str, node: int, epoch, finding_type: str, confi
             "metadata": dict(meta, ingest_key=key), "redactions": dict(hits)}
 
 
-def compute(tables: Mapping[str, list[Mapping]]) -> list[dict]:
-    """Records in task then node order. Raises when a node belongs to no task."""
+def compute(tables: Mapping[str, list[Mapping]], links: Links | None = None) -> list[dict]:
+    """Records in task then node order. Raises when a node belongs to no task. ``links``: a goal that is a rewrite
+    names the goal it came from (``rewrite_of``)."""
     tasks = {_int(t["exploration_id"]): t for t in tables["recall_tasks"] if t.get("exploration_id") is not None}
     nodes = {_int(n["id"]): n for n in tables["recall_nodes"]}
     orphans = sorted({_int(n["exploration_id"]) for n in nodes.values()} - set(tasks))
@@ -145,6 +159,8 @@ def compute(tables: Mapping[str, list[Mapping]]) -> list[dict]:
         if kind == "intent":
             st[f"intents_{n['state']}"] += 1
         elif kind == "goal":
+            row = links.of(i, n.get("title")) if links else None
+            came = {"rewrite_of": row.original} if row else {}
             if n["state"] == "met":
                 facts = [nodes[f] for f in sorted(set(proofs.get(i, [])) - dismissed)]
                 weak = not any(f.get("outcome") in STRONG for f in facts)
@@ -155,13 +171,20 @@ def compute(tables: Mapping[str, list[Mapping]]) -> list[dict]:
                 out.append(_record(task, kind, i, n["created_epoch"], "inferred", "low" if weak else "medium", "warm",
                                    f"{head} met{' WEAK PROOF' if weak else ''}] {n.get('title') or ''} => {proof}",
                                    {"state": "met", "weak_proof": weak, "question": n.get("title") or "",
-                                    "proof_facts": [_int(f["id"]) for f in facts]},
+                                    "proof_facts": [_int(f["id"]) for f in facts], **came},
                                    ["weak-proof"] if weak else []))
+            elif end := ending(n):
+                st["goals_inconclusive"] += 1
+                out.append(_record(task, kind, i, n["created_epoch"], "gap", "medium", "warm",
+                                   f"{head} inconclusive, {end['reason']}] {n.get('title') or ''} => needs: "
+                                   f"{end['needs'] or 'not stated'}",
+                                   {"state": INCONCLUSIVE, "question": n.get("title") or "", "reason": end["reason"],
+                                    "needs": end["needs"], **came}, [INCONCLUSIVE]))
             else:
                 st["goals_not_met"] += 1
                 out.append(_record(task, kind, i, n["created_epoch"], "gap", "medium", "warm",
                                    f"{head} {n['state']}] {n.get('title') or ''}",
-                                   {"state": n["state"], "question": n.get("title") or ""}, ["not-met"]))
+                                   {"state": n["state"], "question": n.get("title") or "", **came}, ["not-met"]))
         elif kind == "fact":
             recorded = n.get("provenance") == "recorded_activity"
             st["facts_recorded" if recorded else "facts_unverified"] += 1

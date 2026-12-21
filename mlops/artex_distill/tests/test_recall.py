@@ -107,6 +107,28 @@ def test_goal_records_follow_the_proves_edges():
     assert (unmet["finding_type"], unmet["text"]) == ("gap", "[ARTEX t7 goal 3 open] is the lane mapped")
 
 
+def test_an_inconclusive_goal_is_neither_met_nor_not_met():
+    tb = tables()
+    tb["recall_nodes"][2].update(state="inconclusive", ending_reason="Tooling_Gap", ending_needs="a decoder\nfor it",
+                                 ended_epoch="1500")
+    recs = R.compute(tb)
+    g = by_node(recs, "goal", 3)
+    assert (g["finding_type"], g["text"], g["tags"][-1]) == (
+        "gap", "[ARTEX t7 goal 3 inconclusive, tooling_gap] is the lane mapped => needs: a decoder for it",
+        "inconclusive")
+    assert {k: g["metadata"][k] for k in ("state", "reason", "needs")} == {
+        "state": "inconclusive", "reason": "tooling_gap", "needs": "a decoder for it"}
+    stats = by_node(recs, "task", 7)["metadata"]["stats"]
+    assert (stats["goals_inconclusive"], stats["goals_met"], "goals_not_met" in stats) == (1, 2, False)
+    # an ARTEX that writes none of the fields, or a class this code does not know
+    for said in (None, "tired"):
+        tb["recall_nodes"][2] = _node(3, "goal", "inconclusive", title="is the lane mapped", ending_reason=said)
+        assert R.ending(tb["recall_nodes"][2]) == {"reason": "inconclusive_unstated", "needs": "", "epoch": None}
+        assert by_node(R.compute(tb), "goal", 3)["text"].endswith(
+            "inconclusive_unstated] is the lane mapped => needs: not stated")
+    assert R.ending(_node(3, "goal", "open", ending_reason="tooling_gap")) is None
+
+
 def test_fact_tier_and_confidence_follow_provenance():
     recs = R.compute(tables())
     got = {i: (by_node(recs, "fact", i)["tier"], by_node(recs, "fact", i)["confidence"]) for i in (6, 7, 8)}
