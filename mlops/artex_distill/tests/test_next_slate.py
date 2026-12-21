@@ -72,6 +72,8 @@ Proving mutations (each run on its own, each turned the test above it red, each 
   test_an_answered_verdict_answers_the_same_question
       verdict on an earlier goal does not answer a later one; check ignores a verdict on an earlier goal;
       answered verdict ignored while the task runs; answered verdict ignored.
+  test_a_rerun_verdict_on_an_earlier_proof_does_not_answer_a_later_goal
+      any verdict on an earlier goal answers a later one.
   test_pairs_of_a_labelled_goal_are_listed
       pairs of a labelled goal not listed.
   test_unlabelled_recorded_proof_goes_to_a_person /
@@ -424,6 +426,17 @@ def test_an_answered_verdict_answers_the_same_question(tmp_path):
     ax.tasks[2]["settled"] = False                                # a verdict holds while the task still runs
     got = state(verdict(20, "answered") + pair(10, 20, True))
     assert (got[20], got[10], got[21]) == (("answered", 20), ("answered", 20), ("running", 21))
+
+
+def test_a_rerun_verdict_on_an_earlier_proof_does_not_answer_a_later_goal(tmp_path):
+    ax = Artex().proven(10, 1, "Is it on?").goal(20, 2, "Is it on?")
+
+    def later(extra):
+        it = decided(ax, policy(tmp_path, extra))[0][20]
+        return it.disposition, it.by
+    assert later("") == ("run", None)
+    assert later(verdict(10, "rerun")) == ("run", None)           # the person distrusts the proof
+    assert later(verdict(10, "answered")) == ("answered", 10)
 
 
 def test_a_verdict_without_effect_is_reported(tmp_path):

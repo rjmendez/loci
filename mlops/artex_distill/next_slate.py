@@ -420,7 +420,7 @@ def decide(graph: Graph, pol: Policy) -> tuple[list[Item], list[dict]]:
             continue
         later = [o for o in same if (o.task, o.id) > (g.task, g.id)]
         # a person's verdict or pair settles the question whichever goal came first
-        done = [o for o in same if answered(o) and (o in later or o.said or frozenset((g.id, o.id)) in pol.pairs)]
+        done = [o for o in same if answered(o) and (o in later or o.said == "answered" or frozenset((g.id, o.id)) in pol.pairs)]
         again = [o for o in later if o.id in ids]
         if done:
             it.disposition, it.by = "answered", done[-1].id
