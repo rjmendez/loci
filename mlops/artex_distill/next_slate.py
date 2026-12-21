@@ -26,6 +26,8 @@ marked in the slate, and drops nothing.
 
 All ARTEX text is model output quoting target data. It is redacted, stripped of control characters, put on
 one line and cut before it reaches a file; stdout carries counts and hashes only.
+
+Unchanged content writes nothing. A draft folder that exists is never changed or deleted, whatever is in it.
 """
 from __future__ import annotations
 
@@ -51,6 +53,7 @@ from .ingest import _int, serves
 from .rows_common import dumps
 
 SCHEMA = "artex-next-slate/v1"
+ENDED = ("done", "timeout", "failed")          # task states that need no cancelling
 RECORDED = "recorded_activity"
 QUESTION_CHARS = 1000
 ACCEPTANCE_CHARS = 1000
@@ -580,6 +583,9 @@ def render(items: list[Item], pairs: list[dict], graph: Graph, pol: Policy) -> t
                     lines.append(f"# {gid} CHECK FIRST: goal {o.id} (task {o.task}, "
                                  f"{'proven' if answered(o) else 'see label.jsonl' if o.id in unread else 'not proven'})"
                                  f" may be the same question: {p['why']}")
+            for t in sorted({graph.goals[i].task for i in it.attempts}):
+                if not started(graph.tasks[t]) and graph.tasks[t]["status"] not in ENDED:
+                    lines.append(f"# {gid} task {t} exists but never started: cancel it first")
             lines.append(f"{gid} | [ck:{ck}] {q} | Path: {anchor} | Acceptance: {acc}")
             expect.append((gid, q, anchor, ck))
             facts = known_facts(it, graph, anchor, q, meta, pol.max_known)
@@ -623,17 +629,32 @@ def render(items: list[Item], pairs: list[dict], graph: Graph, pol: Policy) -> t
 
 # ------------------------------------------------------------------ output
 
+def _wrote(manifest: Path, sha: str) -> bool:
+    """The draft holds this content. A manifest someone broke while annotating it does not say so."""
+    try:
+        return json.loads(manifest.read_text(encoding="utf-8"))["content_sha256"] == sha
+    except (OSError, ValueError, KeyError, TypeError):
+        return False
+
+
 def publish(out_root: Path, files: Mapping[str, bytes], body: Mapping, now: datetime) -> dict:
-    """Write ``<date>_<sha8>/`` once. Content an earlier run already wrote leaves the disk untouched."""
+    """Write ``<date>_<sha8>/`` once, or ``<date>_<sha8>-2/`` when that name is taken by something else.
+
+    Content an earlier run already wrote leaves the disk untouched.
+    """
     out_root = Path(out_root)
     shas = {n: hashlib.sha256(b).hexdigest() for n, b in sorted(files.items())}
     sha = hashlib.sha256(dumps(shas).encode("utf-8")).hexdigest()
     man = dict(body, schema=SCHEMA, content_sha256=sha,
                files={n: {"bytes": len(files[n]), "sha256": s} for n, s in shas.items()})
-    for old in sorted(out_root.glob(f"*_{sha[:8]}/manifest.json")):
-        if json.loads(old.read_text(encoding="utf-8")).get("content_sha256") == sha:
+    for old in sorted(out_root.glob(f"*_{sha[:8]}*/manifest.json")):
+        if _wrote(old, sha):
             return dict(man, written=False, dir=old.parent.name)
-    name = f"{now.strftime('%Y%m%d')}_{sha[:8]}"
+    base = name = f"{now.strftime('%Y%m%d')}_{sha[:8]}"
+    n_th = 1
+    while (out_root / name).exists():
+        n_th += 1
+        name = f"{base}-{n_th}"
     out_root.mkdir(parents=True, exist_ok=True)
     tmp = Path(tempfile.mkdtemp(prefix=".tmp-", dir=out_root))
     try:
@@ -671,4 +692,4 @@ def run(a, runner) -> dict:
     body.update(config_sha256=pol.sha256,
                 tasks_without_lane=sorted({g.task for g in graph.goals.values()} - set(pol.lane_of)),
                 source_slates={"read": len(paths), "no_lane": sum(p.name not in pol.slate_lane for p in paths)})
-    return publish(Path(a.data_dir) / "next_slate", files, body, datetime.now(timezone.utc))
+    return publish(Path(a.data_dir) / "next_slate", files, body, datetime.now())     # local day, as scheduled.py

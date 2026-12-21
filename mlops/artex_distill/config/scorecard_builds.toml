@@ -78,6 +78,22 @@ at = 2026-12-21T16:58:30Z
 image = "sha256:65b933161e7a"
 evidence = "docker inspect: started 16:58:29.61Z on this image, listening 16:58:30.59Z"
 
+# Three starts around the WSL restart, all on the image checked live afterwards.
+[[start]]
+at = 2026-12-21T18:13:34Z
+image = "sha256:65b933161e7a"
+evidence = "server_logs: listening 18:13:34.94Z; image checked live on 2026-12-21 after the WSL restart"
+
+[[start]]
+at = 2026-12-21T18:16:47Z
+image = "sha256:65b933161e7a"
+evidence = "server_logs: listening 18:16:47.90Z; image checked live on 2026-12-21 after the WSL restart"
+
+[[start]]
+at = 2026-12-21T18:21:00Z
+image = "sha256:65b933161e7a"
+evidence = "server_logs: listening 18:21:00.16Z; image checked live on 2026-12-21 after the WSL restart"
+
 # What a build is expected to move, written down before its look is filled. `expect` is lower or higher (every
 # measure is better when lower). An entry never makes a verdict: the JSON section `loop` sets it beside one.
 [[change]]

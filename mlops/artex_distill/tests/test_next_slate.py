@@ -48,6 +48,14 @@ Proving mutations (each run on its own, each turned the test above it red, each 
       self check not called.
   test_unchanged_content_writes_nothing
       8 digits are enough; always write.
+  test_existing_drafts_are_never_touched
+      trust a broken manifest; reuse a taken name.
+  test_a_leftover_of_a_killed_write_is_ignored
+      delete it.
+  test_a_draft_carries_the_local_date
+      UTC date.
+  test_a_goal_of_a_task_that_never_started_says_so
+      not marked; ended tasks marked; only the newest attempt looked at.
   test_cli_prints_aggregates_and_only_selects
       default slates: every file; default slates: none.
   test_a_listed_pair_says_when_the_other_goal_waits_for_a_label
@@ -954,6 +962,90 @@ def test_unchanged_content_writes_nothing(tmp_path):
     c = S.publish(out, {"x.txt": b"two"}, {"n": 1}, day2)
     assert c["written"] is True and c["dir"].startswith("20261222_")
     assert sorted(p.name for p in out.iterdir()) == sorted([a["dir"], c["dir"]])
+
+
+def _tree(root):
+    return {p.relative_to(root).as_posix(): p.read_bytes() if p.is_file() else None for p in root.rglob("*")}
+
+
+@pytest.mark.parametrize("manifest", [None, "my note, no JSON", "[1]", '{"note": "mine"}'])
+def test_existing_drafts_are_never_touched(tmp_path, manifest):
+    """A draft whose manifest is annotated, broken or gone keeps its folder; the content gets a folder of its own."""
+    out, day = tmp_path / "next_slate", datetime(2026, 12, 21)
+    first = S.publish(out, {"x.txt": b"one"}, {}, day)["dir"]
+    (out / first / "manifest.json").unlink()
+    if manifest is not None:
+        (out / first / "manifest.json").write_text(manifest, encoding="utf-8")
+    for d in range(1, 26):
+        (out / f"202611{d:02d}_0123abcd").mkdir()
+    before = _tree(out)
+    got = S.publish(out, {"x.txt": b"one"}, {}, day)
+    assert (got["written"], got["dir"]) == (True, f"{first}-2")
+    again = S.publish(out, {"x.txt": b"one"}, {}, day)
+    assert (again["written"], again["dir"]) == (False, f"{first}-2")
+    after = _tree(out)
+    assert {k: after[k] for k in before} == before
+    assert sorted(set(after) - set(before)) == [f"{first}-2", f"{first}-2/manifest.json", f"{first}-2/x.txt"]
+
+
+def test_an_annotated_manifest_still_names_its_content(tmp_path):
+    out, day = tmp_path / "next_slate", datetime(2026, 12, 21)
+    man = out / S.publish(out, {"x.txt": b"one"}, {}, day)["dir"] / "manifest.json"
+    man.write_text(json.dumps(dict(json.loads(man.read_text(encoding="utf-8")), note="mine")), encoding="utf-8")
+    before = _tree(out)
+    assert S.publish(out, {"x.txt": b"one"}, {}, datetime(2026, 12, 22))["written"] is False
+    assert _tree(out) == before
+
+
+def test_a_leftover_of_a_killed_write_is_ignored(tmp_path):
+    out = tmp_path / "next_slate"
+    (out / ".tmp-abcd1234").mkdir(parents=True)
+    (out / ".tmp-abcd1234" / "x.txt").write_bytes(b"on")
+    (out / ".tmp-abcd1234" / "manifest.json").write_text("{", encoding="utf-8")
+    before = _tree(out)
+    got = S.publish(out, {"x.txt": b"one"}, {}, datetime(2026, 12, 21))
+    assert got["written"] is True
+    assert {k: v for k, v in _tree(out).items() if k.startswith(".tmp-")} == before
+
+
+def test_a_draft_carries_the_local_date(tmp_path, monkeypatch):
+    class Any(type):
+        def __instancecheck__(cls, x):
+            return isinstance(x, datetime)
+
+    class Clock(datetime, metaclass=Any):
+        @classmethod
+        def now(cls, tz=None):                                  # 23:30 at UTC-6
+            return datetime(2026, 12, 22, 5, 30, tzinfo=tz) if tz else datetime(2026, 12, 21, 23, 30)
+    tb = Artex().goal(10, 1, "Is the zebra crossing lit?").tables()
+
+    def runner(argv, stdin, timeout_s):
+        name = stdin.decode("utf-8").split("\n", 1)[0].removeprefix("-- extract: ")
+        return RunResult(0, "".join(json.dumps(r) + "\n" for r in tb[name]).encode("utf-8"), b"")
+    policy(tmp_path)
+    monkeypatch.setattr(cli, "subprocess_runner", runner)
+    monkeypatch.setattr(S, "datetime", Clock)
+    assert cli.main(["next-slate", "--data-dir", str(tmp_path), "--config", str(tmp_path / "next_slate.toml")]) == 0
+    (draft,) = (tmp_path / "next_slate").iterdir()
+    assert draft.name[:9] == "20261221_"
+
+
+def test_a_goal_of_a_task_that_never_started_says_so(tmp_path):
+    ax = (Artex().goal(10, 1, "Is the lane mapped?", settled=False, status="created")
+          .goal(20, 2, "Is the lane mapped?").goal(21, 2, "Is the fan on?")
+          .goal(30, 3, "Who feeds the dog?", settled=False, status="created"))
+    for t in (1, 3):
+        ax.tasks[t].update(tool_calls=0, llm_calls=0)
+    ax.tasks[2]["status"] = "paused"                            # not over, but it did start
+
+    def marks():
+        return [ln for ln in rendered(ax, policy(tmp_path))[0]["slate_repo.txt"].decode("utf-8").splitlines()
+                if "never started" in ln]
+    # G1 also carries the attempt of task 1; G2 has nothing to cancel
+    assert marks() == ["# G1 task 1 exists but never started: cancel it first",
+                       "# G3 task 3 exists but never started: cancel it first"]
+    ax.tasks[1]["status"], ax.tasks[3]["status"] = "failed", "done"             # over, whatever it did
+    assert marks() == []
 
 
 def test_cli_prints_aggregates_and_only_selects(tmp_path, monkeypatch, capsys):
