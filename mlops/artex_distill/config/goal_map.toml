@@ -1,0 +1,73 @@
+# Hand-verified ARTEX goal node -> slate registry gid join, for `python -m mlops.artex_distill ingest`.
+# ARTEX's decomposer rewrote the goal prose of exploration 12 (task 12, registry T-FW-E), so the registry
+# question comparison joins none of its 11 goals. Each pair below was checked by hand against the goal text
+# in the ARTEX extract (exploration_nodes kind=goal) and the registry row's question and anchor; `why` is
+# the justification. The ingest validates at startup that every node is a goal of the task's exploration
+# and every gid is exactly one registry row. No fuzzy matching: a goal not listed here keeps the prose join.
+schema = "artex-distill/goal-map/v1"
+
+[[goal]]
+registry = "T-FW-E"
+node = 848
+gid = "G0"
+why = "image present with the sha and imported into ghidra-sharc: goal 848 names the image, commit, language id, base and length; G0 asks image present and loadable"
+
+[[goal]]
+registry = "T-FW-E"
+node = 849
+gid = "G1"
+why = "FUN_sw_001c063c fills the ISR table at dm 0x240a58, 192 entries, stride 8, default 0x1c6470: same function, table address and default as G1"
+
+[[goal]]
+registry = "T-FW-E"
+node = 850
+gid = "G2"
+why = "DO/UNTIL loop driving the ISR-table fill (0x001c0645, LCE): G2's anchor 0x001c0642 is that loop"
+
+[[goal]]
+registry = "T-FW-E"
+node = 851
+gid = "G3"
+why = "handler-registration contract of FUN_sw_001c5b46 (store at table_base + index*8): G3's anchor is that function"
+
+[[goal]]
+registry = "T-FW-E"
+node = 852
+gid = "G4"
+why = "non-default handler indices and targets in the ISR table after init: G4 anchor dm:0x240a58-post-init"
+
+[[goal]]
+registry = "T-FW-E"
+node = 853
+gid = "G5"
+why = "LEFTZ=0x88 and LEFTO=0x8c sites and their normalization context: G5 anchor names the same selectors"
+
+[[goal]]
+registry = "T-FW-E"
+node = 854
+gid = "G6"
+why = "FEXT/FDEP sites, operands, pos and len: G6 anchor op:FEXT/FDEP"
+
+[[goal]]
+registry = "T-FW-E"
+node = 855
+gid = "G7"
+why = "EXP=0x80 and EXP(EX)=0x84 sites and consumer usage: G7 anchor names the same selectors"
+
+[[goal]]
+registry = "T-FW-E"
+node = 856
+gid = "G8"
+why = "SHARC core role from the reset entry and main loop (TDM/serial, FIR/FFT, clz/BFP): G8 anchor reset-entry+main-loop"
+
+[[goal]]
+registry = "T-FW-E"
+node = 857
+gid = "G9"
+why = "IRQ-entry path into the B01 dispatcher, indirect jump table_base + index*8: G9 anchor dispatcher:0x240a58[index]"
+
+[[goal]]
+registry = "T-FW-E"
+node = 858
+gid = "G10"
+why = "entries still at 0x1c6470 after init and what code sits at sw:0x1c6470: G10 anchor sw:0x1c6470"

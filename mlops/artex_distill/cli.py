@@ -123,6 +123,8 @@ def run_ingest(a: argparse.Namespace) -> int:
                 "legacy": loci_write.legacy_plan(loci_write.fold(client.export(a.investigation)))})
         return 0
     entries, map_sha = ingest.load_ingest_map(a.map, data_dir)
+    goal_map, goal_map_sha = ingest.load_goal_map(
+        a.goal_map, ingest.slate_registries(Path(a.config_dir) / "slate_task_map.toml"))
     if a.registry:
         unknown = sorted(set(a.registry) - {e.registry for e in entries})
         if unknown:
@@ -142,10 +144,10 @@ def run_ingest(a: argparse.Namespace) -> int:
     for t in ingest.TABLES:
         tables[t], data = fetch(subprocess_runner, psql, a.timeout, t)
         shas[t] = hashlib.sha256(data).hexdigest()
-    results = ingest.compute(entries, regs, tables)
+    results = ingest.compute(entries, regs, tables, goal_map)
     records = [r for res in results for r in res.records]
     out = {"schema": "artex-ingest-run/v1", "mode": "write" if a.write else "dry_run",
-           "investigation": a.investigation, "map_sha256": map_sha, "extract_sha256": shas,
+           "investigation": a.investigation, "map_sha256": map_sha, "goal_map_sha256": goal_map_sha, "extract_sha256": shas,
            "extract_rows": {t: len(v) for t, v in tables.items()},
            "registries": {res.entry.registry: res.aggregates(regs[res.entry.registry]) for res in results}}
     if a.write:
@@ -208,6 +210,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     i.add_argument("--sweep-legacy", action="store_true", help="plan for legacy v1/v2 findings (plan only)")
     i.add_argument("--registry", action="append", default=[])
     i.add_argument("--map", type=Path, default=CONFIG_DIR / "ingest_map.toml")
+    i.add_argument("--goal-map", type=Path, default=CONFIG_DIR / "goal_map.toml",
+                   help="hand-verified ARTEX goal node -> registry gid join (default config/goal_map.toml)")
     i.add_argument("--config-dir", type=Path, default=CONFIG_DIR)
     i.add_argument("--investigation", default=loci_write.INVESTIGATION)
     i.add_argument("--distro", default="Debian")

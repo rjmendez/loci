@@ -12,7 +12,16 @@ Proving mutations (each run, each turned the named test red, each reverted):
   * map_mismatches: always return []                                 -> test_slate_task_map_matches_ingest_map
   * compute: subsystem = anchor.split("/", 1)[0]                     -> test_subsystem_needs_a_directory
   * anchors.subsystem_of: return the whole name when it has no "/"   -> test_subsystem_needs_a_directory
+  * load_goal_map: ``if False and`` on the node-mapped-twice rule     -> test_goal_map_rejects_a_node_mapped_twice
+  * load_goal_map: ``if False and`` on the gid-from-two-nodes rule    -> test_goal_map_rejects_a_gid_from_two_nodes
+  * join_goals: ``cands[node] = (c, via)`` (claimed rows not removed) -> test_unmapped_goal_cannot_join_a_claimed_row
+  * join_goals: ``elif False:`` / validate_goal_map: ``if False and`` on the exploration check
+                                                                      -> test_goal_map_node_must_belong_to_the_task_exploration
+  * validate_goal_map: ``gids[gid] > 1`` for ``!= 1``                 -> test_goal_map_gid_must_match_exactly_one_row
+  * _image_check: no token de-duplication                             -> test_image_check_needs_two_distinct_tokens
 """
+import hashlib
+
 import pytest
 
 from mlops.artex_distill import ingest
@@ -274,3 +283,94 @@ def test_subsystem_needs_a_directory(tmp_path):
     assert [subsystem_of(x) for x in ("zynq/egress/a.c", "top.c", "/abs.c", "", None)] == ["zynq", None, None, None, None]
     assert verify_anchor(sc.tree, "top.c:top_fn").subsystem is None
     assert verify_anchor(sc.tree, "zynq/top2.c:top_fn").subsystem == "zynq"
+
+
+# ------------------------------------------------------------------ goal map
+
+def _gm(tmp_path, *pairs, registry="T-FW-D"):
+    p = tmp_path / "gm.toml"
+    body = 'schema = "artex-distill/goal-map/v1"\n'
+    for node, gid in pairs:
+        body += f'[[goal]]\nregistry = "{registry}"\nnode = {node}\ngid = "{gid}"\nwhy = "checked by hand"\n'
+    p.write_text(body, encoding="utf-8")
+    return p
+
+
+KNOWN = frozenset({"T-FW-D", "T-FW-E"})
+
+
+def test_goal_map_rejects_a_node_mapped_twice(tmp_path):
+    with pytest.raises(ArtexDistillError, match=r"goal 2: node 5 is mapped twice in T-FW-D \(G1 and G2\)"):
+        ingest.load_goal_map(_gm(tmp_path, (5, "G1"), (5, "G2")), KNOWN)
+    # twin: two different nodes for two different gids load, keyed by registry
+    gm, sha = ingest.load_goal_map(_gm(tmp_path, (5, "G1"), (6, "G2")), KNOWN)
+    assert gm == {"T-FW-D": {5: "G1", 6: "G2"}}
+    assert sha == hashlib.sha256((tmp_path / "gm.toml").read_bytes()).hexdigest()
+
+
+def test_goal_map_rejects_a_gid_from_two_nodes(tmp_path):
+    with pytest.raises(ArtexDistillError, match=r"goal 2: gid G1 of T-FW-D is mapped from two nodes \(5 and 6\)"):
+        ingest.load_goal_map(_gm(tmp_path, (5, "G1"), (6, "G1")), KNOWN)
+    # twin: the same gid under another registry is a different row, so it loads
+    p = _gm(tmp_path, (5, "G1"))
+    p.write_text(p.read_text(encoding="utf-8") + '[[goal]]\nregistry = "T-FW-E"\nnode = 6\ngid = "G1"\n'
+                 'why = "other registry"\n', encoding="utf-8")
+    assert ingest.load_goal_map(p, KNOWN)[0] == {"T-FW-D": {5: "G1"}, "T-FW-E": {6: "G1"}}
+
+
+def test_unmapped_goal_cannot_join_a_claimed_row(tmp_path):
+    rows = [X.reg_row("G1", "a1b2c3d4", X.A1, X.QD1, [])]
+    goals = [{"id": 10, "goal_text": "text the decomposer rewrote"},
+             {"id": 11, "goal_text": f"{X.QD1} Path: {X.A1}. Acceptance: cite the lines."}]
+    # node 10 is mapped to G1 and claims the row; node 11's prose also matches G1 but must not join it
+    assert ingest.join_goals(goals, rows, {10: "G1"}) == {10: (0, "unique", "map"), 11: (None, "none", "prose")}
+    # twin: with no map the prose goal joins the row and the rewritten goal joins nothing
+    assert ingest.join_goals(goals, rows) == {10: (None, "none", "prose"), 11: (0, "unique", "prose")}
+
+
+def _goal_map_tables(expl):
+    return [{"id": 7, "exploration_id": expl, "kind": "goal"}]
+
+
+def test_goal_map_node_must_belong_to_the_task_exploration():
+    rows = {"T-FW-D": X.source("T-FW-D", X.d_rows())}
+    with pytest.raises(ArtexDistillError,
+                       match=r"goal map T-FW-D: node 7 belongs to exploration 99, not task exploration 150$"):
+        ingest.validate_goal_map({"T-FW-D": {7: "G1"}}, {"T-FW-D": 150}, rows, _goal_map_tables(99))
+    # twin: the same node in the task's own exploration validates
+    assert ingest.validate_goal_map({"T-FW-D": {7: "G1"}}, {"T-FW-D": 150}, rows, _goal_map_tables(150)) is None
+
+
+def test_goal_map_gid_must_match_exactly_one_row():
+    nodes = _goal_map_tables(150)
+    d = X.d_rows()
+    with pytest.raises(ArtexDistillError, match=r"goal map T-FW-D: gid G9 matches 0 registry rows \(need exactly 1\)$"):
+        ingest.validate_goal_map({"T-FW-D": {7: "G9"}}, {"T-FW-D": 150}, {"T-FW-D": X.source("T-FW-D", d)}, nodes)
+    dup = d + [X.reg_row("G1", "ffffffff", X.A1, X.QD1, [])]
+    with pytest.raises(ArtexDistillError, match=r"goal map T-FW-D: gid G1 matches 2 registry rows \(need exactly 1\)$"):
+        ingest.validate_goal_map({"T-FW-D": {7: "G1"}}, {"T-FW-D": 150}, {"T-FW-D": X.source("T-FW-D", dup)}, nodes)
+    # twin: exactly one row validates
+    assert ingest.validate_goal_map({"T-FW-D": {7: "G1"}}, {"T-FW-D": 150},
+                                    {"T-FW-D": X.source("T-FW-D", d)}, nodes) is None
+
+
+def test_image_check_needs_two_distinct_tokens(tmp_path):
+    # the question names 0x1c6470 twice (default and address): one distinct token, nothing to reproduce
+    q = f"{X.M} does the handler at 0x1c6470 stay the default 0x1c6470"
+
+    def scenario(path, question, summary):
+        sc = X.build(path, image=True)
+        sc.regs["T-FW-E"][0]["question"] = question
+        sc.nodes().extend([X.goal(1201, question, X.AE, expl=120), X.intent(1221, [1201], expl=120),
+                           X.fact(1231, 9201, summary, expl=120)])
+        sc.tables["activity_links"].append(X.link(9201, 1221, expl=120))
+        return sc.compute()
+
+    recs = scenario(tmp_path / "a", q, f"{X.M} the handler at 0x1c6470 is a trap")
+    assert [(r["verdict_kind"], r["pre_close_eligible"], r["ineligible_reasons"]) for r in recs
+            if r["artex_goal"] == 1201] == [("recall_unreproduced", False, ["image_not_reproduced"])]
+    # twin: a question with two distinct tokens is reproduced by a fact quoting both
+    q2 = f"{q} via the table at 0x240a58"
+    recs = scenario(tmp_path / "b", q2, f"{X.M} the handler at 0x1c6470 sits in the table at 0x240a58")
+    r = X.by_goal(recs, 1201)
+    assert (r["verdict_kind"], r["pre_close_eligible"], r["ineligible_reasons"]) == ("stamped", True, [])
