@@ -36,6 +36,7 @@ from pathlib import Path
 from typing import Sequence
 
 from . import coverage_export, ingest, loci_write, recall
+from . import scorecard
 from .config import CONFIG_DIR
 from .errors import ArtexDistillError
 from .export import ExportInputs, run_export
@@ -251,6 +252,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     q.add_argument("--distro", default="Debian")
     q.add_argument("--container", default="artex-postgres-1")
     q.add_argument("--timeout", type=float, default=120.0, help="seconds per extract query")
+    scorecard.add_parser(sub)
     a = ap.parse_args(argv)
     try:
         if a.check:
@@ -262,6 +264,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             return run_ingest(a)
         if a.cmd == "recall":
             return run_recall(a)
+        if a.cmd == "scorecard":
+            return scorecard.run(a, subprocess_runner, make_loci_client)
         if a.cmd == "coverage-export":
             return run_coverage_export(a)
         if a.cmd != "export":

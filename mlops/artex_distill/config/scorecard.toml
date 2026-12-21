@@ -1,0 +1,70 @@
+# Rules for `python -m mlops.artex_distill scorecard`. Every measure is a ratio where lower is better
+# (definitions: scorecard.py). The figures quoted below are the 16 finished tasks of 2026-12-20 and -21.
+schema = "artex-distill/scorecard/v1"
+finished_statuses = ["done", "timeout", "failed"]
+settle_seconds = 900        # LLM calls still in flight landed up to 5 minutes after a task finished
+
+[compare]                   # one build against the one before it, on finished tasks of one kind
+min_tasks = 6               # per build; with 10 measures corrected for, 5 against 5 can never reach alpha
+alpha = 0.05                # chance of calling any measure of one comparison changed when nothing changed
+
+[loci]                      # one open finding per measure over its threshold
+window_tasks = 5            # the value is pooled over this many latest finished tasks
+window_min_tasks = 3
+resolve_after = 3           # resolved as fixed when the windows ending at the last 3 tasks are all at or under
+material_change = 0.2       # an open finding is replaced only when the value moved by 20% of what it says
+
+[measure.goals_not_met]
+threshold = 0.15
+min_samples = 10
+reason = "Runs that ended by themselves left no goal unmet; the five cut by the 4 hour deadline left 18%."
+
+[measure.goals_weak_proof]
+threshold = 0.10
+min_samples = 10
+reason = "A goal met on a fact that says incomplete, blocked or nothing is an open question counted as answered. One in ten allows for a single slip per task."
+
+[measure.facts_unrecorded]
+threshold = 0.50
+min_samples = 30
+reason = "ARTEX refuses an unverified fact as proof, so above one half most recorded facts cannot close a goal and the work is done again."
+
+[measure.intents_repeat]
+threshold = 0.50
+min_samples = 20
+reason = "Above one half ARTEX spends more intents redoing work than doing new work."
+
+[measure.tool_errors]
+threshold = 0.10
+min_samples = 100
+reason = "Without the Read tool, which always failed, 7% of tool calls failed. One in ten means something beyond ordinary failed commands."
+
+[measure.tool_errors_one_tool]      # applied to each tool by itself: tool_errors.<tool>
+threshold = 0.50
+min_samples = 10
+reason = "A tool that fails more often than it works is broken or is being called wrongly every time."
+
+[measure.prove_goal_refused]
+threshold = 0.25
+min_samples = 10
+reason = "Each refusal costs a planner round and usually a repeat intent. The first build was refused 1 time in 19, so one in four is well above what is reachable."
+
+[measure.planning_wait_refused]
+threshold = 0.50
+min_samples = 10
+reason = "Above one half the planner is told it may not wait more often than it may, so it keeps dispatching work it had judged unnecessary."
+
+[measure.llm_failed]
+threshold = 0.10
+min_samples = 100
+reason = "Runs on a healthy model route failed 0 to 6% of calls; tasks 7 to 10, which ran through the LiteLLM outage, failed 33%."
+
+[measure.tokens_per_proven_goal]
+threshold = 5000000
+min_samples = 5
+reason = "All runs together cost 4.1 million tokens per properly proven goal. A quarter more than that is a regression."
+
+[measure.guard_denied]
+threshold = 0.02
+min_samples = 100
+reason = "Read-only audits rarely need a denied command: 0.2 to 0.3% of calls lately. The first build reached 2.4%, partly from the guard matching words in text."
