@@ -41,6 +41,7 @@ from .errors import ArtexDistillError
 from .export import ExportInputs, run_export
 from .extract_artex import fetch, psql_argv, subprocess_runner
 from .extract_loci import read_jsonl_counted
+from .next_slate import add_parser as add_next_slate, run as run_next_slate
 
 make_loci_client = loci_write.McpHttpClient     # tests swap in a recording fake
 
@@ -251,6 +252,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     q.add_argument("--distro", default="Debian")
     q.add_argument("--container", default="artex-postgres-1")
     q.add_argument("--timeout", type=float, default=120.0, help="seconds per extract query")
+    add_next_slate(sub)
     a = ap.parse_args(argv)
     try:
         if a.check:
@@ -262,6 +264,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             return run_ingest(a)
         if a.cmd == "recall":
             return run_recall(a)
+        if a.cmd == "next-slate":
+            return _print(run_next_slate(a, subprocess_runner)) or 0
         if a.cmd == "coverage-export":
             return run_coverage_export(a)
         if a.cmd != "export":
