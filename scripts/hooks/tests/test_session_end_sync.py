@@ -26,6 +26,7 @@ import json
 import os
 import pathlib
 import sqlite3
+import sys
 import urllib.error
 from unittest import mock
 
@@ -1530,10 +1531,21 @@ def test_embeddings_url_falls_back_to_mnemosyne_var():
     assert mod.OLLAMA == "http://h:11434/v1/embeddings"
 
 
-def test_embeddings_url_prefers_ollama_base_url():
-    mod = load_hook({"OLLAMA_BASE_URL": "http://a:1",
-                     "MNEMOSYNE_EMBEDDING_API_URL": "http://b:2/v1"})
-    assert mod.OLLAMA == "http://a:1/v1/embeddings"
+@pytest.mark.parametrize("env,expected", [
+    ({"OLLAMA_BASE_URL": "http://a:1/",
+      "MNEMOSYNE_EMBEDDING_API_URL": "http://b:2/v1/"}, "http://b:2/v1/embeddings"),
+    ({"OLLAMA_BASE_URL": "http://a:1/"}, "http://a:1/v1/embeddings"),
+    ({"OLLAMA_BASE_URL": None,
+      "MNEMOSYNE_EMBEDDING_API_URL": "http://b:2/v1"}, "http://b:2/v1/embeddings"),
+])
+def test_sync_embeds_on_the_server_the_grounding_hook_searches_with(env, expected):
+    """Vectors written here are searched with vectors from pre_llm_grounding.py."""
+    sync = load_hook(env)
+    with mock.patch.object(sys.modules[__name__], "HOOK_PATH",
+                           HOOK_PATH.with_name("pre_llm_grounding.py")):
+        grounding = load_hook(env)
+    assert sync.OLLAMA == expected
+    assert grounding.OLLAMA_URL + "/embeddings" == expected
 
 
 def test_embeddings_url_none_when_neither_set():
