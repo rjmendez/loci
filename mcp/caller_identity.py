@@ -89,6 +89,22 @@ def process_agent_id() -> str:
     return os.environ.get("HERMES_AGENT_ID", "")
 
 
+def caller_id() -> str:
+    """Who is calling: the transport-bound agent id, else this process's ``HERMES_AGENT_ID``, else "unknown"
+    (the same order the audit receipts use)."""
+    return bound_agent_id() or process_agent_id() or "unknown"
+
+
+def caller_binding() -> "tuple[str, bool]":
+    """``(caller_id(), bound)``: *bound* is True only when the id came from :func:`bound_agent_id` (the transport
+    vouched for it, and it is not "unknown").  The process / "unknown" fallback is self-asserted, so it is never
+    bound."""
+    bound_id = bound_agent_id()
+    if bound_id and bound_id != "unknown":     # A2A binds "unknown" for a token it cannot name: not an identity
+        return bound_id, True
+    return process_agent_id() or "unknown", False
+
+
 def load_agent_tokens(environ: Optional[dict] = None) -> dict[str, str]:
     """Return ``{token: agent_id}`` from ``LOCI_MCP_AGENT_TOKENS[_FILE]``.
 
@@ -104,7 +120,7 @@ def load_agent_tokens(environ: Optional[dict] = None) -> dict[str, str]:
     raw = str(env.get("LOCI_MCP_AGENT_TOKENS", "") or "").strip()
     sources = []
     if raw_file:
-        with open(os.path.expanduser(raw_file)) as fh:
+        with open(os.path.expanduser(raw_file), encoding="utf-8") as fh:
             sources.append(fh.read())
     if raw:
         sources.append(raw)

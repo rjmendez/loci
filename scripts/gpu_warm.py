@@ -55,7 +55,7 @@ _OLLAMA = os.environ.get("OLLAMA_BASE_URL") or os.environ.get("OLLAMA_URL") or "
 
 
 def _resolve_gen_model() -> str:
-    """WARM_GEN_MODEL env -> backends.ollama_gen_model() -> the qwen2.5:3b default.
+    """WARM_GEN_MODEL env -> backends.ollama_gen_tag() -> the qwen2.5:3b default.
 
     Same resolution chain mcp/memcheck/llm.py._llm_model() already uses, so the
     model this script pins resident can't silently diverge from the model
@@ -67,7 +67,7 @@ def _resolve_gen_model() -> str:
     try:
         sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), os.pardir, "mcp"))
         import backends
-        m = backends.ollama_gen_model()
+        m = backends.ollama_gen_tag()
         if m:
             return m
     except Exception:

@@ -15,13 +15,161 @@ from __future__ import annotations
 import fcntl
 import json
 import logging
+import math
 import os
 import re
 import tempfile
+import threading
 import time
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import Tuple
+
+# orjson is 3-5x faster than stdlib json for JSONL hot paths.  Fall back to
+# stdlib transparently so the module works without the optional dependency.
+
+# Characters that Python's str.splitlines() treats as line endings but that
+# neither orjson nor json.dumps(ensure_ascii=False) escapes automatically:
+#   U+0085 NEXT LINE (C1 control code)
+#   U+2028 LINE SEPARATOR
+#   U+2029 PARAGRAPH SEPARATOR
+# Leaving these literal in a JSONL record corrupts the file: splitlines()
+# splits the line, and subsequent readers parse the tail as a separate (broken)
+# JSON object.  Escape them in both serialisation paths.
+_SPLITLINES_ESCAPES = {
+    "\x85":   "\\u0085",
+    "\u2028": "\\u2028",
+    "\u2029": "\\u2029",
+}
+
+
+def _escape_splitlines(s: str) -> str:
+    for ch, esc in _SPLITLINES_ESCAPES.items():
+        s = s.replace(ch, esc)
+    return s
+
+
+# Stdlib fallback with orjson's accept/reject set: json.loads accepts NaN,
+# Infinity, -Infinity, floats or integer literals past DBL_MAX, and lone
+# surrogates; orjson rejects them all. Without this a row was a record on an
+# install without orjson (CI, which installs `.[test]` and not the `perf`
+# extra) and corrupt on one with it. scripts/hooks/session_end_sync.py carries
+# the same parser (it runs standalone); mcp/tests/test_wiring_obligation_parity.py
+# pins the two together.
+_SURROGATE = re.compile("[\ud800-\udfff]")
+_ESCAPED_SURROGATE = re.compile(r"\\u[dD][89a-fA-F]")
+_SAFE_INT_DIGITS = 308  # every integer of up to 308 digits is below DBL_MAX
+
+
+def _reject_constant(name):
+    raise ValueError(f"non-finite number {name}")
+
+
+def _finite_float(text):
+    value = float(text)
+    if math.isinf(value):
+        raise ValueError(f"non-finite number {text}")
+    return value
+
+
+def _finite_int(text):
+    value = int(text)
+    if len(text) > _SAFE_INT_DIGITS:
+        try:
+            float(value)
+        except OverflowError:
+            raise ValueError(f"non-finite number {text[:20]}...") from None
+    return value
+
+
+def _may_hold_surrogate(text: str) -> bool:
+    if _ESCAPED_SURROGATE.search(text):
+        return True
+    if text.isascii():
+        return False
+    try:
+        text.encode("utf-8")
+    except UnicodeEncodeError:
+        return True
+    return False
+
+
+def _has_lone_surrogate(obj) -> bool:
+    stack = [obj]
+    while stack:
+        item = stack.pop()
+        if isinstance(item, str):
+            if _SURROGATE.search(item):
+                return True
+        elif isinstance(item, dict):
+            stack.extend(item.keys())
+            stack.extend(item.values())
+        elif isinstance(item, list):
+            stack.extend(item)
+    return False
+
+
+_STRICT_DECODER = json.JSONDecoder(parse_constant=_reject_constant, parse_float=_finite_float,
+                                   parse_int=_finite_int)
+
+
+def _finite_or_none(obj):
+    """A copy of *obj* with every NaN/Infinity float replaced by None, as orjson
+    writes them (null). Dicts, lists and tuples are walked; the input is untouched."""
+    if isinstance(obj, float):
+        return None if math.isinf(obj) or math.isnan(obj) else obj
+    if isinstance(obj, dict):
+        return {k: _finite_or_none(v) for k, v in obj.items()}
+    if isinstance(obj, (list, tuple)):
+        return [_finite_or_none(v) for v in obj]
+    return obj
+
+
+def _dumps_finite(obj, **kw) -> str:
+    """json.dumps that writes non-finite floats as null, as orjson does. The
+    plain dump runs first; only one that hits a non-finite float pays for the
+    _finite_or_none copy. Any other error (a circular reference, say) raises."""
+    try:
+        return json.dumps(obj, allow_nan=False, **kw)
+    except ValueError as e:
+        if "Out of range float values" not in str(e):
+            raise
+    return json.dumps(_finite_or_none(obj), allow_nan=False, **kw)
+
+
+def _strict_json_loads(text):
+    """Stdlib parse with orjson's accept/reject set, used when orjson is absent.
+
+    One known difference stays: an integer literal past 64 bits is kept exact
+    here, where orjson returns a float (e.g. 18446744073709551616 ->
+    1.8446744073709552e19). Only past DBL_MAX do both reject it. No count or
+    filter in this store depends on the type of such a value.
+    """
+    if isinstance(text, (bytes, bytearray, memoryview)):
+        text = bytes(text).decode("utf-8")
+    obj = _STRICT_DECODER.decode(text)
+    if _may_hold_surrogate(text) and _has_lone_surrogate(obj):
+        raise ValueError("lone surrogate in string")
+    return obj
+
+
+try:
+    import orjson as _orjson
+
+    def _json_loads(b):  # type: ignore[misc]
+        return _orjson.loads(b)
+
+    def _json_dumps(obj) -> str:  # type: ignore[misc]
+        return _escape_splitlines(_orjson.dumps(obj).decode("utf-8"))
+
+except ImportError:
+    _json_loads = _strict_json_loads  # type: ignore[assignment]
+
+    def _json_dumps(obj) -> str:  # type: ignore[misc]
+        # orjson writes non-finite floats as null; json.dumps would write NaN,
+        # which _strict_json_loads (and orjson) then reject as a corrupt row.
+        return _escape_splitlines(_dumps_finite(obj, ensure_ascii=False))
 
 import caller_identity
 
@@ -195,6 +343,18 @@ def _manifest_cache_key(investigation_id: str) -> str:
     return str(_root() / investigation_id / "manifest.json")
 
 
+def _manifest_loads(raw: str) -> dict:
+    """Parse a manifest. A legacy manifest written by the stdlib fallback before
+    it nulled non-finite floats can hold NaN/Infinity, which the strict parser
+    (and orjson) reject; parse that one leniently and null those values rather
+    than fail every read of the investigation. Broken JSON still raises.
+    Finding rows keep the strict parse (parity with the session-end hook)."""
+    try:
+        return _json_loads(raw)
+    except ValueError:
+        return _finite_or_none(json.loads(raw))
+
+
 def _load_manifest(investigation_id: str) -> dict | None:
     investigation_id = _validated_investigation_id(investigation_id)
     key = _manifest_cache_key(investigation_id)
@@ -203,11 +363,11 @@ def _load_manifest(investigation_id: str) -> dict | None:
         p = Path(key)
         if not p.exists():
             return None
-        raw = p.read_text()
+        raw = p.read_text(encoding="utf-8")
         if len(_manifest_cache) >= _MANIFEST_CACHE_MAXSIZE:
             _manifest_cache.pop(next(iter(_manifest_cache)))
         _manifest_cache[key] = raw
-    manifest = json.loads(raw)
+    manifest = _manifest_loads(raw)
     # Backward compat: initialize ACL fields if missing (old investigations)
     if "owner" not in manifest:
         manifest["owner"] = ""
@@ -222,8 +382,8 @@ def _load_manifest_fresh(investigation_id: str) -> dict | None:
     p = _root() / investigation_id / "manifest.json"
     if not p.exists():
         return None
-    raw = p.read_text()
-    manifest = json.loads(raw)
+    raw = p.read_text(encoding="utf-8")
+    manifest = _manifest_loads(raw)
     if "owner" not in manifest:
         manifest["owner"] = ""
     if "acl" not in manifest:
@@ -240,7 +400,7 @@ def _atomic_write_text(path: Path, data: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp_fd, tmp_path = tempfile.mkstemp(dir=str(path.parent), suffix=".tmp")
     try:
-        with os.fdopen(tmp_fd, "w") as f:
+        with os.fdopen(tmp_fd, "w", encoding="utf-8") as f:
             f.write(data)
         os.replace(tmp_path, path)
     except Exception:
@@ -254,7 +414,9 @@ def _atomic_write_text(path: Path, data: str) -> None:
 def _save_manifest(manifest: dict) -> None:
     manifest["updated_at"] = _now()
     p = _inv_dir(manifest["id"]) / "manifest.json"
-    data = json.dumps(manifest, indent=2)
+    # Not _json_dumps (the file is indented), but the same rule on both installs:
+    # a non-finite float is written as null, never NaN, so it reads back.
+    data = _dumps_finite(manifest, indent=2)
     _atomic_write_text(p, data)
     if len(_manifest_cache) >= _MANIFEST_CACHE_MAXSIZE:
         _manifest_cache.pop(next(iter(_manifest_cache)))
@@ -291,7 +453,7 @@ def _acquire_file_lock(fd: int, path: Path, *, exclusive: bool, timeout_s: float
 def _locked_file(path: Path, mode: str, *, exclusive: bool = True, timeout_s: float | None = None):
     """Open ``path`` and hold a bounded advisory lock for the caller's critical section."""
     path.parent.mkdir(parents=True, exist_ok=True)
-    with open(path, mode) as fh:
+    with open(path, mode, encoding=None if "b" in mode else "utf-8") as fh:
         _acquire_file_lock(fh.fileno(), path, exclusive=exclusive, timeout_s=timeout_s)
         try:
             yield fh
@@ -302,15 +464,51 @@ def _locked_file(path: Path, mode: str, *, exclusive: bool = True, timeout_s: fl
                 logger.debug("_locked_file: fail-open swallow: %r", exc)
 
 
+# ---------------------------------------------------------------------------
+# JSONL mtime cache — avoids O(n) full-file scans on every read call.
+# Keyed by absolute path string; value is (parsed_rows, mtime_float).
+# The lock ensures thread-safe updates; dict insertion order gives cheap LRU eviction.
+# ---------------------------------------------------------------------------
+
+_JSONL_CACHE: dict[str, Tuple[list, float]] = {}
+_JSONL_CACHE_LOCK = threading.Lock()
+_JSONL_CACHE_MAX = 64  # max files cached simultaneously
+
+
+def _jsonl_cache_get(path_str: str, mtime: float) -> list | None:
+    """Return a copy of the cached rows if mtime matches, else None."""
+    with _JSONL_CACHE_LOCK:
+        entry = _JSONL_CACHE.get(path_str)
+        if entry is not None and entry[1] == mtime:
+            return list(entry[0])
+        return None
+
+
+def _jsonl_cache_set(path_str: str, content: list, mtime: float) -> None:
+    """Store parsed rows in the cache. Evicts the oldest entry when at capacity."""
+    with _JSONL_CACHE_LOCK:
+        if path_str not in _JSONL_CACHE and len(_JSONL_CACHE) >= _JSONL_CACHE_MAX:
+            oldest = next(iter(_JSONL_CACHE))
+            del _JSONL_CACHE[oldest]
+        _JSONL_CACHE[path_str] = (content, mtime)
+
+
+def _jsonl_cache_invalidate(path_str: str) -> None:
+    """Remove a cache entry immediately after a write, before the next stat."""
+    with _JSONL_CACHE_LOCK:
+        _JSONL_CACHE.pop(path_str, None)
+
+
 def _append_jsonl(path: Path, entry: dict) -> None:
     # Exclusive advisory lock around the append so concurrent writers (e.g. parallel
     # workflow agents recording to the same investigation) can't interleave a >PIPE_BUF
     # line and corrupt the file. Bound the wait so a contended writer returns a
     # retryable busy signal before the MCP transport times out and drops the response.
-    line = json.dumps(entry) + "\n"
+    line = _json_dumps(entry) + "\n"
     with _locked_file(path, "a", exclusive=True) as f:
         f.write(line)
         f.flush()
+    _jsonl_cache_invalidate(str(path))
 
 
 # rag_context_search access bookkeeping lives in its own per-investigation log.
@@ -328,19 +526,36 @@ def _is_access_row(rec) -> bool:
 
 
 def _read_jsonl(path: Path) -> list[dict]:
-    """Parse a JSONL log. Legacy access rows are dropped from findings.jsonl."""
-    if not path.exists():
+    """Parse a JSONL log with mtime-keyed cache. O(1) on warm hit.
+
+    Legacy access rows are dropped from findings.jsonl.
+    """
+    path_str = str(path)
+    try:
+        mtime = os.stat(path_str).st_mtime
+    except FileNotFoundError:
         return []
+    cached = _jsonl_cache_get(path_str, mtime)
+    if cached is not None:
+        return cached
+    # Cold read — parse every line individually so one corrupt append can't
+    # void the whole log (critical for retractions.jsonl tombstones).
+    # FileNotFoundError (race: deleted between stat and read) → empty.
+    # All other OSError (PermissionError, lock violation, …) propagates so
+    # callers that handle contention (e.g. wiring_obligation_resolve's
+    # except PermissionError handler) still see it.
     out = []
     bad = 0
     drop_access = path.name == FINDINGS_LOG_NAME
-    # Decode per line: one torn, non-UTF-8 append must cost that line, not the whole log
-    # (for retractions.jsonl that would void every tombstone in the investigation).
-    for line in path.read_bytes().decode("utf-8", errors="replace").splitlines():
+    try:
+        raw = path.read_bytes().decode("utf-8", errors="replace")
+    except FileNotFoundError:
+        return []
+    for line in raw.splitlines():
         line = line.strip()
         if line:
             try:
-                rec = json.loads(line)
+                rec = _json_loads(line)
             except Exception:
                 bad += 1
                 continue
@@ -349,7 +564,8 @@ def _read_jsonl(path: Path) -> list[dict]:
             out.append(rec)
     if bad:
         logger.debug("_read_jsonl: skipped %d unparseable line(s) in %s", bad, path)
-    return out
+    _jsonl_cache_set(path_str, out, mtime)
+    return list(out)
 
 
 def _rewrite_jsonl_preserving(path: Path, update) -> int:
@@ -364,22 +580,23 @@ def _rewrite_jsonl_preserving(path: Path, update) -> int:
     skip_access = path.name == FINDINGS_LOG_NAME
     new_lines = []
     replaced = 0
-    for line in path.read_text().splitlines():
+    for line in path.read_text(encoding="utf-8").splitlines():
         stripped = line.strip()
         rec = None
         if stripped:
             try:
-                rec = json.loads(stripped)
+                rec = _json_loads(stripped)
             except Exception:
                 rec = None
         if isinstance(rec, dict) and not (skip_access and _is_access_row(rec)):
             new = update(rec)
             if new is not None:
-                new_lines.append(json.dumps(new))
+                new_lines.append(_json_dumps(new))
                 replaced += 1
                 continue
         new_lines.append(line)
     _atomic_write_text(path, "\n".join(new_lines) + ("\n" if new_lines else ""))
+    _jsonl_cache_invalidate(str(path))
     return replaced
 
 

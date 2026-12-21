@@ -210,7 +210,7 @@ def select_attacker_model(available_models: Iterable[str], preferred: str = "") 
 def discover_model_inventory() -> dict[str, Any]:
     configured_model = ""
     try:
-        configured_model = backends.ollama_gen_model()
+        configured_model = backends.ollama_gen_tag()
     except Exception:
         configured_model = ""
     available = list_ollama_models()

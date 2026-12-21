@@ -172,8 +172,12 @@ def _extract_entities(text: str) -> dict:
     out["urls"] = [u for u in _URL_RE.findall(text)]
     return out
 
+# The tool allowlist restricts a remote client, so a value the launcher exported must not be replaced by a .env file.
+_exported_tool_allowlist = os.environ.get("LOCI_MCP_TOOL_ALLOWLIST", "")
 load_dotenv(Path(__file__).resolve().parent.parent / ".env")
 load_dotenv(Path(__file__).resolve().parent / ".env", override=True)
+if _exported_tool_allowlist.strip():
+    os.environ["LOCI_MCP_TOOL_ALLOWLIST"] = _exported_tool_allowlist
 
 # The .env files above are two of the three places a backend endpoint lives; the third
 # is ~/.loci/backends.toml, kept outside the tree so the Qdrant key is not committable.
@@ -313,6 +317,7 @@ _ladybug_store = None                     # LadybugStore singleton once initiali
 _ladybug_failed = False                   # PERMANENT-failure latch (ladybug unimportable) — don't retry
 _ladybug_last_attempt = 0.0               # monotonic ts of last TRANSIENT init failure
 _ladybug_last_error = ""                  # why the store last failed to open (truncated); "" while healthy
+_ladybug_unopened = None                  # last store whose first open failed: health still reports its probe/crash detail
 _ladybug_since = ""                       # UTC ISO time of the first failure in the current run of failures
 _ladybug_backfilled = False               # one-time findings backfill attempted (deferred past health)
 _ladybug_backfill_lock = threading.Lock()  # own lock: _ladybug_lock is non-reentrant and already held on one path
@@ -343,7 +348,7 @@ def _get_ladybug(backfill: bool = True):
     use the graph.
     """
     global _ladybug_store, _ladybug_failed, _ladybug_last_attempt, _ladybug_backfilled
-    global _ladybug_last_error, _ladybug_since
+    global _ladybug_last_error, _ladybug_since, _ladybug_unopened
     if _ladybug_store is not None:
         return _ladybug_backfill_once(backfill)
     if _ladybug_failed:
@@ -367,11 +372,12 @@ def _get_ladybug(backfill: bool = True):
             MEMORY_DIR.mkdir(parents=True, exist_ok=True)  # ladybug won't create parents
             ks = _kz.LadybugStore(str(MEMORY_DIR / "graph.ladybug"))
             if not ks.available():
+                _ladybug_unopened = ks
                 # Import OK but open failed = single-writer lock contention: transient, retry after the backoff.
                 _ladybug_last_attempt = time.monotonic()
-                _ladybug_note_failure("store open failed (lock contention or transient IO)")
-                logger.warning("LadybugDB store unavailable (lock contention or transient IO?) "
-                               "— will retry after %ss.", _LADYBUG_RETRY_SECONDS)
+                why = getattr(ks, "last_open_error", "") or _kz._DLL_SETUP_ERROR or "lock contention or transient IO"
+                _ladybug_note_failure(f"store cannot open a database: {why}")
+                logger.warning("LadybugDB store unavailable (%s) — will retry after %ss.", why, _LADYBUG_RETRY_SECONDS)
                 return None
             _ladybug_store = ks
             _ladybug_last_attempt = 0.0
@@ -420,7 +426,8 @@ def _ladybug_health_state() -> str:
     """Read-only view of the LadybugDB store state for loci_health, WITHOUT grabbing the
     single-writer lock (a RO probe never steals a writer's lock): 'available' (open +
     readable now) | 'contended' (store up but another process holds Kuzu's writer lock
-    right now — a RO open fails) | 'latched' (permanent failure, won't retry) |
+    right now — a RO open fails) | 'crashed' (the probe child died opening the database; never
+    opened in-process) | 'latched' (permanent failure, won't retry) |
     'backoff' (transient failure, retrying after the window) | 'unavailable' (not yet
     initialized / unknown). With per-op leasing the store no longer holds the lock
     between ops, so 'contended' is transient and self-heals. Never raises.
@@ -444,6 +451,8 @@ def _ladybug_health_state() -> str:
             # rather than reporting the attempt as an unknown.
             return _ladybug_closed_state() or "unavailable"
         probe = getattr(store, "readable_probe", None)
+        if getattr(store, "probe_state", "") == "crashed":
+            return "crashed"
         if probe is not None and not probe():
             return "contended"
         return "available"
@@ -529,6 +538,20 @@ _MEMORY_DECAY_LAMBDA  = float(os.environ.get("MEMORY_DECAY_LAMBDA", "0.007"))  #
 
 # Qdrant collection holding code embeddings; empty disables code-chunk correlation.
 _CODE_CHUNKS_COLLECTION = os.environ.get("CODE_CHUNKS_COLLECTION", "")
+
+
+def _rag_default_collections() -> list:
+    """Collections rag_context_search and the retrieval health probe cover by default: the main memory
+    collection, CODE_CHUNKS_COLLECTION when set, then LOCI_RAG_EXTRA_COLLECTIONS (comma separated, for
+    example "ops_logs"). Order is kept and duplicates are dropped. Unset means no change in behavior.
+    A name listed here that does not exist is reported as a failed collection by the search and as a
+    fault by the probe, never silently skipped."""
+    names = [QDRANT_COLLECTION_PREFIX] + ([_CODE_CHUNKS_COLLECTION] if _CODE_CHUNKS_COLLECTION else [])
+    for extra in os.environ.get("LOCI_RAG_EXTRA_COLLECTIONS", "").split(","):
+        extra = extra.strip()
+        if extra and extra not in names:
+            names.append(extra)
+    return names
 
 
 from verdict_ops import _get_verdict_backend, _record_claim_verdicts  # noqa: E402,F401
@@ -821,6 +844,7 @@ def _entity_lookup_jsonl(
             inv_dirs = [d]
     elif MEMORY_DIR.exists():
         inv_dirs = [d for d in MEMORY_DIR.iterdir() if d.is_dir()]
+    inv_dirs = [d for d in inv_dirs if not _is_quarantine(d.name)]
 
     for inv_dir in inv_dirs:
         findings_file = inv_dir / "findings.jsonl"
@@ -880,25 +904,8 @@ def _entity_lookup_cascade(
 # None = use the shipped verify.py default; tests set a stub.
 _verify_gen_fn = None
 
-# Closed extension set, not "letters after a dot": keeps prose like "e.g." from parsing as a file.
-_CODE_REF_EXTS = (
-    "pyi|pyx|py|ipynb|"
-    "tsx|ts|jsx|js|mjs|cjs|vue|svelte|"
-    "kts|kt|java|scala|sc|groovy|gradle|"
-    "cpp|cxx|cc|hpp|hxx|hh|c|h|"
-    "rs|go|rb|php|swift|mm|m|cs|dart|lua|"
-    "sh|bash|zsh|fish|ps1|"
-    "sql|proto|graphql|"
-    "html|htm|css|scss|sass|less|"
-    "json|jsonl|yaml|yml|toml|ini|cfg|conf|xml|"
-    "md|rst|txt|"
-    "tf|hcl|dockerfile|mk|cmake|bzl"
-)
-# Trailing lookahead stops "file.pyc" from matching on the "py" prefix.
-_FILE_REF_RE = re.compile(
-    r"\b((?:[\w.\-]+/)*[\w.\-]+\.(?:" + _CODE_REF_EXTS + r"))(?![\w.\-])(?::(\d+))?",
-    re.IGNORECASE,
-)
+# The path grammar lives in code_ref_paths so scripts (merge_reverify) read citations the same way.
+from code_ref_paths import CODE_REF_EXTS as _CODE_REF_EXTS, FILE_REF_RE as _FILE_REF_RE  # noqa: E402,F401
 
 
 
@@ -1290,17 +1297,28 @@ def _read_tail_lines(path: Path, *, max_lines: int, max_bytes: int) -> list[str]
     return text.splitlines()[-max_lines:]
 
 
-def _prune_signature_observations(observations: dict) -> dict:
+def _prune_signature_observations(observations: dict, protect: Optional[set] = None) -> dict:
+    """Bound a signature-observation map to ``REFLECTION_SIGNATURE_MAP_LIMIT`` entries.
+
+    Dict order is recency (``_reflection_filter_signatures`` moves every sighting to the end). Over the bound, the
+    least valuable entries go: lowest observation count first, oldest first among equals. Signatures in
+    ``protect`` (the ones seen this tick) go last, so a new pattern is kept even when every older entry has been
+    seen more often. Keeping the top-N by count instead (before 2026-12) dropped every new pattern once the map
+    filled, because a new pattern always has the lowest count.
+    """
     if not isinstance(observations, dict):
         return {}
-    if len(observations) <= REFLECTION_SIGNATURE_MAP_LIMIT:
-        return {str(k): int(v) for k, v in observations.items()}
+    clean = {str(k): int(v) for k, v in observations.items()}
+    excess = len(clean) - REFLECTION_SIGNATURE_MAP_LIMIT
+    if excess <= 0:
+        return clean
+    protect = protect or set()
     ranked = sorted(
-        ((str(k), int(v)) for k, v in observations.items()),
-        key=lambda item: item[1],
-        reverse=True,
-    )[:REFLECTION_SIGNATURE_MAP_LIMIT]
-    return dict(ranked)
+        enumerate(clean.items()),
+        key=lambda item: (item[1][0] in protect, item[1][1], item[0]),
+    )
+    evict = {key for _, (key, _count) in ranked[:excess]}
+    return {k: v for k, v in clean.items() if k not in evict}
 
 
 def _ensure_investigation_exists(investigation_id: str, *, title: str, context: str) -> None:
@@ -1326,6 +1344,24 @@ def _ensure_investigation_exists(investigation_id: str, *, title: str, context: 
         _save_manifest(manifest)
 
 
+# Harness context injected into a transcript (CLAUDE.md, tool and MCP notices, task reminders) arrives wrapped in
+# <system-reminder>; it is the harness talking, never a failure. A closed block goes wherever it is; an unclosed
+# one runs to the end of the text only when the tag opens a line (a block the transcript cut short). A tag named
+# mid-line is prose ("the parser strips <system-reminder> blocks") and the rest of the text is kept.
+_REFLECTION_SYSTEM_REMINDER_RE = re.compile(r"<system-reminder\b[^>]*>.*?</system-reminder>", re.S | re.I)
+_REFLECTION_SYSTEM_REMINDER_UNCLOSED_RE = re.compile(r"(?:^|\n)[ \t]*<system-reminder\b[^>]*>.*\Z", re.S | re.I)
+
+
+def _reflection_strip_harness_context(text: str) -> str:
+    out = _REFLECTION_SYSTEM_REMINDER_RE.sub(" ", str(text or ""))
+    return _REFLECTION_SYSTEM_REMINDER_UNCLOSED_RE.sub("\n", out)
+
+
+# "tool": "Bash" (JSON), tool=Bash, toolName: Bash. The name must start with a word character: the old pattern
+# matched the ':' of '"tool": "Bash"' and reported the tool ":".
+_REFLECTION_TOOL_FIELD_RE = re.compile(r"\btool(?:Name|_name)?\"?\s*[=:]\s*\"?([A-Za-z0-9_][A-Za-z0-9_.:-]*)")
+
+
 @dataclass
 class _ReflectionScan:
     event_counts: Counter = field(default_factory=Counter)
@@ -1337,6 +1373,9 @@ class _ReflectionScan:
     sampling_mode: str = "full"
 
     def scan_line(self, line: str, severity: str | None = None) -> None:
+        line = _reflection_strip_harness_context(line)
+        if not line.strip():
+            return
         line = _reflection_scrub(line)
         canon = _canonicalize_reflection_signature(line)
         severity = severity or _reflection_line_severity(line)
@@ -1360,7 +1399,37 @@ def _scan_temp_ingest(file_path: Path, scan: "_ReflectionScan") -> None:
         scan.scan_line(content[:20000])
 
 
+def _scan_copilot_session_event(event_type: str, data: dict, scan: "_ReflectionScan",
+                                call_tools: dict) -> None:
+    """Copilot CLI session-state events ({"type": "tool.execution_start", "data": {...}}).
+
+    Only the model's own text and real failures are scanned; user, system and hook events are the harness.
+    """
+    if event_type == "tool.execution_start":
+        name = str(data.get("toolName") or "")
+        if name:
+            scan.tool_counts[name] += 1
+            call_tools[str(data.get("toolCallId") or "")] = name
+    elif event_type == "tool.execution_complete":
+        if data.get("success") is False:
+            err = data.get("error")
+            msg = err.get("message") if isinstance(err, dict) else err
+            first = next((ln for ln in _reflection_text_of(msg or "").splitlines() if ln.strip()), "")
+            name = call_tools.get(str(data.get("toolCallId") or ""), "unknown")
+            scan.event_counts["tool_result_error"] += 1
+            scan.scan_line(f"copilot tool error: {name}: {first[:160]}", severity="error")
+    elif event_type == "session.error":
+        scan.scan_line(
+            f"copilot session error: {data.get('errorType') or 'unknown'}: "
+            f"{_reflection_text_of(data.get('message') or '')[:160]}",
+            severity="error",
+        )
+    elif event_type == "assistant.message":
+        scan.scan_line(_reflection_text_of(data.get("content") or ""))
+
+
 def _scan_session_event(file_path: Path, scan: "_ReflectionScan", max_lines: int) -> None:
+    call_tools: dict[str, str] = {}
     with file_path.open("r", encoding="utf-8", errors="ignore") as fh:
         for raw in fh:
             if scan.lines_scanned >= max_lines:
@@ -1377,6 +1446,9 @@ def _scan_session_event(file_path: Path, scan: "_ReflectionScan", max_lines: int
                 continue
             event_type = str(event.get("type") or event.get("event") or "unknown")
             scan.event_counts[event_type] += 1
+            if isinstance(event.get("data"), dict):
+                _scan_copilot_session_event(event_type, event["data"], scan, call_tools)
+                continue
             tool_name = event.get("tool_start_name") or event.get("tool_complete_name") or event.get("tool_name")
             if tool_name:
                 scan.tool_counts[str(tool_name)] += 1
@@ -1414,7 +1486,8 @@ _CLAUDE_HARNESS_GUARD_RE = re.compile(
     r"remove-item on system path .{0,200}? is blocked|"
     r"refusing to (?:read|write) |"
     r"the server-side auto mode classifier gave no verdict|"
-    r"output does not match required schema)",
+    r"output does not match required schema|"
+    r"this call has not run, because a message for you came first)",
     re.I,
 )
 
@@ -1433,7 +1506,7 @@ def _scan_claude_blocks(blocks: list, scan: "_ReflectionScan") -> None:
     for block in blocks:
         if not isinstance(block, dict) or block.get("type") != "tool_result":
             continue
-        text = _reflection_text_of(block.get("content"))[:600]
+        text = _reflection_strip_harness_context(_reflection_text_of(block.get("content"))).strip()[:600]
         if _CLAUDE_PERMISSION_DENIED_RE.search(text):
             scan.event_counts["permission_denied"] += 1
             scan.scan_line("claude tool permission denied", severity="warning")
@@ -1443,12 +1516,64 @@ def _scan_claude_blocks(blocks: list, scan: "_ReflectionScan") -> None:
                 scan.event_counts["harness_guard"] += 1
                 continue
             scan.event_counts["tool_result_error"] += 1
-            scan.scan_line(f"claude tool_result error: {first[:160]}", severity="error")
+            # A failed result whose only content was harness context still failed; say so readably.
+            scan.scan_line(f"claude tool_result error: {first[:160] or '(empty)'}", severity="error")
+
+
+_HERMES_AUDIT_FLAGGED = ("WARN", "DENY", "BLOCK", "INJECTION")
+
+
+def _hermes_audit_verdict(decision: str) -> str:
+    """``WARN(dangerous:rm -rf (recursive)) paths=[...]`` -> ``WARN(dangerous:rm -rf (recursive))``.
+
+    The label and its balanced parenthesised reason; trailing per-call detail (matched paths) is dropped.
+    """
+    start = decision.find("(")
+    if start < 0:
+        return decision.split()[0] if decision.split() else ""
+    depth = 0
+    for i in range(start, len(decision)):
+        if decision[i] == "(":
+            depth += 1
+        elif decision[i] == ")":
+            depth -= 1
+            if depth == 0:
+                return decision[:i + 1]
+    return decision  # unbalanced: keep it all
+
+
+def _scan_hermes_audit_record(raw: str, scan: "_ReflectionScan") -> bool:
+    """tool-audit.log record: {"ts", "session", "tool", "decision", "input_preview"}. True when it was one.
+
+    A JSON line without a ``decision`` (an errors.log or agent.log entry that names a tool) is not an audit
+    record: it falls through to the levelled scan so a real error is still an error.
+
+    The input preview is the command the agent asked for, not output, so it is never scanned; a call the guard
+    flagged is one warning keyed by decision and tool.
+    """
+    if not raw.lstrip().startswith("{"):
+        return False
+    try:
+        record = json.loads(raw)
+    except ValueError:
+        return False
+    if not isinstance(record, dict) or not record.get("tool") or "decision" not in record:
+        return False
+    tool = str(record["tool"])
+    scan.tool_counts[tool] += 1
+    decision = str(record.get("decision") or "")
+    if decision.upper().startswith(_HERMES_AUDIT_FLAGGED):
+        # The verdict and its reason only; trailing detail (matched paths, previews) varies per call.
+        verdict = _hermes_audit_verdict(decision.strip())
+        scan.scan_line(f"hermes tool-audit {verdict[:80]}: {tool}", severity="warning")
+    return True
 
 
 def _scan_hermes_log_line(raw: str, scan: "_ReflectionScan") -> None:
     scan.lines_scanned += 1
     scan.bytes_scanned += len(raw.encode("utf-8", errors="ignore"))
+    if _scan_hermes_audit_record(raw, scan):
+        return
     level = _HERMES_LEVEL_RE.search(raw[:80])
     if level:
         lv = level.group(1).upper()
@@ -1461,7 +1586,7 @@ def _scan_hermes_log_line(raw: str, scan: "_ReflectionScan") -> None:
         scan.scan_line(raw, severity="error")
     else:
         scan.scan_line(raw)
-    m = re.search(r"\btool(?:Name|_name)?[=:\"]+\s*([a-zA-Z0-9_.:-]+)", raw)
+    m = _REFLECTION_TOOL_FIELD_RE.search(raw)
     if m:
         scan.tool_counts[m.group(1)] += 1
 
@@ -1498,7 +1623,10 @@ def _scan_claude_code_event(file_path: Path, scan: "_ReflectionScan", max_lines:
             # Claude Code event schema: {"type": "...", "message": {...}, "attachments": [...]}
             event_type = str(event.get("type") or "unknown")
             scan.event_counts[event_type] += 1
-            # Tool names appear in attachments list as {"toolName": "..."} entries
+            # "api-request-blob" is the request Claude Code sent: a replay of earlier turns plus the system and
+            # user context the harness injected (tool and MCP notices, reminders). Nothing in it is new.
+            if event_type == "api-request-blob":
+                continue
             for attachment in (event.get("attachments") or []):
                 if isinstance(attachment, dict):
                     tool_name = attachment.get("toolName") or attachment.get("tool_name")
@@ -1506,8 +1634,14 @@ def _scan_claude_code_event(file_path: Path, scan: "_ReflectionScan", max_lines:
                         scan.tool_counts[str(tool_name)] += 1
             # Message content is nested under "message" with role/content structure
             message = event.get("message") or {}
+            role = message.get("role") if isinstance(message, dict) else None
             if isinstance(message, dict):
                 content = message.get("content") or ""
+                if isinstance(content, list) and event_type == "assistant":
+                    # Tool calls are tool_use blocks in the model's own messages.
+                    for block in content:
+                        if isinstance(block, dict) and block.get("type") == "tool_use" and block.get("name"):
+                            scan.tool_counts[str(block["name"])] += 1
                 if isinstance(content, list):
                     # content may be a list of blocks: [{"type": "text", "text": "..."}]
                     _scan_claude_blocks(content, scan)
@@ -1524,7 +1658,7 @@ def _scan_claude_code_event(file_path: Path, scan: "_ReflectionScan", max_lines:
             # A user-role message is a prompt, a pasted report or a harness notice (workflow task text, teammate
             # messages, system notifications), never a runtime failure. Failed tool results arrive in user-role
             # events too, but as blocks, and _scan_claude_blocks has already read those.
-            if event_type != "user":
+            if event_type != "user" and role not in ("user", "system"):
                 scan.scan_line(joined)
             # API error entries: assistant message flagged isApiErrorMessage, or a system api_error.
             if event.get("isApiErrorMessage") or event.get("subtype") == "api_error" or event.get("error"):
@@ -1545,7 +1679,7 @@ def _scan_process_log(file_path: Path, scan: "_ReflectionScan", max_lines: int) 
             scan.lines_scanned += 1
             scan.bytes_scanned += len(raw.encode("utf-8", errors="ignore"))
             scan.scan_line(raw)
-            m = re.search(r"\btool(?:Name)?[=:\"]+([a-zA-Z0-9_.:-]+)", raw)
+            m = _REFLECTION_TOOL_FIELD_RE.search(raw)
             if m:
                 scan.tool_counts[m.group(1)] += 1
     else:
@@ -1556,7 +1690,7 @@ def _scan_process_log(file_path: Path, scan: "_ReflectionScan", max_lines: int) 
                 scan.lines_scanned += 1
                 scan.bytes_scanned += len(raw.encode("utf-8", errors="ignore"))
                 scan.scan_line(raw)
-                m = re.search(r"\btool(?:Name)?[=:\"]+([a-zA-Z0-9_.:-]+)", raw)
+                m = _REFLECTION_TOOL_FIELD_RE.search(raw)
                 if m:
                     scan.tool_counts[m.group(1)] += 1
 
@@ -1838,7 +1972,13 @@ def _audit_lane_state(
     }, scoped_entries, global_entries
 
 
-def _collect_recent_global_audit(limit: int = 200, days: int = 3) -> list[dict]:
+def _collect_recent_global_audit(limit: int = 200, days: int = 3,
+                                 predicate: Optional[Callable[[dict], bool]] = None) -> list[dict]:
+    """Newest global audit entries, newest first; ``predicate`` filters BEFORE ``limit``.
+
+    Every dispatched tool run now writes a receipt, so an unfiltered window of the
+    newest N entries is mostly other investigations' and other tools' receipts.
+    """
     audit_dir = MEMORY_DIR.parent / "audit"
     if not audit_dir.exists():
         return []
@@ -1846,6 +1986,8 @@ def _collect_recent_global_audit(limit: int = 200, days: int = 3) -> list[dict]:
     entries: list[dict] = []
     for path in files:
         for entry in reversed(_read_jsonl(path)):
+            if predicate is not None and not (isinstance(entry, dict) and predicate(entry)):
+                continue
             entries.append(entry)
             if len(entries) >= limit:
                 return entries
@@ -1859,8 +2001,18 @@ def build_validation_evidence(
     # Backfilled provenance tiers (provenance_updates.jsonl) overlay untagged rows.
     findings = inv_store._fold_provenance_overrides(
         _read_jsonl(_inv_dir(investigation_id) / "findings.jsonl"), investigation_id)
-    scoped_audit = _read_jsonl(_inv_dir(investigation_id) / "audit.jsonl")
-    global_recent_audit = _collect_recent_global_audit(limit=150, days=2)
+    # Only evidence receipts (tool_audit.is_evidence_receipt): a dispatch receipt
+    # for investigation_store or pre_answer_check must not support the claim it
+    # stored or checked, nor keep the lane looking fresh. A receipt written to both
+    # logs is counted once, as scoped.
+    scoped_audit = [e for e in _read_jsonl(_inv_dir(investigation_id) / "audit.jsonl")
+                    if tool_audit.is_evidence_receipt(e)]
+    _scoped_rids = {e.get("receipt_id") for e in scoped_audit if e.get("receipt_id")}
+    global_recent_audit = _collect_recent_global_audit(
+        limit=150, days=2,
+        predicate=lambda e: (str(e.get("investigation_id") or "") == investigation_id
+                             and tool_audit.is_evidence_receipt(e)
+                             and not (e.get("receipt_id") and e.get("receipt_id") in _scoped_rids)))
     audit_lane, scoped_audit, global_recent_audit = _audit_lane_state(
         investigation_id, findings, scoped_audit, global_recent_audit
     )
@@ -2088,7 +2240,8 @@ def _cited_global_receipts(findings: list[dict]) -> list[dict]:
     return out
 
 
-def _compute_self_check(investigation_id: str, llm_verify: bool = False) -> dict:
+def _compute_self_check(investigation_id: str, llm_verify: bool = False, *,
+                        deadline=None, cache=None) -> dict:
     """Run provenance + contradiction inline over an investigation's JSONL.
 
     Pure over the JSONL — does NOT require qdrant. Returns the raw verdict lists
@@ -2104,13 +2257,31 @@ def _compute_self_check(investigation_id: str, llm_verify: bool = False) -> dict
     false positives and adds the semantic negations token overlap misses. Stays
     fail-open — if embeddings/LLM are unreachable the lexical verdicts pass
     through unchanged.
+
+    ``deadline``/``cache`` go to the LLM pass (see memory_self_check). A deadline that
+    passes mid-pass raises ``memcheck.budget.BudgetExhausted``.
+    """
+    computed = _self_check_base(investigation_id)
+    if llm_verify:
+        _self_check_llm(computed, deadline=deadline, cache=cache)
+    computed.pop("_findings", None)
+    computed.pop("_audit_entries", None)
+    return computed
+
+
+def _self_check_base(investigation_id: str) -> dict:
+    """The offline part of _compute_self_check: everything but the LLM pass.
+
+    Fast (pure JSONL, no network). Carries ``_findings``/``_audit_entries`` so
+    ``_self_check_llm`` can run later without re-reading the store.
     """
     raw_findings = _read_jsonl(_inv_dir(investigation_id) / "findings.jsonl")
     retracted = _load_retracted_ids(investigation_id)
     if retracted:
         raw_findings = [f for f in raw_findings if str(f.get("id", "")) not in retracted]
     findings = _tag_finding_ids(raw_findings, investigation_id)
-    audit_entries = _read_jsonl(_inv_dir(investigation_id) / "audit.jsonl")
+    audit_entries = [e for e in _read_jsonl(_inv_dir(investigation_id) / "audit.jsonl")
+                     if tool_audit.is_evidence_receipt(e)]
     audit_lane = _audit_lane_status(findings, audit_entries)
 
     # Per-check outcome: a crashed check yields [] exactly like a clean store, so the
@@ -2151,36 +2322,65 @@ def _compute_self_check(investigation_id: str, llm_verify: bool = False) -> dict
         superseded = []
         check_status["supersession"] = f"failed: {exc!r}"
 
-    if llm_verify:
-        try:
-            from memcheck.checks.contradiction_llm import verify_and_merge
+    computed = {
+        "unsupported_observed": unsupported,
+        "contradictions": contradictions,
+        "superseded": superseded,
+        "hallucination_candidates": [],
+        "audit_lane": audit_lane,
+        "check_status": check_status,
+        "_findings": findings,
+        "_audit_entries": audit_entries,
+    }
+    _self_check_candidates(computed)
+    return computed
 
-            contradictions = verify_and_merge(findings, contradictions)
-            check_status["llm_verify"] = "applied"
-        except Exception as exc:  # fail-open — keep lexical verdicts on any error
-            logger.warning("llm contradiction verify failed, keeping lexical: %r", exc)
-            check_status["llm_verify"] = f"fallback_lexical: {exc!r}"
 
+def _self_check_candidates(computed: dict) -> None:
+    """(Re)derive hallucination candidates from the current verdict lists, in place."""
+    check_status = computed["check_status"]
     try:
-        candidates = _hallucination_candidates(
-            findings, audit_entries, unsupported, contradictions
+        computed["hallucination_candidates"] = _hallucination_candidates(
+            computed["_findings"], computed["_audit_entries"],
+            computed["unsupported_observed"], computed["contradictions"],
         )
         # Candidates need both inputs; a failed input makes an empty list meaningless.
         inputs_ok = check_status["provenance"] == "ok" and check_status["contradiction"] == "ok"
         check_status["hallucination_candidates"] = "ok" if inputs_ok else "incomplete"
     except Exception as exc:  # fail-open
         logger.warning("hallucination-candidate surfacing failed, degrading: %r", exc)
-        candidates = []
+        computed["hallucination_candidates"] = []
         check_status["hallucination_candidates"] = f"failed: {exc!r}"
 
-    return {
-        "unsupported_observed": unsupported,
-        "contradictions": contradictions,
-        "superseded": superseded,
-        "hallucination_candidates": candidates,
-        "audit_lane": audit_lane,
-        "check_status": check_status,
-    }
+
+def _self_check_llm(computed: dict, *, deadline=None, cache=None) -> None:
+    """The LLM contradiction pass over a ``_self_check_base`` result, in place.
+
+    Replaces the lexical contradictions with the LLM-verified set and re-derives the
+    candidates. Fail-open to the lexical verdicts on any backend error, but
+    ``BudgetExhausted`` propagates and leaves ``computed`` untouched.
+    """
+    from memcheck.budget import BudgetExhausted
+    check_status = computed["check_status"]
+    try:
+        from memcheck.checks.contradiction_llm import verify_and_merge
+
+        judge_stats: dict = {}
+        contradictions = verify_and_merge(computed["_findings"], computed["contradictions"],
+                                          cache=cache, deadline=deadline, stats=judge_stats)
+        failed = judge_stats.get("failed", 0)
+        # A pair the judge never answered is unchecked, not "no contradiction".
+        check_status["llm_verify"] = (
+            f"incomplete: judge failed on {failed} of {judge_stats.get('pairs', 0)} pairs"
+            if failed else "applied"
+        )
+        computed["contradictions"] = contradictions
+    except BudgetExhausted:
+        raise
+    except Exception as exc:  # fail-open — keep lexical verdicts on any error
+        logger.warning("llm contradiction verify failed, keeping lexical: %r", exc)
+        check_status["llm_verify"] = f"fallback_lexical: {exc!r}"
+    _self_check_candidates(computed)
 
 
 def _audit_lane_status(findings: list[dict], audit_entries: list[dict]) -> dict:
@@ -2313,8 +2513,23 @@ mcp = FastMCP("loci")
 # backend call (Ollama, Qdrant) used to freeze /health and every client's
 # handshake. Must precede the first @mcp.tool() below.
 import tool_offload  # noqa: E402
+import tool_audit  # noqa: E402
 
-tool_offload.install(mcp)
+
+def _tool_audit_inv_path(investigation_id: str) -> Optional[Path]:
+    """The investigation's audit.jsonl when that investigation exists, else None."""
+    if not _load_manifest(investigation_id):
+        return None
+    return _inv_dir(investigation_id) / "audit.jsonl"
+
+
+# Every dispatched tool run writes an audit receipt (tool_audit): what audit_log
+# was meant to collect, without an agent having to remember to call it.
+tool_offload.install(mcp, post_call=tool_audit.hook(
+    audit_dir=lambda: MEMORY_DIR.parent / "audit",
+    investigation_audit_path=lambda iid: _tool_audit_inv_path(iid),
+    provenance_fields=lambda tool: audit_provenance_fields(tool),
+))
 
 
 @mcp.custom_route("/health", methods=["GET"], include_in_schema=False)
@@ -2935,7 +3150,7 @@ def _update_entities_jsonl(investigation_id: str, finding_id: str, text: str) ->
 
         # Atomic rewrite: temp file + rename
         tmp_path = entities_path.with_suffix(".tmp")
-        with open(tmp_path, "w") as f:
+        with open(tmp_path, "w", encoding="utf-8") as f:
             for ent in existing:
                 f.write(json.dumps(ent) + "\n")
         tmp_path.replace(entities_path)
@@ -3778,6 +3993,11 @@ def _store_index(investigation_id: str, finding: dict, finding_type: str,
         if isinstance(finding_metadata, dict) and isinstance(finding_metadata.get("flybrain_provenance"), dict)
         else None
     )
+    if _is_quarantine(investigation_id):
+        # Quarantine: findings.jsonl and the event log only; nothing a retrieval path reads.
+        _event_log_append({"op": "store", "investigation_id": investigation_id, "finding_id": finding["id"],
+                           "finding_type": finding_type, "confidence": confidence, "tier": tier, "quarantine": True})
+        return {"mnemo_stored": False, "qdrant_stored": None}
     mnemo_stored = _mnemo_remember(
         text,
         importance={"high": 0.9, "medium": 0.7, "low": 0.5}.get(confidence, 0.6),
@@ -3839,6 +4059,274 @@ def _store_conflicts(investigation_id: str, finding: dict) -> tuple:
     except Exception as exc:
         logger.debug("investigation_store: conflict detection failed (fail-open): %s", exc)
     return False, None, None
+
+
+# Tiers that assert the content was checked against evidence. These are the only ways a write can claim more
+# than model_asserted, and each needs a citation the server can check (see _resolve_write_provenance).
+_TIERS_REQUIRING_EVIDENCE = frozenset({"tool_verified", "deterministic_derived"})
+
+# --- M0: provenance tier bound to the writer's credential; quarantine namespace -------------------------------
+# Tiers no evidence citation can earn: only a transport-bound caller granted the tier may write it. A model session
+# (stdio, the shared token, or an unbound loopback call) writes model_asserted at most; human_authored comes only
+# from a credential the operator granted it (the review gateway's human channel). LOCI_TIER_GRANTS is JSON
+# {"<bound agent id>": ["human_authored", ...]}; unset or unparseable grants nothing.
+_TIERS_REQUIRING_GRANT = frozenset({"human_authored"})
+# Quarantine investigations hold an agent run's claims until a grader or the owner promotes them. Their id starts
+# with QUARANTINE_PREFIX (ids allow only [A-Za-z0-9_-], so not "q:"). A quarantine write must name its tier, is
+# stored cold, and is never fanned out to Mnemosyne, Qdrant or the graph; the retrieval tools drop it.
+from quarantine import QUARANTINE_ID_KEYS as _QUARANTINE_ID_KEYS, is_quarantine as _quarantine_id
+
+
+def _is_quarantine(investigation_id) -> bool:
+    return _quarantine_id(investigation_id)   # case-insensitive: Q__x is the same directory on NTFS
+
+
+def _tier_grants(environ=None) -> dict:
+    raw = ((environ if environ is not None else os.environ).get("LOCI_TIER_GRANTS") or "").strip()
+    if not raw:
+        return {}
+    try:
+        data = json.loads(raw)
+    except ValueError:
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    return {str(k): frozenset(str(t).strip().lower() for t in v) for k, v in data.items() if isinstance(v, list)}
+
+
+def _tier_grant_error(tier: Optional[str]) -> Optional[str]:
+    """Error JSON when the caller may not write ``tier``; None when it may."""
+    if tier not in _TIERS_REQUIRING_GRANT:
+        return None
+    who, bound = caller_identity.caller_binding()   # a bound "unknown" (unnamed A2A token) is not an identity
+    if not bound:
+        who = None
+    if who and tier in _tier_grants().get(who, frozenset()):
+        return None
+    return json.dumps({"error": f"evidence_provenance_tier={tier} needs a caller credential granted that tier "
+                                f"(LOCI_TIER_GRANTS); this caller ({who or 'unbound'}) may write model_asserted, "
+                                "or tool_verified/deterministic_derived with their evidence."})
+
+
+def _quarantine_item(obj) -> bool:
+    if not isinstance(obj, dict):
+        return False
+    for k in _QUARANTINE_ID_KEYS:
+        if _is_quarantine(obj.get(k)):
+            return True
+    meta = obj.get("metadata") or obj.get("payload")
+    return isinstance(meta, dict) and any(_is_quarantine(meta.get(k)) for k in _QUARANTINE_ID_KEYS)
+
+
+def _drop_quarantine(obj, counter: list) -> Any:
+    if isinstance(obj, list):
+        kept = []
+        for x in obj:
+            if _quarantine_item(x):
+                counter[0] += 1
+                continue
+            kept.append(_drop_quarantine(x, counter))
+        return kept
+    if isinstance(obj, dict):
+        return {k: _drop_quarantine(v, counter) for k, v in obj.items()}
+    return obj
+
+
+def _quarantine_filtered(fn):
+    """Retrieval tools never return a quarantine finding: a quarantine id is refused, and any result item that
+    carries a quarantine investigation id is dropped (counted under ``excluded_quarantine``)."""
+    import functools
+    import inspect as _inspect
+
+    sig = _inspect.signature(fn)
+
+    @functools.wraps(fn)
+    def wrapper(*args, **kwargs):
+        try:
+            inv = sig.bind_partial(*args, **kwargs).arguments.get("investigation_id")
+        except TypeError:
+            inv = None
+        if _is_quarantine(inv):
+            return json.dumps({"error": "quarantine_not_retrievable",
+                               "detail": f"'{inv}' is a quarantine investigation; read it with investigation_load"})
+        out = fn(*args, **kwargs)
+        if not isinstance(out, str):
+            return out
+        try:
+            data = json.loads(out)
+        except ValueError:
+            return out
+        counter = [0]
+        data = _drop_quarantine(data, counter)
+        if not counter[0]:
+            return out
+        if isinstance(data, dict):
+            data["excluded_quarantine"] = counter[0]
+        return json.dumps(data, indent=2)
+
+    return wrapper
+
+
+def _receipt_recorded(path, receipt_id: str) -> bool:
+    """True when ``path`` holds this receipt and it may stand as evidence: a dispatch
+    receipt only for an external-observation tool whose run succeeded."""
+    try:
+        return any(isinstance(e, dict) and e.get("receipt_id") == receipt_id
+                   and tool_audit.is_evidence_receipt(e) for e in _read_jsonl(path))
+    except OSError:
+        return False
+
+
+def _receipt_known(investigation_id: str, receipt_id: str) -> bool:
+    """True when audit_log wrote this receipt: the global daily log for the date in its id, or this
+    investigation's own audit log. A receipt the model made up is in neither."""
+    # audit_log names the daily file YYYY-MM-DD.jsonl; the id carries YYYYMMDD.
+    m = re.match(r"^rcpt-(\d{4})(\d{2})(\d{2})-", receipt_id)
+    if m and _receipt_recorded(MEMORY_DIR.parent / "audit" / f"{'-'.join(m.groups())}.jsonl", receipt_id):
+        return True
+    return _receipt_recorded(_inv_dir(investigation_id) / "audit.jsonl", receipt_id)
+
+
+def _receipt_entry(path, receipt_id: str) -> Optional[dict]:
+    """The audit entry in ``path`` with this receipt id, or None (also when the file cannot be read)."""
+    try:
+        return next((e for e in _read_jsonl(path) if isinstance(e, dict) and e.get("receipt_id") == receipt_id), None)
+    except OSError:
+        return None
+
+
+_RECEIPT_LOOKUP_MAX = 100
+
+
+@mcp.tool()
+def audit_receipt_lookup(receipt_ids: str, investigation_id: Optional[str] = None) -> str:
+    """
+    Check audit_log receipts WITHOUT writing anything: does each id name a receipt audit_log really recorded, and
+    could it stand as evidence for a tool_verified finding? It applies the same check investigation_store applies
+    to metadata.receipt_ids, so a caller can verify before it writes.
+
+    Args:
+        receipt_ids: JSON list of receipt ids (``["rcpt-20261218-ab12cd34ef56"]``) or one id; at most 100.
+        investigation_id: also look in this investigation's own audit log (the global daily log is always read).
+
+    Returns:
+        JSON ``{"receipts": {id: {"recorded": bool, "evidence": bool, "tool": ..., "ts": ...,
+        "investigation_id": ...}}}``. ``recorded`` means an entry with that id exists; ``evidence`` means a
+        tool_verified finding may cite it. Nothing of the audited tool's output is returned, not even a hash.
+        Like investigation_store's gate, this does not bind a receipt to the claim it is cited for: any
+        recorded evidence receipt qualifies. A malformed list, a non-string id, a malformed investigation_id
+        or more than 100 ids returns ``{"error": ...}``.
+    """
+    text = (receipt_ids or "").strip()
+    try:
+        ids = json.loads(text) if text.startswith("[") else [text]
+    except ValueError:
+        return json.dumps({"error": "receipt_ids must be a JSON list of strings or one id"})
+    if not isinstance(ids, list) or not ids or not all(isinstance(i, str) and i.strip() for i in ids):
+        return json.dumps({"error": "receipt_ids must be a JSON list of non-empty strings"})
+    if len(ids) > _RECEIPT_LOOKUP_MAX:
+        return json.dumps({"error": f"at most {_RECEIPT_LOOKUP_MAX} receipt ids per call, got {len(ids)}"})
+    try:
+        scope = investigation_id if investigation_id and _load_manifest(investigation_id) else None
+    except ValueError as exc:                                   # a malformed investigation id: JSON, not a raise
+        return json.dumps({"error": f"investigation_id: {exc}"})
+    out: dict = {}
+    for rid in (i.strip() for i in ids):
+        entry = None
+        m = re.match(r"^rcpt-(\d{4})(\d{2})(\d{2})-", rid)
+        if m:
+            entry = _receipt_entry(MEMORY_DIR.parent / "audit" / f"{'-'.join(m.groups())}.jsonl", rid)
+        if entry is None and scope:
+            entry = _receipt_entry(_inv_dir(scope) / "audit.jsonl", rid)
+        if entry is None:
+            out[rid] = {"recorded": False, "evidence": False}
+            continue
+        out[rid] = {
+            "recorded": True,
+            "evidence": bool(scope and _receipt_known(scope, rid)) or _receipt_known_global(rid),
+            "tool": entry.get("tool"), "ts": entry.get("ts"), "investigation_id": entry.get("investigation_id"),
+        }
+    return json.dumps({"receipts": out})
+
+
+def _receipt_known_global(receipt_id: str) -> bool:
+    """_receipt_known against the global daily log only (no investigation)."""
+    m = re.match(r"^rcpt-(\d{4})(\d{2})(\d{2})-", receipt_id)
+    return bool(m) and _receipt_recorded(MEMORY_DIR.parent / "audit" / f"{'-'.join(m.groups())}.jsonl", receipt_id)
+
+
+def _cited_receipt_ids(metadata) -> list[str]:
+    if isinstance(metadata, str):
+        try:
+            metadata = json.loads(metadata)
+        except ValueError:
+            return []
+    if not isinstance(metadata, dict):
+        return []
+    ids = metadata.get("receipt_ids")
+    if isinstance(ids, str):
+        ids = [ids]
+    return [str(i).strip() for i in ids or [] if str(i).strip()]
+
+
+def _resolve_write_provenance(investigation_id: str, evidence_provenance_tier: Optional[str],
+                              derived_from, metadata=None) -> tuple[Optional[str], Optional[str]]:
+    """(tier, error_json). A model claim cannot be stored as verified fact through this path:
+      - an untagged write is model_asserted (never tool_verified, the old legacy default);
+      - tool_verified needs metadata.receipt_ids, and every id must be a receipt audit_log actually recorded
+        (a made-up id is refused). The receipt is the evidence: the tool's own output, stored verbatim;
+      - deterministic_derived needs derived_from naming findings already stored in this investigation."""
+    from provenance_firewall import MODEL_ASSERTED, PROVENANCE_TIERS
+
+    raw = (evidence_provenance_tier or "").strip().lower()
+    if not raw:
+        return MODEL_ASSERTED, None
+    if raw not in PROVENANCE_TIERS:
+        return None, json.dumps({"error": "evidence_provenance_tier must be one of: " + ", ".join(sorted(PROVENANCE_TIERS))})
+    if raw not in _TIERS_REQUIRING_EVIDENCE:
+        return raw, None
+    if raw == "tool_verified":
+        rids = _cited_receipt_ids(metadata)
+        if not rids:
+            return None, json.dumps({"error": "evidence_provenance_tier=tool_verified needs metadata={\"receipt_ids\": [...]} "
+                                              "from audit_log for the tool run that shows it. Without a receipt, store as model_asserted."})
+        missing = [r for r in rids if not _receipt_known(investigation_id, r)]
+        if missing:
+            return None, json.dumps({"error": f"receipt_ids name no recorded audit receipt: {missing[:5]}"})
+        return raw, None
+    refs = _normalize_derived_from(derived_from)
+    if not refs:
+        return None, json.dumps({"error": "evidence_provenance_tier=deterministic_derived needs derived_from: ids of "
+                                          "stored findings it is derived from. Without them, store as model_asserted."})
+    known = {f["id"] for f in _read_jsonl(_inv_dir(investigation_id) / "findings.jsonl") if "id" in f}
+    missing = [r for r in refs if r not in known]
+    if missing:
+        return None, json.dumps({"error": f"derived_from names no stored finding in this investigation: {missing[:5]}"})
+    return raw, None
+
+
+def _metadata_tier(metadata) -> str:
+    """The tier a caller asserted inside metadata (the store has always honored it there), or ''."""
+    if isinstance(metadata, str):
+        try:
+            metadata = json.loads(metadata)
+        except ValueError:
+            return ""
+    if isinstance(metadata, dict):
+        return str(metadata.get("evidence_provenance_tier") or "")
+    return ""
+
+
+def _with_defaulted_marker(metadata):
+    """metadata (dict or JSON object text) with provenance_defaulted=True, for writes that asserted no tier."""
+    if isinstance(metadata, str):
+        try:
+            metadata = json.loads(metadata)
+        except ValueError:
+            metadata = {}
+    out = dict(metadata) if isinstance(metadata, dict) else {}
+    out["provenance_defaulted"] = True
+    return out
 
 
 @mcp.tool()
@@ -3942,11 +4430,27 @@ def investigation_store(
     if invalid:
         return invalid
 
+    asserted_tier = evidence_provenance_tier or _metadata_tier(metadata)
+    if _is_quarantine(investigation_id):
+        if not (asserted_tier or "").strip():
+            return json.dumps({"error": "a quarantine investigation refuses untagged writes: name "
+                                        "evidence_provenance_tier (model_asserted for an agent's claim)"})
+        tier = "cold"
+    resolved_tier, invalid = _resolve_write_provenance(investigation_id, asserted_tier, derived_from, metadata)
+    if invalid:
+        return invalid
+    invalid = _tier_grant_error(resolved_tier)
+    if invalid:
+        return invalid
+    if not (asserted_tier or "").strip():
+        # Nobody asserted a tier, so the stored model_asserted is a default the server applied: mark it so.
+        metadata = _with_defaulted_marker(metadata)
+
     finding, invalid = _store_build_finding(
         investigation_id, finding_type, text, source, confidence, tags, derived_from,
         numeric_confidence, procedure_preconditions, procedure_steps,
         procedure_postconditions, valid_from, valid_until, authored_by, tier,
-        resolution, code_refs, metadata, evidence_provenance_tier,
+        resolution, code_refs, metadata, resolved_tier,
     )
     if invalid:
         return invalid
@@ -3958,16 +4462,21 @@ def investigation_store(
     _record_memory_cited(investigation_id, finding)
     _store_status = _store_index(investigation_id, finding, finding_type, text, source, confidence, tier)
     mnemo_stored = _store_status["mnemo_stored"]
-    conflict_detected, conflicting_finding_id, conflict_id = _store_conflicts(investigation_id, finding)
+    quarantined = _is_quarantine(investigation_id)
+    if quarantined:  # no conflict records or session hints: both surface text outside the quarantine
+        conflict_detected, conflicting_finding_id, conflict_id = False, None, None
+    else:
+        conflict_detected, conflicting_finding_id, conflict_id = _store_conflicts(investigation_id, finding)
 
-    _session_hints_push(investigation_id, {
-        "finding_id": finding["id"],
-        "text": text,
-        "source": source,
-        "record_type": finding_type,
-        "ts": finding["ts"],
-        "created_at_ts": finding["created_at_ts"],
-    })
+    if not quarantined:
+        _session_hints_push(investigation_id, {
+            "finding_id": finding["id"],
+            "text": text,
+            "source": source,
+            "record_type": finding_type,
+            "ts": finding["ts"],
+            "created_at_ts": finding["created_at_ts"],
+        })
     # Background entity extraction — fail-open, never blocks the response
     _update_entities_jsonl(investigation_id, finding["id"], text)
 
@@ -4248,6 +4757,7 @@ def procedure_search(
                     inv_dirs = [d for d in MEMORY_DIR.iterdir() if d.is_dir()]
                 except Exception:
                     inv_dirs = []
+            inv_dirs = [d for d in inv_dirs if not _is_quarantine(d.name)]
 
             candidates = []
             for inv_dir_path in inv_dirs:
@@ -4517,8 +5027,10 @@ def _reflection_filter_signatures(
     suppressed_hits = 0
     suppressed_signatures = 0
     for sig, count in raw.items():
-        observed_count = int(observations.get(sig) or 0)
+        # pop + re-insert: dict order is recency, which _prune_signature_observations evicts by.
+        observed_count = int(observations.pop(sig, 0) or 0)
         if observed_count >= REFLECTION_SIGNATURE_OBSERVE_LIMIT:
+            observations[sig] = observed_count
             suppressed_hits += count
             suppressed_signatures += 1
             continue
@@ -4913,8 +5425,10 @@ def reflection_loop_tick(
         {"signature": sig, "count": count}
         for sig, count in batch_warning_signatures.most_common(5)
     ]
-    stats["error_signature_observations"] = _prune_signature_observations(error_observations)
-    stats["warning_signature_observations"] = _prune_signature_observations(warning_observations)
+    stats["error_signature_observations"] = _prune_signature_observations(
+        error_observations, protect=set(batch_error_signatures))
+    stats["warning_signature_observations"] = _prune_signature_observations(
+        warning_observations, protect=set(batch_warning_signatures))
 
     findings_written += _reflection_requeue_dropped(
         queue, dropped_items, investigation_id, store_item_findings
@@ -5110,6 +5624,7 @@ def _search_empty_response(
 
 
 @mcp.tool()
+@_quarantine_filtered
 def investigation_search(
     query: str,
     investigation_id: Optional[str] = None,
@@ -5206,6 +5721,8 @@ def investigation_search(
     seen: set[str] = set()
 
     def _add_row(row: dict) -> None:
+        if _quarantine_item(row):  # quarantine rows never count toward limit nor reach the results
+            return
         if _rfilter is not None and _rfilter.is_retracted(row):
             _excluded_retracted.add(_rfilter.finding_key(row))
             return
@@ -6150,6 +6667,8 @@ def audit_log(
         "receipt_id": receipt_id,
         "created_at_ts": int(datetime.now(timezone.utc).timestamp()),
         "tool": tool_name,
+        # Hand receipts are the only non-dispatch source tool_audit.is_evidence_receipt admits.
+        "source": tool_audit.HAND_SOURCE,
         "investigation_id": investigation_id,
         "inputs": inputs_json,
         "output": output,
@@ -6287,12 +6806,78 @@ def _record_verdicts(verdicts: list) -> bool:
         return False
 
 
+# Default wall-clock budget for memory_self_check. The MCP client gives up at 240 s;
+# this leaves room for recording and the reply. Override: LOCI_SELF_CHECK_BUDGET_S.
+_SELF_CHECK_DEFAULT_BUDGET_S = 150.0
+# The budget's clock; tests replace it with a deterministic one.
+_self_check_clock = time.monotonic
+
+
+def _self_check_budget(budget_s: Optional[float], notes: Optional[list] = None) -> Optional[float]:
+    """Seconds of budget, or None for no budget. Raises ValueError on a negative or
+    non-finite ``budget_s`` argument.
+
+    A LOCI_SELF_CHECK_BUDGET_S that is not a number, or is nan, inf or negative, falls
+    back to the default and appends a degraded note to ``notes``: a typo in the env must
+    not disable the tool (nan meant no budget, -1 an error on every call).
+    """
+    if budget_s is None:
+        raw = os.environ.get("LOCI_SELF_CHECK_BUDGET_S", "").strip()
+        budget_s = _SELF_CHECK_DEFAULT_BUDGET_S
+        if raw:
+            why = None
+            try:
+                value = float(raw)
+            except ValueError:
+                why = "is not a number"
+            else:
+                if math.isfinite(value) and value >= 0:
+                    budget_s = value
+                else:
+                    why = "is not a finite number >= 0"
+            if why and notes is not None:
+                notes.append(f"budget: LOCI_SELF_CHECK_BUDGET_S={raw!r} {why}; "
+                             f"used the default {_SELF_CHECK_DEFAULT_BUDGET_S:g} s")
+    budget_s = float(budget_s)
+    if budget_s < 0:
+        raise ValueError(f"budget_s must be >= 0 (0 = no budget), got {budget_s:g}")
+    if not math.isfinite(budget_s):
+        raise ValueError(f"budget_s must be a finite number >= 0 (0 = no budget), got {budget_s:g}")
+    return budget_s or None
+
+
+def _memcheck_cache():
+    """The LLM pass's embedding/judge cache, or None when LOCI_MEMCHECK_CACHE=off.
+
+    Default file: ``MEMORY_DIR/_memcheck_cache.sqlite`` (a file, so investigation
+    listings, which take directories, never see it).
+    """
+    raw = os.environ.get("LOCI_MEMCHECK_CACHE", "").strip()
+    if raw.lower() in ("off", "0", "false", "no", "none"):
+        return None
+    try:
+        from memcheck import llm as _mc_llm
+        from memcheck.cache import MemcheckCache
+
+        path = Path(raw) if raw else MEMORY_DIR / "_memcheck_cache.sqlite"
+        retry_raw = os.environ.get("LOCI_MEMCHECK_JUDGE_RETRY_S", "").strip()
+        return MemcheckCache(path, embed_model=_mc_llm._embed_model(),
+                             # Every provider/model that could answer, in order: a reply
+                             # from a fallback is not served once the chain changes.
+                             judge_model=json.dumps(_mc_llm.judge_chain()),
+                             **({"judge_retry_s": float(retry_raw)} if retry_raw else {}))
+    except Exception as exc:  # fail-open: no cache only costs time
+        logger.warning("memcheck cache unavailable, running uncached: %r", exc)
+        return None
+
+
 @mcp.tool()
 def memory_self_check(
     investigation_id: Optional[str] = None,
     checks: str = "provenance,contradiction",
     record: bool = True,
     llm_verify: bool = False,
+    budget_s: Optional[float] = None,
 ) -> str:
     """
     Run the server's advisory memory self-check over stored findings.
@@ -6322,7 +6907,20 @@ def memory_self_check(
             catching semantic negations it misses. Default ``False`` keeps the
             check pure/offline. Also enabled by env
             ``MEMCHECK_LLM_CONTRADICTION=1``. Fail-open: lexical verdicts pass
-            through if embeddings or the LLM are unavailable.
+            through if embeddings or the LLM are unavailable. Embeddings and
+            judge replies are cached (``MEMORY_DIR/_memcheck_cache.sqlite``,
+            ``LOCI_MEMCHECK_CACHE`` = path or ``off``), so a re-run pays only for
+            new findings. A pair the judge could not answer is reported in
+            ``degraded_checks`` ("judge failed on N of M pairs") and not retried
+            for ``LOCI_MEMCHECK_JUDGE_RETRY_S`` seconds (default 6 h).
+        budget_s: Wall-clock budget in seconds; 0 = none. Default
+            ``LOCI_SELF_CHECK_BUDGET_S`` or 150. The offline checks always cover
+            every investigation; the budget bounds the LLM pass, which runs
+            smallest investigation first. When it runs out the tool returns with
+            ``partial: true`` and lists in ``unchecked_investigations`` (with the
+            reason) each investigation whose contradiction check did not finish:
+            it reports and records no contradiction verdicts or candidates. The
+            cache keeps the work done, so a re-run continues where this one stopped.
 
     Returns:
         JSON with advisory verdicts and per-investigation counts. ``degraded`` is
@@ -6333,6 +6931,11 @@ def memory_self_check(
     llm_verify = llm_verify or os.environ.get(
         "MEMCHECK_LLM_CONTRADICTION", ""
     ).strip().lower() in ("1", "true", "yes", "on")
+    budget_notes: list[str] = []
+    try:
+        budget = _self_check_budget(budget_s, notes=budget_notes)
+    except ValueError as exc:
+        return json.dumps({"error": str(exc)})
     requested = {c.strip().lower() for c in (checks or "").split(",") if c.strip()}
     if not requested:
         requested = {"provenance", "contradiction"}
@@ -6343,114 +6946,187 @@ def memory_self_check(
         })
 
     if investigation_id is not None:
-        if not (MEMORY_DIR / investigation_id).exists():
+        if _is_quarantine(investigation_id):   # its verdicts would embed quarantine excerpts into loci_verdicts
+            return json.dumps({"error": "quarantine_not_retrievable", "investigation_id": investigation_id})
+        # A directory: MEMORY_DIR also holds files (the memcheck cache), which are not investigations.
+        if not (MEMORY_DIR / investigation_id).is_dir():
             return json.dumps({"error": f"Investigation '{investigation_id}' not found."})
         targets = [investigation_id]
     elif MEMORY_DIR.exists():
-        targets = [p.name for p in MEMORY_DIR.iterdir() if p.is_dir()]
+        # quarantine (q__*) excerpts never reach the loci_verdicts collection
+        targets = sorted(p.name for p in MEMORY_DIR.iterdir() if p.is_dir() and not _is_quarantine(p.name))
     else:
         targets = []
 
-    qdrant_available = _get_qdrant()[0] is not None
-    all_verdicts: list = []
-    all_candidates: list[dict] = []
-    per_investigation: list[dict] = []
-    skipped_investigations: list[dict] = []
-    degraded_checks: list[str] = []
+    from memcheck.budget import BudgetExhausted, Deadline
 
-    for inv_id in targets:
-        try:
-            computed = _compute_self_check(inv_id, llm_verify=llm_verify)
-        except Exception as exc:
-            if investigation_id is not None:
-                raise
-            # Per-dir: a malformed dir (e.g. a legacy 'undefined') is reported, not fatal.
-            skipped_investigations.append({"investigation_id": inv_id, "reason": str(exc)})
-            continue
-        status_map = computed.get("check_status") or {}
-        relevant = set(requested)
-        if {"provenance", "contradiction"} <= requested:
-            relevant.add("hallucination_candidates")
-        if llm_verify and "contradiction" in requested:
-            relevant.add("llm_verify")
-        for name in sorted(relevant):
-            state = status_map.get(name, "ok")
-            if state not in ("ok", "applied"):
-                degraded_checks.append(f"{inv_id}:{name}: {state}")
-        inv_verdicts: list = []
-        if "provenance" in requested:
-            inv_verdicts.extend(computed["unsupported_observed"])
-        if "contradiction" in requested:
-            inv_verdicts.extend(computed["contradictions"])
-            inv_verdicts.extend(computed.get("superseded", []))
-        all_verdicts.extend(inv_verdicts)
-        # Only surface when both the provenance and contradiction checks ran.
-        inv_candidates = (
-            computed.get("hallucination_candidates", [])
-            if {"provenance", "contradiction"} <= requested
-            else []
-        )
-        all_candidates.extend(inv_candidates)
-        entry = {
-            "investigation_id": inv_id,
+    deadline = Deadline(budget, clock=_self_check_clock) if budget else None
+    started = _self_check_clock()
+    use_llm = llm_verify and "contradiction" in requested
+    cache = _memcheck_cache() if use_llm else None
+    try:
+        qdrant_available = _get_qdrant()[0] is not None
+        all_verdicts: list = []
+        all_candidates: list[dict] = []
+        per_investigation: list[dict] = []
+        skipped_investigations: list[dict] = []
+        unchecked_investigations: list[dict] = []
+        degraded_checks: list[str] = list(budget_notes)
+
+        # Phase 1, offline and fast (~3 s over the live corpus): provenance, lexical
+        # contradiction, supersession for every investigation. Always completes.
+        base: dict = {}
+        for inv_id in targets:
+            try:
+                base[inv_id] = _self_check_base(inv_id)
+            except Exception as exc:
+                if investigation_id is not None:
+                    raise
+                # Per-dir: a malformed dir (e.g. a legacy 'undefined') is reported, not fatal.
+                skipped_investigations.append({"investigation_id": inv_id, "reason": str(exc)})
+
+        # Phase 2, the LLM contradiction pass, inside the budget. Smallest investigations
+        # first, so one large cold investigation cannot starve the rest; the cache makes
+        # finished ones free on the next run, which moves the budget on to larger ones.
+        llm_unchecked: dict = {}
+        if use_llm:
+            order = sorted(base, key=lambda i: (len(base[i]["_findings"]), i))
+            for inv_id in order:
+                if deadline is not None and deadline.expired():
+                    llm_unchecked[inv_id] = "budget exhausted before the llm pass started"
+                    continue
+                try:
+                    _self_check_llm(base[inv_id], deadline=deadline, cache=cache)
+                except BudgetExhausted as exc:
+                    what = ("judged {} of {} pairs" if exc.stage == "judge"
+                            else "embedded {} of {} findings").format(exc.done, exc.total)
+                    llm_unchecked[inv_id] = f"budget exhausted during llm_verify: {what}"
+            unchecked_investigations = [
+                {"investigation_id": i, "reason": llm_unchecked[i]} for i in order if i in llm_unchecked
+            ]
+
+        for inv_id in targets:
+            if inv_id not in base:
+                continue
+            computed = base[inv_id]
+            # An investigation the budget cut has no contradiction result: its lexical
+            # verdicts were never meant to stand alone once llm_verify is on, and the LLM
+            # ones are incomplete. It reports and records provenance/supersession only.
+            contradiction_done = inv_id not in llm_unchecked
+            status_map = computed.get("check_status") or {}
+            relevant = set(requested)
+            if {"provenance", "contradiction"} <= requested and contradiction_done:
+                relevant.add("hallucination_candidates")
+            if use_llm and contradiction_done:
+                relevant.add("llm_verify")
+            for name in sorted(relevant):
+                state = status_map.get(name, "ok")
+                if state not in ("ok", "applied"):
+                    degraded_checks.append(f"{inv_id}:{name}: {state}")
+            inv_verdicts: list = []
+            if "provenance" in requested:
+                inv_verdicts.extend(computed["unsupported_observed"])
+            if "contradiction" in requested:
+                if contradiction_done:
+                    inv_verdicts.extend(computed["contradictions"])
+                inv_verdicts.extend(computed.get("superseded", []))
+            all_verdicts.extend(inv_verdicts)
+            # Only surface when both the provenance and contradiction checks ran.
+            inv_candidates = (
+                computed.get("hallucination_candidates", [])
+                if {"provenance", "contradiction"} <= requested and contradiction_done
+                else []
+            )
+            all_candidates.extend(inv_candidates)
+            entry = {
+                "investigation_id": inv_id,
+                "counts": {
+                    "unsupported_observed": sum(
+                        1 for v in inv_verdicts if v.verdict_type == "unsupported_observed"
+                    ),
+                    "contradiction": sum(
+                        1 for v in inv_verdicts if v.verdict_type == "contradiction"
+                    ),
+                    "hallucination_candidates": len(inv_candidates),
+                    "superseded": sum(1 for v in inv_verdicts if v.verdict_type == "superseded"),
+                },
+                "verdicts": [_verdict_view(v) for v in inv_verdicts],
+                "hallucination_candidates": inv_candidates,
+            }
+            if not contradiction_done:
+                entry["unchecked"] = {"checks": ["contradiction", "hallucination_candidates"],
+                                      "reason": llm_unchecked[inv_id]}
+            # Carry the lane's state next to the count: an unsupported count computed against zero receipts is not evidence.
+            lane = computed.get("audit_lane") or {}
+            if "provenance" in requested and lane.get("status") == "empty":
+                entry["audit_lane"] = lane
+            per_investigation.append(entry)
+
+        elapsed = _self_check_clock() - started
+        recorded = False
+        if record and qdrant_available and all_verdicts:
+            # Verdicts of checks the budget cut short were never added, so they are not recorded.
+            recorded = _record_verdicts(all_verdicts)
+
+        result = {
+            "checked_at": _now(),
+            "advisory": (
+                "Verdicts annotate and surface only — no finding is hidden, "
+                "deleted, or modified."
+            ),
+            "checks": sorted(requested),
             "counts": {
                 "unsupported_observed": sum(
-                    1 for v in inv_verdicts if v.verdict_type == "unsupported_observed"
+                    1 for v in all_verdicts if v.verdict_type == "unsupported_observed"
                 ),
                 "contradiction": sum(
-                    1 for v in inv_verdicts if v.verdict_type == "contradiction"
+                    1 for v in all_verdicts if v.verdict_type == "contradiction"
                 ),
-                "hallucination_candidates": len(inv_candidates),
-                "superseded": sum(1 for v in inv_verdicts if v.verdict_type == "superseded"),
+                "hallucination_candidates": len(all_candidates),
+                "superseded": sum(1 for v in all_verdicts if v.verdict_type == "superseded"),
             },
-            "verdicts": [_verdict_view(v) for v in inv_verdicts],
-            "hallucination_candidates": inv_candidates,
+            "hallucination_candidates": all_candidates,
+            "recorded": recorded,
+            "qdrant": "ok" if qdrant_available else "unavailable",
+            # A crashed check reports zero verdicts; degraded says those zeros are not clean.
+            "degraded": bool(degraded_checks),
+            "degraded_checks": degraded_checks,
+            # partial: the budget ran out; counts cover the checked investigations only.
+            "partial": bool(unchecked_investigations),
+            "budget": {
+                "budget_s": budget,
+                "elapsed_s": round(elapsed, 1),
+                "investigations_total": len(per_investigation),
+                "investigations_checked": len(per_investigation) - len(unchecked_investigations),
+                "investigations_unchecked": len(unchecked_investigations),
+            },
+            # Unchecked = the contradiction check (llm_verify) and hallucination candidates
+            # did not finish for these; their provenance and supersession results are complete.
+            "unchecked_investigations": unchecked_investigations,
         }
-        # Carry the lane's state next to the count: an unsupported count computed against zero receipts is not evidence.
-        lane = computed.get("audit_lane") or {}
-        if "provenance" in requested and lane.get("status") == "empty":
-            entry["audit_lane"] = lane
-        per_investigation.append(entry)
+        if unchecked_investigations:
+            result["advisory"] += (
+                f" PARTIAL: the {budget:g} s budget ran out before the LLM contradiction "
+                f"pass finished {len(unchecked_investigations)} investigation(s); they report "
+                "no contradictions or hallucination candidates, which is not a clean result. "
+                "Provenance and supersession cover every investigation. Re-run to continue: "
+                "cached embeddings and judge replies carry the finished work forward."
+            )
+        if llm_verify:
+            result["llm_verify_applied"] = not any(":llm_verify:" in d for d in degraded_checks)
+        if investigation_id is not None:
+            result["investigation_id"] = investigation_id
+            result["verdicts"] = per_investigation[0]["verdicts"] if per_investigation else []
+        else:
+            result["investigation_ids"] = [e["investigation_id"] for e in per_investigation]
+            result["investigations"] = per_investigation
+            result["skipped_investigations"] = skipped_investigations
 
-    recorded = False
-    if record and qdrant_available:
-        recorded = _record_verdicts(all_verdicts)
-
-    result = {
-        "checked_at": _now(),
-        "advisory": (
-            "Verdicts annotate and surface only — no finding is hidden, "
-            "deleted, or modified."
-        ),
-        "checks": sorted(requested),
-        "counts": {
-            "unsupported_observed": sum(
-                1 for v in all_verdicts if v.verdict_type == "unsupported_observed"
-            ),
-            "contradiction": sum(
-                1 for v in all_verdicts if v.verdict_type == "contradiction"
-            ),
-            "hallucination_candidates": len(all_candidates),
-            "superseded": sum(1 for v in all_verdicts if v.verdict_type == "superseded"),
-        },
-        "hallucination_candidates": all_candidates,
-        "recorded": recorded,
-        "qdrant": "ok" if qdrant_available else "unavailable",
-        # A crashed check reports zero verdicts; degraded says those zeros are not clean.
-        "degraded": bool(degraded_checks),
-        "degraded_checks": degraded_checks,
-    }
-    if llm_verify:
-        result["llm_verify_applied"] = not any(":llm_verify:" in d for d in degraded_checks)
-    if investigation_id is not None:
-        result["investigation_id"] = investigation_id
-        result["verdicts"] = per_investigation[0]["verdicts"] if per_investigation else []
-    else:
-        result["investigation_ids"] = [e["investigation_id"] for e in per_investigation]
-        result["investigations"] = per_investigation
-        result["skipped_investigations"] = skipped_investigations
-
-    return json.dumps(result, indent=2)
+        return json.dumps(result, indent=2)
+    finally:
+        # Closed on every exit, an exception in any phase included.
+        if cache is not None:
+            cache.close()
 
 
 # ---- Tool: code_memory_correlate (code -> memory loop) ----
@@ -7256,8 +7932,7 @@ def retrieval_selftest(query: str = "system architecture", limit: int = 3,
 
     try:
         present = sorted(qdrant_ops.collection_names_with_aliases(client)[0])
-        queried = [QDRANT_COLLECTION_PREFIX] + (
-            [_CODE_CHUNKS_COLLECTION] if _CODE_CHUNKS_COLLECTION else [])
+        queried = _rag_default_collections()
         if collections:
             names, in_scope = list(collections), set(collections)
         elif scope == "all":
@@ -8317,10 +8992,15 @@ def wiring_obligation_list(
     unresolved = 0
     seen_ids: set = set()
     for f in reversed(findings):
-        fid = f.get("id", "")
-        if fid in seen_ids:
+        # Same reading as hooks/session_end_sync (_read_jsonl already dropped
+        # access rows): a non-dict row is skipped, and only a real id dedups.
+        if not isinstance(f, dict):
             continue
-        seen_ids.add(fid)
+        fid = f.get("id", "")
+        if fid:
+            if fid in seen_ids:
+                continue
+            seen_ids.add(fid)
         tags = f.get("tags") or []
         if isinstance(tags, str):
             tags = [t.strip() for t in tags.split(",")]
@@ -8612,6 +9292,23 @@ def _gen_residency(url: str, model: str) -> dict | None:
         return None
 
 
+
+def _command_lane_served(names: list) -> list:
+    """Expected tmux companions served instead by a command lane whose last health result is good.
+
+    Reads the lane cache only; loci_health never runs the lane command."""
+    served = []
+    for n in names:
+        try:
+            import offload_lane
+            lane = offload_lane.lane_for(n)
+            if lane is not None and offload_lane.last_known(n, lane) is True:
+                served.append(n)
+        except Exception:
+            continue
+    return served
+
+
 @mcp.tool()
 def loci_health() -> str:
     """
@@ -8634,6 +9331,7 @@ def loci_health() -> str:
                          counts when it answers that GET with a 4xx
       ollama_gen_reachable: the generation endpoint (ollama_gen_url), same rule
       ollama_gen_model_present: (optional) the configured gen model is listed there
+      llm_proxy:         (only with [llm].url / LOCI_LITELLM_PROXY_URL) the LiteLLM proxy's status
       qdrant_reachable:  the resolved Qdrant endpoint answers GET /readyz
                          (each is a short TCP gate followed by a bounded HTTP request)
       embed_model:       configured embedding model
@@ -8659,6 +9357,10 @@ def loci_health() -> str:
         "warm": False,
     }
     try:
+        out["audit_writer"] = tool_audit.stats()
+    except Exception as exc:
+        logger.debug("loci_health: audit writer stats failed: %r", exc)
+    try:
         out["code_version"] = _code_version()
     except Exception as exc:
         logger.debug("loci_health: code_version probe failed: %r", exc)
@@ -8668,6 +9370,9 @@ def loci_health() -> str:
         pid = _ladybug_writer_pid()
         if pid is not None:
             out["ladybug_writer_pid"] = pid
+        report = getattr(_ladybug_store or _ladybug_unopened, "health_report", None)
+        if report is not None:
+            out["ladybug_detail"] = report()
         if _ladybug_last_error:
             out["ladybug_last_error"] = _ladybug_last_error
             out["ladybug_failing_since"] = _ladybug_since
@@ -8730,6 +9435,18 @@ def loci_health() -> str:
                 out["model_pool"] = model_pool.summary()
         except Exception as exc:
             logger.debug("loci_health: model pool probe failed: %r", exc)
+        # With a proxy, generation goes there: probe it, and do not expect its group names among Ollama's tags.
+        try:
+            import llm_gateway
+            _proxy = llm_gateway.proxy_url()
+            if _proxy:
+                from loci.litellm_client import check_proxy_health
+                out["llm_proxy"] = check_proxy_health(_proxy, llm_gateway.proxy_key(), timeout=_HTTP_T)
+                explicit_backend["llm_proxy"] = True
+                if _gen_model in llm_gateway.local_models():
+                    _gen_model = ""
+        except Exception as exc:
+            logger.debug("loci_health: proxy probe failed: %r", exc)
         _tags = http_answers.get("ollama_gen_reachable")
         if (out.get("ollama_gen_reachable") and _gen_model and isinstance(_tags, dict)
                 and isinstance(_tags.get("models"), list)):
@@ -8759,12 +9476,20 @@ def loci_health() -> str:
                 failures.append(f"{label}: configured/enabled but unreachable")
             else:
                 optional_down.append(label)
+        if out.get("llm_proxy") and out["llm_proxy"].get("status") != "ok":
+            failures.append(f"llm_proxy: {out['llm_proxy'].get('status')}")
         if out.get("ladybug") == "latched":
             failures.append(
                 "ladybug: graph store latched (permanent init failure"
                 + (f" since {_ladybug_since}" if _ladybug_since else "")
                 + (f": {_ladybug_last_error}" if _ladybug_last_error else "")
                 + "); code-graph and code-to-memory tools are unavailable until the server restarts"
+            )
+        detail = out.get("ladybug_detail") or {}
+        if detail.get("probe_state") == "crashed":
+            failures.append(
+                f"ladybug: {detail.get('last_crash_reason')}; the database is not opened in-process "
+                f"(WAL quarantines: {detail.get('quarantine_count')})"
             )
         if out.get("ollama_gen_model_present") is False:
             failures.append(f"ollama_gen: model {_gen_model!r} not installed at the generation endpoint")
@@ -8797,9 +9522,9 @@ def loci_health() -> str:
         if main_state is not None:
             out["main_collection"] = main_state
         gen = None
-        if out.get("ollama_gen_reachable"):
+        if out.get("ollama_gen_reachable") and not (out.get("llm_proxy") or {}).get("reachable"):
             import backends
-            gen = _gen_residency(backends.ollama_gen_url(0.5), backends.ollama_gen_model())
+            gen = _gen_residency(backends.ollama_gen_url(0.5), backends.ollama_gen_tag())
             if gen is not None:
                 out["gen_residency"] = gen
         d10_errors = 0
@@ -8819,6 +9544,81 @@ def loci_health() -> str:
         # Not debug-only: a silently failed assessment reads as "nothing wrong", the failure this block exists to end.
         logger.warning("loci_health: degradation assessment failed: %r", exc)
         out.setdefault("warnings", []).append(f"degradation assessment failed, status may be too optimistic: {exc!r}")
+
+    # Which device the reranker runs on and how often its budget cut a search short. A CPU-only torch wheel on a GPU host
+    # once made every rag_context_search take minutes with nothing reporting it.
+    try:
+        import reranker as _reranker
+        rr = _reranker.health()
+        out["reranker"] = rr
+        if rr.get("device") == "cpu":
+            out.setdefault("warnings", []).append(
+                f"reranker {rr.get('model')} runs on CPU (torch {rr.get('torch')}): searches are cut short by "
+                f"LOCI_RERANK_BUDGET_S={rr.get('budget_s')}; install a CUDA torch build or set RERANK_HTTP_URL")
+        if rr.get("degraded_searches"):
+            out.setdefault("warnings", []).append(
+                f"reranker budget cut {rr['degraded_searches']} of {rr.get('searches')} searches short "
+                f"(last: {rr.get('last_reason')}, {rr.get('last_seconds')}s)")
+    except Exception as exc:
+        logger.debug("loci_health: reranker probe failed: %r", exc)
+
+    # Lazy singletons that retry after a transient failure: show which are failing now, why, and when the next
+    # attempt is due (a permanent one needs a code or environment fix, not a wait).
+    try:
+        import backends as _backends
+        import qdrant_ops as _qops_latch
+        import verdict_ops as _verdict_ops
+        latches = {
+            "reranker": (out.get("reranker") or {}).get("latch"),
+            "sparse_embedder": _qops_latch.sparse_health(),
+            "verdict_backend": _verdict_ops.verdict_backend_health(),
+            "ollama_list": _backends.ollama_list_health(),
+        }
+        out["latches"] = latches
+        for lname, lst in latches.items():
+            if not lst or lst.get("ok"):
+                continue
+            if lst.get("permanent"):
+                out.setdefault("warnings", []).append(
+                    f"{lname} unavailable permanently: {lst.get('last_error')} (needs a fix, not a wait)")
+            else:
+                out.setdefault("warnings", []).append(
+                    f"{lname} failing ({lst.get('attempts')} attempt(s) since {lst.get('since')}): "
+                    f"{lst.get('last_error')}; next retry in {lst.get('next_retry_in_s')}s")
+    except Exception as exc:
+        logger.warning("loci_health: latch state probe failed: %r", exc)
+
+    # Silent-degradation surfaces from the 2026-10-19 fail-open audit: the GPU load signal behind load-aware routing,
+    # the cupy/numpy accelerator, and fallbacks that used to hand back a default without a word. Each degraded mode
+    # is a warning (never a status change: all of these are fail-open by design).
+    try:
+        import gpu_load as _gpu_load
+        caps = {"gpu_load": _gpu_load.gpu_load_health()}
+        gl = caps["gpu_load"]
+        if gl.get("gpu_load_signal") != "present":
+            out.setdefault("warnings", []).append(
+                f"GPU load signal {gl.get('gpu_load_signal')}: load-aware model routing is inactive "
+                f"({gl.get('detail') or gl.get('path')})")
+        if "loci.accelerator" in sys.modules:       # importing it runs the cupy probe; only report when something already did
+            from loci.accelerator import accelerator_info as _accel_info
+            caps["accelerator"] = _accel_info()
+            if caps["accelerator"].get("fallback"):
+                out.setdefault("warnings", []).append(
+                    f"accelerator fell back to numpy: {caps['accelerator'].get('reason')} "
+                    f"({caps['accelerator'].get('retries')} retries)")
+        from loci import model_selector as _model_selector
+        from loci import policy as _policy
+        caps["pool_lookup_failures"] = _model_selector.pool_failure_counts()
+        caps["policy_degraded"] = _policy.policy_degraded_counts()
+        if caps["pool_lookup_failures"]:
+            out.setdefault("warnings", []).append(
+                f"model pool lookups failed {caps['pool_lookup_failures']}: tier candidates fell back to the policy map")
+        if caps["policy_degraded"]:
+            out.setdefault("warnings", []).append(
+                f"tier policy ran degraded {caps['policy_degraded']} (unparseable tier map or failing pool)")
+        out["capabilities"] = caps
+    except Exception as exc:
+        logger.warning("loci_health: capabilities probe failed: %r", exc)
 
     # A 30-day purge default silently deleted older indexed findings on each start and nothing reported it; these fields make that answerable.
     try:
@@ -8858,6 +9658,10 @@ def loci_health() -> str:
                 running.append(name)
         running = sorted(set(running))
         missing = [s for s in expected if s not in running]
+        served = _command_lane_served(missing)
+        if served:
+            out["tmux_companion_command_lanes"] = served
+            missing = [s for s in missing if s not in served]
         out["tmux_companion_running"] = running
         if missing:
             out["tmux_companion_missing"] = missing
@@ -8987,15 +9791,25 @@ def _rag_cross_encode(results: list[dict], query: str) -> None:
     ce = _get_cross_encoder()
     if ce is None or len(results) <= 1:
         return
-    try:
-        # Same budget as qdrant_ops._ce_rerank: 512 chars scored below using no reranker at all on a 1,048-char median finding.
-        pairs = [(query, str(r.get('text', r.get('content', '')))[:_RERANK_MAX_CHARS])
-                 for r in results[:20]]
-        for r, sc in zip(results[:20], ce.predict(pairs)):
-            r['final_ce_score'] = round(float(sc), 4)
-        results[:20] = sorted(results[:20], key=lambda r: r.get('final_ce_score', -999), reverse=True)
-    except Exception as exc:
-        logger.debug('Final CE re-pass failed: %s', exc)
+    import reranker as _reranker
+    with _reranker.search_budget() as budget:
+        try:
+            top = results[:20]
+            # Same budget as qdrant_ops._ce_rerank: 512 chars scored below using no reranker at all on a 1,048-char median finding.
+            pairs = [(query, str(r.get('text', r.get('content', '')))[:_RERANK_MAX_CHARS]) for r in top]
+            scores = _reranker.score_pairs(ce, pairs, budget, final=True)
+        except Exception as exc:
+            logger.debug('Final CE re-pass failed: %s', exc)
+            _reranker.mark_error(budget, exc)
+            return
+    scored = [(r, sc) for r, sc in zip(top, scores) if sc is not None]
+    if not scored:
+        return
+    for r, sc in scored:
+        r['final_ce_score'] = round(sc, 4)
+    # Rows the budget left unscored keep their order behind the scored ones.
+    results[:20] = (sorted((r for r, _ in scored), key=lambda r: r.get('final_ce_score', -999), reverse=True)
+                    + [r for r, sc in zip(top, scores) if sc is None])
 
 
 _SUPERSEDED_MARK = "[superseded: a later finding replaced this; do not rely on it] "
@@ -9041,6 +9855,7 @@ def _rag_record_access(results: list[dict], query: str) -> None:
 
 
 @mcp.tool()
+@_quarantine_filtered
 def rag_context_search(
     query: str,
     limit: int = 10,
@@ -9058,10 +9873,12 @@ def rag_context_search(
     This tool always uses Qdrant: there is no keyword fallback, and missing
     Qdrant returns ``rag_required``. By default it searches
     ``QDRANT_COLLECTION_PREFIX`` (usually ``"loci_memory"``) plus
-    ``CODE_CHUNKS_COLLECTION`` when configured, then merges results, reranks
+    ``CODE_CHUNKS_COLLECTION`` when configured, plus any names in
+    ``LOCI_RAG_EXTRA_COLLECTIONS`` (comma separated, e.g. ``"ops_logs"`` to make
+    the shipped log index searchable by default), then merges results, reranks
     them with a cross-encoder, and assembles cited context.
 
-    Important default note: the default collections come only from those two env
+    Important default note: the default collections come only from those three env
     vars. The docstring used to claim an ``agent_core_chunks`` default; it never
     existed. On this deployment that collection is a large DAMA telemetry lake,
     mostly GPS points and barely any code, so overriding into it is usually slow
@@ -9071,8 +9888,8 @@ def rag_context_search(
         query: Natural language search query.
         limit: Results per collection (default 10).
         collections: Override the collection list. The default is
-            ``[QDRANT_COLLECTION_PREFIX] + [CODE_CHUNKS_COLLECTION if set]``,
-            not ``agent_core_chunks``.
+            ``[QDRANT_COLLECTION_PREFIX] + [CODE_CHUNKS_COLLECTION if set] +
+            LOCI_RAG_EXTRA_COLLECTIONS``, not ``agent_core_chunks``.
         budget_chars: Max characters in assembled context (default 6000).
         exclude_types: Payload ``type`` values to exclude from
             ``agent_core_chunks``-style results. ``None`` defaults to
@@ -9105,7 +9922,7 @@ def rag_context_search(
     if exclude_types is None:
         exclude_types = ["gps_trajectory"]
 
-    _default_cols = [QDRANT_COLLECTION_PREFIX] + ([_CODE_CHUNKS_COLLECTION] if _CODE_CHUNKS_COLLECTION else [])
+    _default_cols = _rag_default_collections()
     _collections = list(collections) if collections else _default_cols
     client, _col = _get_qdrant()
     qdrant_available = client is not None
@@ -9137,29 +9954,35 @@ def rag_context_search(
         from qdrant_client.models import Filter, FieldCondition, MatchAny
         _agent_filter = Filter(must_not=[FieldCondition(key="type", match=MatchAny(any=exclude_types))])
 
-    # Expansion only widens the candidate pool; the cross-encoder re-ranks against the ORIGINAL query.
-    all_results.extend(_rag_search_collections(_collections, search_queries, limit, _agent_filter, errors))
+    # One rerank budget covers every cross-encoder call of this search (per-candidate passes and the final one).
+    import reranker as _reranker
+    with _reranker.search_budget() as _rerank_budget:
+        # Expansion only widens the candidate pool; the cross-encoder re-ranks against the ORIGINAL query.
+        all_results.extend(_rag_search_collections(_collections, search_queries, limit, _agent_filter, errors))
 
-    # memory_retract keeps the finding's Qdrant point: drop retracted hits by id
-    # before ranking, access tracking and assembly; mark superseded ones.
-    _rfilter = build_recall_filter(
-        MEMORY_DIR,
-        {str(r.get("investigation_id")) for r in all_results if r.get("investigation_id")},
-        with_superseded=True,
-    )
-    all_results, _rag_excluded = _rfilter.split(all_results)
-    # ACL: hits from investigations the caller may not read never reach the context.
-    all_results, _rag_acl_excluded = inv_store._acl_filter_rows(all_results, requesting_agent_id)
+        # memory_retract keeps the finding's Qdrant point: drop retracted hits by id
+        # before ranking, access tracking and assembly; mark superseded ones.
+        _rfilter = build_recall_filter(
+            MEMORY_DIR,
+            {str(r.get("investigation_id")) for r in all_results if r.get("investigation_id")},
+            with_superseded=True,
+        )
+        all_results, _rag_excluded = _rfilter.split(all_results)
+        # ACL: hits from investigations the caller may not read never reach the context.
+        all_results, _rag_acl_excluded = inv_store._acl_filter_rows(all_results, requesting_agent_id)
+        # Quarantine hits never reach the assembled context string (the tool-level filter only sees JSON items).
+        _rag_quarantined = sum(1 for r in all_results if _quarantine_item(r))
+        all_results = [r for r in all_results if not _quarantine_item(r)]
 
-    # Findings only — agent_core_chunks is static knowledge, not time-sensitive.
-    if decay:
-        _rag_apply_decay(all_results)
+        # Findings only — agent_core_chunks is static knowledge, not time-sensitive.
+        if decay:
+            _rag_apply_decay(all_results)
 
-    # Merge-sort by score descending across all collections
-    all_results.sort(key=lambda r: float(r.get("score") or 0.0), reverse=True)
+        # Merge-sort by score descending across all collections
+        all_results.sort(key=lambda r: float(r.get("score") or 0.0), reverse=True)
 
-    # Final cross-encoder re-pass for consistent cross-collection ranking
-    _rag_cross_encode(all_results, query)
+        # Final cross-encoder re-pass for consistent cross-collection ranking
+        _rag_cross_encode(all_results, query)
 
     # Best-effort: access-tracking failures must never block the response.
     _rag_record_access(all_results, query)
@@ -9184,12 +10007,20 @@ def rag_context_search(
     ctx["collections_failed"] = sorted(_failed_cols)
     ctx["excluded_retracted"] = len(_rag_excluded)
     ctx["excluded_acl"] = _rag_acl_excluded
+    if _rag_quarantined:
+        ctx["excluded_quarantine"] = _rag_quarantined
     ctx["retraction_filter"] = _rfilter.status()
     ctx["qdrant_available"] = True
     if expansion_info is not None:
         ctx["query_expansion"] = expansion_info
     if errors:
         ctx["collection_errors"] = errors
+    # Say so when reranking was cut short: the ordering is then partly bi-encoder, not cross-encoder.
+    # (absent when no cross-encoder ran, so a search without one keeps its response shape).
+    if _rerank_budget.scored or _rerank_budget.skipped or _rerank_budget.degraded:
+        ctx["rerank"] = _rerank_budget.summary()
+    if _rerank_budget.degraded:
+        ctx["rerank_degraded"] = True
     return json.dumps(ctx, indent=2)
 
 
@@ -9419,6 +10250,7 @@ def _surface_rows(top_results: list[dict], ctx_prefix: str, investigation_id: Op
 
 
 @mcp.tool()
+@_quarantine_filtered
 def memory_surface(
     context: str,
     investigation_id: Optional[str] = None,
@@ -9527,6 +10359,8 @@ def memory_surface(
         candidates, _surface_excluded = _rfilter.split(candidates)
         # ACL: never surface findings from an investigation the caller cannot read.
         candidates, _surface_acl_excluded = inv_store._acl_filter_rows(candidates)
+        # Quarantine hits are dropped before top_k is taken, so they can neither surface nor crowd others out.
+        candidates = [r for r in candidates if not _quarantine_item(r)]
 
         # Apply lower score threshold (0.25) to allow tangentially relevant findings
         _SURFACE_SCORE_THRESHOLD = 0.25
@@ -9607,7 +10441,7 @@ def _find_most_recent_investigation() -> tuple[str, list[dict]] | tuple[None, No
         best_id = None
         best_ts = ""
         for d in MEMORY_DIR.iterdir():
-            if not d.is_dir():
+            if not d.is_dir() or _is_quarantine(d.name):   # quarantine data never reaches the causal graph
                 continue
             try:
                 manifest = _load_manifest(d.name)
@@ -9855,6 +10689,68 @@ _CONSOLIDATION_QUALITY_AUDIT_SAMPLE_LIMIT = 5
 def _load_mnemosyne_class():
     from mnemosyne.core.memory import Mnemosyne
     return Mnemosyne
+
+
+def _load_mnemosyne_beam_module():
+    """mnemosyne.core.beam (holds SLEEP_BATCH_SIZE), or None if unavailable."""
+    try:
+        from mnemosyne.core import beam
+    except ImportError:
+        return None
+    return beam
+
+
+def _capped_sleep_all_sessions(m, dry_run: bool):
+    """m.sleep_all_sessions with at most LOCI_CONSOLIDATE_MAX_ITEMS_PER_SUMMARY
+    items per summary (finding 09edf83a); see consolidation_cap."""
+    import consolidation_cap as _cc
+    cap = _cc.max_items_per_summary()
+    passes = _cc.max_passes()
+    budget = _cc.time_budget_s()
+    beam_module = _load_mnemosyne_beam_module()
+    chrono_sql = getattr(beam_module, "_SQL_CHRONO_TS", None) or "timestamp"
+    import conflict_llm as _cl
+    detector = _load_mnemosyne_conflict_detector()
+    conflict_cfg = _cl.config_from_env(os.environ)
+    if detector is None:
+        result = _capped_run(_cc, m, dry_run, cap, beam_module, chrono_sql, passes, budget)
+        result["conflict_llm"] = {"enabled": False, "reason": "mnemosyne conflict detector unavailable"}
+        return result
+    # conflict_validation holds consolidation_cap._LOCK (re-entrant) from
+    # patching the detector's module globals to restoring them; the capped run
+    # inside takes the same lock again.
+    with _cl.conflict_validation(conflict_cfg, detector, beam_module) as stats:
+        result = _capped_run(_cc, m, dry_run, cap, beam_module, chrono_sql, passes, budget)
+    result["conflict_llm"] = stats.as_dict()
+    return result
+
+
+def _load_mnemosyne_conflict_detector():
+    """mnemosyne.core.llm_conflict_detector, or None if unavailable."""
+    try:
+        from mnemosyne.core import llm_conflict_detector
+    except ImportError:
+        return None
+    return llm_conflict_detector
+
+
+def _capped_run(_cc, m, dry_run, cap, beam_module, chrono_sql, passes, budget):
+    return _cc.capped_sleep_all_sessions(
+        m,
+        dry_run=dry_run,
+        cap=cap,
+        beam_module=beam_module,
+        order_rows=lambda ids: _cc.sqlite_order_rows(m.beam.conn, ids, chrono_sql),
+        max_passes=passes,
+        session_sleep=_mnemosyne_session_sleeper(m),
+        time_budget_s=budget,
+    )
+
+
+def _mnemosyne_session_sleeper(m):
+    """Per-session sleep for passes 2..N (see consolidation_cap.library_session_sleeper)."""
+    import consolidation_cap as _cc
+    return _cc.library_session_sleeper(getattr(m, "beam", None))
 
 
 def _row_value(row, key: str, index: int = 0):
@@ -10308,7 +11204,18 @@ def memory_consolidate(dry_run: bool = False) -> str:
     import json as _json
     causal_edges_inferred = 0
     min_findings_for_causal = 3
+    # Bound inside the try, so a failed import is a status:error payload; until
+    # then `except ()` matches nothing.
+    _busy: "type[BaseException] | tuple" = ()
     try:
+        import consolidation_cap as _cc
+        _busy = _cc.ConsolidationBusy
+        _cc.max_items_per_summary()  # a bad cap/passes/budget fails before anything runs
+        _cc.max_passes()
+        _cc.time_budget_s()
+        _cc.lock_timeout_s()
+        import conflict_llm as _cl
+        _cl.config_from_env(os.environ)  # a bad LOCI_CONFLICT_LLM_* fails before anything runs
         Mnemosyne = _load_mnemosyne_class()
         m = Mnemosyne()
         inv_id: str | None = None
@@ -10331,7 +11238,7 @@ def memory_consolidate(dry_run: bool = False) -> str:
         quality_audit: dict | None = None
         if not dry_run:
             audit_baseline_rowid = _snapshot_sleep_consolidation_rowid(m)
-        result = m.sleep_all_sessions(dry_run=dry_run)
+        result = _capped_sleep_all_sessions(m, dry_run)
         _event_log_append({"op": "consolidate", "dry_run": dry_run,
                            "result_summary": str(result)[:200] if result else ""})
 
@@ -10352,6 +11259,8 @@ def memory_consolidate(dry_run: bool = False) -> str:
             "dry_run": dry_run,
             "result": result if isinstance(result, dict) else str(result),
             "causal_edges_inferred": causal_edges_inferred,
+            # The one Mnemosyne DB this pass read; other banks are separate files.
+            "bank_db": str(getattr(getattr(m, "beam", None), "db_path", "") or ""),
             "consolidation_aggregation": {
                 "method": "deterministic_sleep_summary_plus_slow_threshold",
                 "default_min_findings_for_causal": 3,
@@ -10404,6 +11313,10 @@ def memory_consolidate(dry_run: bool = False) -> str:
                 logger.debug("memory_consolidate slow-neuromod update failed (fail-open): %r", exc)
 
         return _json.dumps(payload)
+    except _busy as e:
+        # Another run holds the lock: nothing ran, say so instead of waiting.
+        return _json.dumps({"status": "busy", "error": str(e), "dry_run": dry_run,
+                            "causal_edges_inferred": causal_edges_inferred})
     except Exception as e:
         try:
             if not dry_run:
@@ -10934,6 +11847,8 @@ def _change_finding_tier(investigation_id: str, finding_id: str, new_tier: str) 
     """
     if new_tier not in {"hot", "warm", "cold"}:
         return {"error": "tier must be one of: hot, warm, cold"}
+    if _is_quarantine(investigation_id) and new_tier != "cold":
+        return {"error": "quarantine findings stay cold; promote by copying into a trusted investigation"}
 
     findings_path = _inv_dir(investigation_id) / "findings.jsonl"
 
@@ -10998,12 +11913,13 @@ def _change_finding_tier(investigation_id: str, finding_id: str, new_tier: str) 
                     logger.warning("Qdrant delete failed (demote to cold) — JSONL updated: %s", exc)
                     result.update(ok=False, qdrant_removed=False, degraded=True,
                                   error=f"tier recorded as cold but the Qdrant point was not removed: {exc}")
-        elif old_tier == "hot":
-            # hot -> hot/warm: the point is already indexed; nothing to re-assert.
+        elif old_tier == "hot" and new_tier != "hot":
+            # hot -> warm: the point is already indexed; nothing to re-assert.
             pass
         else:
-            # cold -> warm/hot re-indexes; warm -> hot and a same-tier retry
-            # re-assert the point (upsert is idempotent).
+            # cold -> warm/hot re-indexes; warm -> hot and any same-tier retry
+            # (including hot -> hot after a failed promote) re-assert the point
+            # (upsert is idempotent).
             indexed = bool(_qdrant_upsert(finding_id, text, target))
             result["qdrant_indexed"] = indexed
             if not indexed:
@@ -11188,7 +12104,19 @@ def memory_promote(investigation_id: str, finding_id: str, tier: str, requesting
     if _acl_denied:
         return _acl_denied
     try:
+        gate = None
+        if tier != "cold":
+            try:
+                import memory_adjudicate as _adj
+                gate = _adj.verify_gate(investigation_id, finding_id)   # off unless LOCI_PROMOTE_TEACHER_VERIFY
+            except Exception as exc:  # noqa: BLE001 - the gate fails open
+                logger.debug("promote verify gate failed (fail-open): %r", exc)
+        if gate and gate.get("block"):
+            return json.dumps({"finding_id": finding_id, "ok": False, "blocked": "teacher_verify_unsupported",
+                               "teacher_verify": gate}, indent=2)
         result = _change_finding_tier(investigation_id, finding_id, tier)
+        if gate:
+            result["teacher_verify"] = gate
         return json.dumps(result, indent=2)
     except Exception as exc:
         return json.dumps({"error": str(exc)})
@@ -11337,7 +12265,7 @@ def investigation_reason(
     if not (question or "").strip():
         return json.dumps({"error": "question is required."})
     if not _llm.llm_available():
-        return json.dumps({"error": "No LLM endpoint available. Set OLLAMA_BASE_URL "
+        return json.dumps({"error": "No LLM endpoint available. Set [llm].url, OLLAMA_BASE_URL "
                                     "or a provider key (ANTHROPIC_API_KEY / GITHUB_COPILOT_OAUTH_TOKEN)."})
 
     n = max(1, min(int(perspectives or 3), len(_REASON_MANDATES)))
@@ -11701,6 +12629,9 @@ def memory_hints_resource(investigation_id: str) -> str:
     Fail-open: returns a JSON error payload on any exception rather than
     raising, so resource reads never crash the server.
     """
+    # The resource returns the same data as the memory_hints tool, so the tool allowlist covers it too.
+    if _tool_allowlist is not None and "memory_hints" not in _tool_allowlist:
+        return json.dumps({"error": "memory_hints is not in LOCI_MCP_TOOL_ALLOWLIST"})
     try:
         manifest = _load_manifest(investigation_id)
         if not manifest:
@@ -12207,6 +13138,7 @@ def memory_route(
             metrics=metrics,
             excluded_retracted=len(_route_retracted),
             excluded_acl=_route_acl_excluded,
+            include_trace=include_trace,
         )
         try:
             route_signal = 0.0
@@ -12256,14 +13188,20 @@ def _route_trace_policy(agent_id, top_k, deduplicate, homeostasis: dict, slow_mo
 # call memory_route(include_trace=True) and audit_log by hand.
 #
 # LOCI_ROUTE_TRACE_AUDIT_RATE is the fraction of memory_route calls traced, 0..1.
-# Default 0 (off): the audit-lane readers take the newest global receipts, so
-# traces written at a high rate can push other receipts out of that window.
+# Default 1 (every call). It was 0 because the audit-lane readers took the newest
+# N global entries unfiltered, so traces could push other receipts out of that
+# window; the readers now filter before the window (_collect_recent_global_audit
+# predicate), so that reason is gone. A trace is ids, scores and overlap edges
+# (~1-2 KB). Live, the 5% sample produced 4 traces in 70 days (~80 calls), far
+# below the decisions policy-optimize needs; at 1.0 every call is replayable.
+# include_trace=True is always recorded, whatever the rate.
 #
-# A sampled trace holds ids, scores, tiers and counts only. The query is reduced
-# to its length; the candidate texts are replaced by their pairwise word-overlap
+# A sampled trace holds the query (bounded to tool_audit.MAX_QUERY_CHARS), ids,
+# scores, tiers and counts. The candidate texts are replaced by their pairwise word-overlap
 # at or above ROUTE_TRACE_OVERLAP_FLOOR, which is all dedup replay needs for any
 # threshold at or above that floor.
 ROUTE_TRACE_AUDIT_SOURCE = "route_trace_sampler"
+ROUTE_TRACE_AUDIT_RATE_DEFAULT = 1.0
 ROUTE_TRACE_VERSION = 2
 ROUTE_TRACE_OVERLAP_FLOOR = 0.5
 _route_trace_rng = random.Random()
@@ -12272,7 +13210,7 @@ _route_trace_rng = random.Random()
 def _route_trace_audit_rate() -> float:
     raw = os.environ.get("LOCI_ROUTE_TRACE_AUDIT_RATE", "")
     try:
-        rate = float(raw) if raw.strip() else 0.0
+        rate = float(raw) if raw.strip() else ROUTE_TRACE_AUDIT_RATE_DEFAULT
     except ValueError:
         return 0.0
     if not math.isfinite(rate):
@@ -12317,11 +13255,16 @@ def _audit_route_trace_sample(
     metrics: dict,
     excluded_retracted: int,
     excluded_acl: int,
+    include_trace: bool = False,
 ) -> bool:
-    """Write a sampled memory_route decision to the global audit log. Fail-open."""
+    """Write a memory_route decision to the global audit log. Fail-open.
+
+    Sampled at LOCI_ROUTE_TRACE_AUDIT_RATE; always written when the caller asked
+    for the trace (include_trace=True).
+    """
     try:
         rate = _route_trace_audit_rate()
-        if rate <= 0.0 or _route_trace_rng.random() >= rate:
+        if not include_trace and (rate <= 0.0 or _route_trace_rng.random() >= rate):
             return False
         routed_ids = [
             {
@@ -12333,9 +13276,10 @@ def _audit_route_trace_sample(
             for h in routed_hits
         ]
         output = {
-            # Never the query text. Replay derives the drives from policy.drive_state,
-            # which already includes the keyword-derived values.
-            "query": "",
+            # Replay derives the drives from policy.drive_state (which already includes
+            # the keyword-derived values); the query is kept so a replayed decision
+            # can be read and graded. Bounded like a dispatch receipt's query.
+            "query": tool_audit.query_text({"query": query}),
             "query_features": {"chars": len(query or ""), "tokens": len(str(query or "").split())},
             "routed": routed_ids,
             "count": len(routed_ids),
@@ -12353,6 +13297,7 @@ def _audit_route_trace_sample(
         }
         entry = {
             "ts": _now(),
+            "receipt_id": f"rcpt-{datetime.now(timezone.utc).strftime('%Y%m%d')}-{uuid.uuid4().hex[:12]}",
             "created_at_ts": int(datetime.now(timezone.utc).timestamp()),
             "tool": "memory_route",
             "source": ROUTE_TRACE_AUDIT_SOURCE,
@@ -12363,6 +13308,7 @@ def _audit_route_trace_sample(
                 "agent_id": agent_id,
                 "drive_state_given": bool(drive_state_given),
                 "sample_rate": rate,
+                "include_trace": bool(include_trace),
             }),
             "output": json.dumps(output),
             "evidence_provenance_tier": DETERMINISTIC_DERIVED,
@@ -12415,6 +13361,18 @@ def _route_trace_dedup_exact(decision: dict, overlap_fn, deduplicate: bool, dedu
         return True
     floor = _safe_float(decision.get("overlap_floor"), 0.0)
     return _safe_float(dedup_threshold, 0.80) >= floor
+
+
+def _is_route_replay_entry(entry: dict) -> bool:
+    """Audit entries the route replay/optimize tools read: route traces and consolidation outcomes.
+
+    A dispatch receipt for memory_route (source tool_dispatch) holds a truncated
+    output preview, not a trace, so it is not a replayable decision.
+    """
+    tool = entry.get("tool")
+    if tool == "memory_route":
+        return entry.get("source") != tool_audit.SOURCE
+    return tool == "memory_consolidate"
 
 
 def _route_counterfactual_decisions_from_audit(entries: list[dict], limit: int) -> tuple[list[dict], int]:
@@ -12484,10 +13442,12 @@ def memory_route_counterfactual_simulate(
     """
     try:
         if investigation_id:
-            entries = list(reversed(_read_jsonl(_inv_dir(investigation_id) / "audit.jsonl")))
+            entries = [e for e in reversed(_read_jsonl(_inv_dir(investigation_id) / "audit.jsonl"))
+                       if isinstance(e, dict) and _is_route_replay_entry(e)]
             source = f"investigation:{investigation_id}"
         else:
-            entries = _collect_recent_global_audit(limit=max(int(limit) * 10, 100), days=7)
+            entries = _collect_recent_global_audit(limit=max(int(limit) * 10, 100), days=7,
+                                                   predicate=_is_route_replay_entry)
             source = "global_recent_audit"
 
         decisions, skipped_missing_trace = _route_counterfactual_decisions_from_audit(entries, limit)
@@ -12921,10 +13881,12 @@ def memory_route_policy_optimize(
     """
     try:
         if investigation_id:
-            entries = list(reversed(_read_jsonl(_inv_dir(investigation_id) / "audit.jsonl")))
+            entries = [e for e in reversed(_read_jsonl(_inv_dir(investigation_id) / "audit.jsonl"))
+                       if isinstance(e, dict) and _is_route_replay_entry(e)]
             source = f"investigation:{investigation_id}"
         else:
-            entries = _collect_recent_global_audit(limit=max(int(limit) * 20, 200), days=max(1, int(days)))
+            entries = _collect_recent_global_audit(limit=max(int(limit) * 20, 200), days=max(1, int(days)),
+                                                   predicate=_is_route_replay_entry)
             source = f"global_recent_audit_{max(1, int(days))}d"
 
         decisions, skipped_missing_trace = _route_counterfactual_decisions_from_audit(entries, limit)
@@ -13092,6 +14054,7 @@ investigation_tools.register(mcp, lambda: MEMORY_DIR, {
     "_compute_self_check": _compute_self_check,
     "_event_log_append": _event_log_append,
     "_qdrant_upsert": _qdrant_upsert,
+    "_tier_grant_error": _tier_grant_error,
 })
 # These resolve their helpers in investigation_tools' namespace: patch investigation_tools.<helper>, not server.<helper>.
 from investigation_tools import (  # noqa: E402,F401
@@ -13182,6 +14145,144 @@ class _BearerAuthMiddleware:
         else:
             scope.pop(caller_identity.SCOPE_KEY, None)
         await self._app(scope, receive, send)
+
+
+try:
+    from mcp.tools import register_all as _register_all
+except ImportError:
+    from tools import register_all as _register_all  # type: ignore[no-redef]
+_register_all(mcp)
+
+
+try:
+    from adherence import AdherenceStore, PolicyAdherenceRecord
+    _ADHERENCE_AVAILABLE = True
+except ImportError:  # pragma: no cover - adherence module optional at import time
+    AdherenceStore = PolicyAdherenceRecord = None  # type: ignore
+    _ADHERENCE_AVAILABLE = False
+
+
+@mcp.tool()
+def policy_adherence_record(
+    policy_id: str,
+    call_id: str,
+    tier_requested: str,
+    model_requested: str,
+    model_used: str,
+    was_downgraded: bool,
+    r_cor: float,
+    r_step: float = -0.01,
+) -> str:
+    """Record one call's policy adherence data (tier routing + correctness signal).
+
+    Rows go to ``manual/<policy_id>.jsonl``: reported, never evolution steps. With the ``call_id`` of a call that
+    litellm_call(policy_id=...) governed (its result's ``policy.call_id``) and made by the same caller, this is
+    an outcome label instead (``labels/<policy_id>.jsonl``): its r_cor (0..1, latest wins) replaces that call's
+    graded r_cor in DRPG evolution. Only a transport-bound owner of the policy may label: an unbound caller gets
+    ``status: "unbound_caller"``, a caller not in the policy's owners ``status: "not_owner"``, a refused or
+    ungraded call (never graded, so a label could not apply) ``status: "not_graded"``, and nothing is written. Another caller's call, and any call whose caller was not identified, is refused. A label for a governed call that has rotated out of the evolution window returns
+    ``status: "rotated_out"`` and writes nothing."""
+    if not _ADHERENCE_AVAILABLE:
+        return json.dumps({"error": "adherence module unavailable"})
+    try:
+        rec = PolicyAdherenceRecord(
+            policy_id=policy_id,
+            call_id=call_id,
+            tier_requested=tier_requested,
+            model_requested=model_requested,
+            model_used=model_used,
+            was_downgraded=was_downgraded,
+            r_cor=r_cor,
+            r_step=r_step,
+        )
+        store = AdherenceStore()
+        try:
+            from adherence import UNOWNED_SUBDIR, is_governed, read_records, record_label, rotated_out_call
+            names_a_call = any(is_governed(r) and r.call_id == call_id
+                               for d in (store.adherence_dir, store.adherence_dir / UNOWNED_SUBDIR)
+                               for r in read_records(d, policy_id, 5000))
+            rotated_out = not names_a_call and rotated_out_call(store.adherence_dir, policy_id, call_id)
+        except ValueError:
+            names_a_call = rotated_out = False  # not a safe policy id: record_manual below refuses it
+        if rotated_out:
+            return json.dumps({"recorded": False, "policy_id": policy_id, "call_id": call_id, "status": "rotated_out",
+                               "error": f"call {call_id} has rotated out of the evolution window; not labelled"})
+        if names_a_call:
+            from loci.policy import PolicyBackend, policy_owners
+            caller, caller_bound = caller_identity.caller_binding()
+            ok, reason = record_label(store.adherence_dir, policy_id, call_id, r_cor, caller,
+                                      caller_bound=caller_bound, owners=policy_owners(PolicyBackend().load(policy_id)))
+            out = {"recorded": ok, "policy_id": policy_id, "call_id": call_id}
+            out.update({"label": True} if ok else {"error": reason})
+            if not ok and reason.startswith(("unbound_caller:", "not_owner:", "not_graded:")):
+                out["status"] = reason.split(":", 1)[0]
+            return json.dumps(out)
+        recorded = store.record_manual(rec)
+        return json.dumps({"recorded": recorded, "policy_id": policy_id, "call_id": call_id})
+    except Exception as exc:
+        return json.dumps({"error": str(exc)})
+
+
+@mcp.tool()
+def policy_adherence_report(
+    policy_id: str,
+    min_records: int = 5,
+) -> str:
+    """Compute adherence confidence report for a policy: effective/ineffective/monitoring."""
+    if not _ADHERENCE_AVAILABLE:
+        return json.dumps({"error": "adherence module unavailable"})
+    try:
+        from loci.policy import PolicyBackend, policy_owners
+        owners = policy_owners(PolicyBackend().load(policy_id))
+        report = AdherenceStore().compute_report(policy_id, min_records, owners=owners)
+        return json.dumps(report)
+    except Exception as exc:
+        return json.dumps({"error": str(exc)})
+
+
+# The allowlist in force, or None when every tool is served. Set once by main().
+_tool_allowlist: Optional[frozenset] = None
+
+
+def _apply_tool_allowlist() -> None:
+    """Serve only the tools named in ``LOCI_MCP_TOOL_ALLOWLIST`` (comma-separated), on every transport.
+
+    Unlisted tools are removed from the server, so they are neither listed nor callable. Unset or
+    empty serves everything. A value that names no tool, or names one that does not exist, stops
+    startup: an operator who asked for a restriction must not get the full surface, or a silently
+    smaller one, because of a typo.
+    """
+    global _tool_allowlist
+    raw = os.environ.get("LOCI_MCP_TOOL_ALLOWLIST", "")
+    if not raw.strip():
+        _tool_allowlist = None
+        return
+    allowed = frozenset(name.strip() for name in raw.split(",") if name.strip())
+    if not allowed:
+        raise SystemExit("refusing to start: LOCI_MCP_TOOL_ALLOWLIST is set but names no tool")
+    registered = {tool.name for tool in mcp._tool_manager.list_tools()}
+    unknown = sorted(allowed - registered)
+    if unknown:
+        raise SystemExit(f"refusing to start: LOCI_MCP_TOOL_ALLOWLIST names unknown tools: {', '.join(unknown)}")
+    if not hasattr(mcp, "remove_tool"):
+        raise SystemExit("refusing to start: this mcp SDK cannot remove tools; upgrade it or unset "
+                         "LOCI_MCP_TOOL_ALLOWLIST")
+    for name in sorted(registered - allowed):
+        mcp.remove_tool(name)
+    # offload_tool_loop calls tools itself, so it gets only the allowed ones too.
+    offload_loop.bind_tools({n: f for n, f in offload_loop._TOOLS.items() if n in allowed}, lambda: MEMORY_DIR)
+    _tool_allowlist = allowed
+    logger.info("LOCI_MCP_TOOL_ALLOWLIST: serving %d of %d tools", len(allowed), len(registered))
+
+
+# Applied at import, after the last registration, so launchers that skip main() (server.mcp.run(), `fastmcp run`) are limited too.
+_apply_tool_allowlist()
+
+# The server's cwd is its deploy checkout, not the work of whoever called it: its LiteLLM calls must not claim that
+# checkout's branch as their x-loci-session (the proxy's merge labeller would credit it). An explicit session
+# (litellm_call's `session`, LOCI_SESSION) still goes out. Applied at import, like the allowlist above.
+from loci import litellm_client as _loci_litellm_client  # noqa: E402
+_loci_litellm_client.SESSION_FROM_CWD = False
 
 
 def main() -> None:

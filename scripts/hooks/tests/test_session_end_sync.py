@@ -70,7 +70,7 @@ def hook(paths):
     return load_hook({
         "LOCI_STATE_DB": paths["db"],
         "LOCI_SYNC_CACHE": paths["cache"],
-        "LOCI_INVESTIGATIONS_DIR": paths["loci"],
+        "LOCI_MEMORY_DIR": paths["loci"],
     })
 
 
@@ -782,7 +782,7 @@ def test_ensure_collection_patch_failure_is_completely_silent(hook, capsys):
 # ---------------------------------------------------------------------------
 
 def write_findings(hook, inv, records):
-    d = pathlib.Path(hook.os.environ["LOCI_INVESTIGATIONS_DIR"]) / inv
+    d = pathlib.Path(hook.os.environ["LOCI_MEMORY_DIR"]) / inv
     d.mkdir(parents=True, exist_ok=True)
     f = d / "findings.jsonl"
     f.write_text("\n".join(
@@ -793,7 +793,7 @@ def write_findings(hook, inv, records):
 
 @pytest.fixture
 def inv_env(hook, paths, monkeypatch):
-    monkeypatch.setenv("LOCI_INVESTIGATIONS_DIR", paths["loci"])
+    monkeypatch.setenv("LOCI_MEMORY_DIR", paths["loci"])
     return hook
 
 
@@ -801,10 +801,218 @@ def gap(fid, text="t", tags=("wiring_obligation",), rt="gap"):
     return {"id": fid, "text": text, "tags": list(tags), "record_type": rt}
 
 
-def test_wiring_missing_findings_file_returns_empty_and_leaves_payload_alone(inv_env):
+def test_wiring_missing_findings_file_is_reported_not_read_as_clean(inv_env, capsys):
+    """A findings file that is not there means the check looked in the wrong
+    place (or the investigation does not exist): it could not run. Reading that
+    as "nothing outstanding" is how this check reported all clear for months."""
+    payload = {"a": 1}
+    assert inv_env._check_wiring_obligations("nope", payload) is None
+    assert payload == {"a": 1}
+    err = capsys.readouterr().err
+    expected = os.path.join(inv_env.os.environ["LOCI_MEMORY_DIR"], "nope", "findings.jsonl")
+    assert f"wiring-obligation check: no findings file at {expected}" in err
+
+
+def test_wiring_started_investigation_without_findings_is_clean(inv_env, capsys):
+    """investigation_start writes only manifest.json; until the first finding
+    there is no findings.jsonl. That is checked-and-empty, not a failure."""
+    d = pathlib.Path(inv_env.os.environ["LOCI_MEMORY_DIR"]) / "newinv"
+    d.mkdir(parents=True)
+    (d / "manifest.json").write_text(json.dumps({"investigation_id": "newinv"}))
+    payload = {"a": 1}
+    assert inv_env._check_wiring_obligations("newinv", payload) == ""
+    assert payload == {"a": 1}
+    assert capsys.readouterr().err == ""
+
+
+def test_wiring_dir_without_manifest_or_findings_cannot_run(inv_env, capsys):
+    """Twin of the manifest-only case: an empty dir is not a started investigation."""
+    d = pathlib.Path(inv_env.os.environ["LOCI_MEMORY_DIR"]) / "newinv"
+    d.mkdir(parents=True)
+    assert inv_env._check_wiring_obligations("newinv", {}) is None
+    expected = os.path.join(inv_env.os.environ["LOCI_MEMORY_DIR"], "newinv", "findings.jsonl")
+    assert f"wiring-obligation check: no findings file at {expected}" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("bad", ["", "   ", "undefined", "Null", "../escape", "a/b", "x" * 256])
+def test_wiring_invalid_investigation_id_cannot_run(inv_env, capsys, bad):
+    """Validated like inv_store._validated_investigation_id; a bad id is reported,
+    never joined into a path."""
+    assert inv_env._check_wiring_obligations(bad, {}) is None
+    assert "wiring-obligation check: invalid investigation id" in capsys.readouterr().err
+
+
+def test_wiring_investigation_id_is_stripped(inv_env):
+    """Twin: a padded valid id is stripped and checked like the server would."""
+    write_findings(inv_env, "inv1", [gap("f1", "padded")])
+    payload = {}
+    assert inv_env._check_wiring_obligations("  inv1\n", payload) == " | ⚠ UNRESOLVED WIRING OBLIGATIONS: 1"
+    assert payload["unresolved_wiring_obligation_samples"] == ["padded"]
+
+
+def test_active_investigation_env_is_stripped(paths):
+    h = load_hook({"LOCI_ACTIVE_INVESTIGATION": "  inv1 \n"})
+    assert h.ACTIVE_INV == "inv1"
+
+
+def test_wiring_present_findings_file_without_obligations_is_clean(inv_env, capsys):
+    """Positive twin of the missing-file test: same call, file present, "" not None."""
+    write_findings(inv_env, "nope", [gap("f1", tags=["other"])])
     payload = {"a": 1}
     assert inv_env._check_wiring_obligations("nope", payload) == ""
     assert payload == {"a": 1}
+    assert capsys.readouterr().err == ""
+
+
+def _seed_memory_dir(root: pathlib.Path, inv: str, text: str) -> None:
+    (root / inv).mkdir(parents=True, exist_ok=True)
+    (root / inv / "findings.jsonl").write_text(json.dumps(gap("f1", text)) + "\n")
+
+
+def test_wiring_reads_the_servers_memory_dir_by_default(hook, tmp_path, monkeypatch):
+    """The server keeps investigations under LOCI_MEMORY_DIR (legacy_env.memory_dir()),
+    not ~/.loci/investigations. Without an explicit override the hook reads there."""
+    mem = tmp_path / "memory-sessions"
+    _seed_memory_dir(mem, "inv1", "from memory dir")
+    monkeypatch.delenv("HERMES_MEMORY_DIR", raising=False)
+    monkeypatch.setenv("LOCI_MEMORY_DIR", str(mem))
+    payload = {}
+    assert hook._check_wiring_obligations("inv1", payload) == " | ⚠ UNRESOLVED WIRING OBLIGATIONS: 1"
+    assert payload["unresolved_wiring_obligation_samples"] == ["from memory dir"]
+
+
+def test_wiring_reads_the_legacy_hermes_memory_dir_spelling(hook, tmp_path, monkeypatch):
+    mem = tmp_path / "hermes-mem"
+    _seed_memory_dir(mem, "inv1", "hermes spelling")
+    monkeypatch.delenv("LOCI_MEMORY_DIR", raising=False)
+    monkeypatch.setenv("HERMES_MEMORY_DIR", str(mem))
+    payload = {}
+    assert hook._check_wiring_obligations("inv1", payload) == " | ⚠ UNRESOLVED WIRING OBLIGATIONS: 1"
+    assert payload["unresolved_wiring_obligation_samples"] == ["hermes spelling"]
+
+
+@pytest.mark.parametrize("without_legacy_env", [False, True],
+                         ids=["legacy_env", "inline-fallback"])
+@pytest.mark.parametrize("dirs, expected", [
+    ((".loci/memory-sessions", ".hermes/memory-sessions"), ".loci/memory-sessions"),
+    ((".hermes/memory-sessions",), ".hermes/memory-sessions"),
+    ((), ".loci/memory-sessions"),
+])
+def test_wiring_dir_matches_the_servers_resolution_with_no_env(hook, tmp_path, monkeypatch,
+                                                              dirs, expected,
+                                                              without_legacy_env):
+    """With no env override the hook picks the same home-relative dir the server
+    does: ~/.loci/memory-sessions if present, else an existing legacy
+    ~/.hermes/memory-sessions, else the new path. A deployed copy without a
+    sibling legacy_env.py falls back to the same rule inline."""
+    if without_legacy_env:
+        monkeypatch.setattr(hook, "_legacy_memory_dir", None)
+    home = tmp_path / "home"
+    home.mkdir()
+    for d in dirs:
+        (home / d).mkdir(parents=True)
+    for var in ("LOCI_MEMORY_DIR", "HERMES_MEMORY_DIR"):
+        monkeypatch.delenv(var, raising=False)
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("USERPROFILE", str(home))
+    assert pathlib.Path(hook._investigations_dir()) == home / expected
+
+
+def test_wiring_ignores_a_hook_only_investigations_dir(hook, tmp_path, monkeypatch):
+    """The server never reads LOCI_INVESTIGATIONS_DIR, so the hook must not either:
+    one variable set only for the hook would make the two read different dirs."""
+    mem = tmp_path / "memory-sessions"
+    _seed_memory_dir(mem, "inv1", "memory dir copy")
+    other = tmp_path / "override"
+    _seed_memory_dir(other, "inv1", "override copy")
+    monkeypatch.setenv("LOCI_MEMORY_DIR", str(mem))
+    monkeypatch.setenv("LOCI_INVESTIGATIONS_DIR", str(other))
+    payload = {}
+    assert hook._check_wiring_obligations("inv1", payload).endswith(": 1")
+    assert payload["unresolved_wiring_obligation_samples"] == ["memory dir copy"]
+
+
+def test_wiring_reads_utf8_whatever_the_locale(inv_env):
+    """findings.jsonl is UTF-8 (the server decodes it so); a cp1252 default
+    decoding raised on bytes like 0x81 (U+0101 is c4 81) and reported FAILED."""
+    d = pathlib.Path(inv_env.os.environ["LOCI_MEMORY_DIR"]) / "inv1"
+    d.mkdir(parents=True)
+    rows = [gap("f1", "\u0101 wire \u2190 \u274c \u010d \u0416")]
+    (d / "findings.jsonl").write_bytes(
+        ("\n".join(json.dumps(r, ensure_ascii=False) for r in rows) + "\n").encode("utf-8"))
+    payload = {}
+    assert inv_env._check_wiring_obligations("inv1", payload) == " | \u26a0 UNRESOLVED WIRING OBLIGATIONS: 1"
+    assert payload["unresolved_wiring_obligation_samples"] == ["\u0101 wire \u2190 \u274c \u010d \u0416"]
+
+
+def test_wiring_undecodable_bytes_are_replaced_not_fatal(inv_env):
+    """Twin: invalid UTF-8 is decoded with replacement, as the server does."""
+    d = pathlib.Path(inv_env.os.environ["LOCI_MEMORY_DIR"]) / "inv1"
+    d.mkdir(parents=True)
+    (d / "findings.jsonl").write_bytes(
+        b'{"id": "f1", "text": "bad \xff byte", "record_type": "gap", "tags": ["wiring_obligation"]}\n')
+    payload = {}
+    assert inv_env._check_wiring_obligations("inv1", payload) == " | \u26a0 UNRESOLVED WIRING OBLIGATIONS: 1"
+    assert payload["unresolved_wiring_obligation_samples"] == ["bad \ufffd byte"]
+
+
+@pytest.mark.parametrize("sep", ["\u2028", "\u2029", "\u0085", "\r", "\x0b"])
+def test_wiring_splits_lines_like_str_splitlines(inv_env, sep):
+    """The server splits with str.splitlines; records separated only by one of
+    its other line breaks are two records on both sides."""
+    d = pathlib.Path(inv_env.os.environ["LOCI_MEMORY_DIR"]) / "inv1"
+    d.mkdir(parents=True)
+    text = sep.join(json.dumps(r) for r in [gap("f1", "one"), gap("f2", "two")]) + "\n"
+    (d / "findings.jsonl").write_bytes(text.encode("utf-8"))
+    payload = {}
+    assert inv_env._check_wiring_obligations("inv1", payload) == " | \u26a0 UNRESOLVED WIRING OBLIGATIONS: 2"
+    assert payload["unresolved_wiring_obligation_samples"] == ["two", "one"]
+
+
+@pytest.mark.parametrize("row", ["[1, 2]", "3", '"text"', "null"])
+def test_wiring_skips_a_non_dict_row(inv_env, row):
+    write_findings(inv_env, "inv1", [gap("f1", "kept"), row])
+    payload = {}
+    assert inv_env._check_wiring_obligations("inv1", payload) == " | \u26a0 UNRESOLVED WIRING OBLIGATIONS: 1"
+    assert payload["unresolved_wiring_obligation_samples"] == ["kept"]
+
+
+def test_wiring_counts_a_gap_that_only_carries_the_type_field(inv_env):
+    """wiring_obligation_list treats record_type falling back to type as the kind;
+    the hook must count the same records the tool lists as unresolved."""
+    write_findings(inv_env, "inv1", [
+        {"id": "f1", "text": "type only", "tags": ["wiring_obligation"], "type": "gap"},
+        {"id": "f2", "text": "type observed", "tags": ["wiring_obligation"], "type": "observed"},
+    ])
+    payload = {}
+    assert inv_env._check_wiring_obligations("inv1", payload) == " | ⚠ UNRESOLVED WIRING OBLIGATIONS: 1"
+    assert payload["unresolved_wiring_obligation_samples"] == ["type only"]
+
+
+def test_wiring_comma_string_tags_match_whole_tags_only(inv_env):
+    """Tags stored as a comma string are split like wiring_obligation_list does:
+    'wiring_obligation_resolved' alone is not 'wiring_obligation'."""
+    write_findings(inv_env, "inv1", [
+        {"id": "f1", "text": "string tag", "tags": "class:X, wiring_obligation", "record_type": "gap"},
+        {"id": "f2", "text": "substring only", "tags": "wiring_obligation_resolved", "record_type": "gap"},
+    ])
+    payload = {}
+    assert inv_env._check_wiring_obligations("inv1", payload) == " | ⚠ UNRESOLVED WIRING OBLIGATIONS: 1"
+    assert payload["unresolved_wiring_obligation_samples"] == ["string tag"]
+
+
+def test_wiring_a_resolved_obligation_is_not_counted_but_its_open_sibling_is(inv_env):
+    """wiring_obligation_resolve appends an observed copy with the same id; the
+    newest record wins, so the resolved one drops out and the open one stays."""
+    write_findings(inv_env, "inv1", [
+        gap("f1", "will be resolved"),
+        gap("f2", "still open"),
+        {"id": "f1", "text": "will be resolved | RESOLVED: x", "record_type": "observed",
+         "type": "observed", "tags": ["wiring_obligation", "wiring_obligation_resolved"]},
+    ])
+    payload = {}
+    assert inv_env._check_wiring_obligations("inv1", payload) == " | ⚠ UNRESOLVED WIRING OBLIGATIONS: 1"
+    assert payload["unresolved_wiring_obligation_samples"] == ["still open"]
 
 
 def test_wiring_counts_gaps_and_mutates_payload(inv_env):
@@ -938,7 +1146,7 @@ def test_wiring_a_legacy_access_row_does_not_shadow_its_finding(inv_env):
 def test_wiring_unreadable_findings_file_is_reported_not_read_as_zero(inv_env, capsys):
     """A health report whose failure mode is "healthy" is worse than no report:
     "" means checked-and-clean, None means the check could not run."""
-    d = pathlib.Path(inv_env.os.environ["LOCI_INVESTIGATIONS_DIR"]) / "inv1"
+    d = pathlib.Path(inv_env.os.environ["LOCI_MEMORY_DIR"]) / "inv1"
     (d / "findings.jsonl").mkdir(parents=True)      # exists, but open() blows up
     payload = {}
     assert inv_env._check_wiring_obligations("inv1", payload) is None
@@ -952,12 +1160,12 @@ def test_wiring_returns_empty_string_when_it_checked_and_found_nothing(inv_env):
 
 
 def test_wiring_reads_the_investigations_dir_at_call_time(hook, tmp_path, monkeypatch):
-    """Unlike the module's other config, LOCI_INVESTIGATIONS_DIR is resolved
-    per call, so it can be changed after import."""
+    """Unlike the module's other config, LOCI_MEMORY_DIR is resolved per call
+    for this check, so it can be changed after import."""
     other = tmp_path / "elsewhere"
     (other / "inv1").mkdir(parents=True)
     (other / "inv1" / "findings.jsonl").write_text(json.dumps(gap("f1", "here")) + "\n")
-    monkeypatch.setenv("LOCI_INVESTIGATIONS_DIR", str(other))
+    monkeypatch.setenv("LOCI_MEMORY_DIR", str(other))
     payload = {}
     assert hook._check_wiring_obligations("inv1", payload).endswith(": 1")
 
@@ -1158,7 +1366,7 @@ def test_main_appends_the_wiring_note_when_an_investigation_is_active(wired, pat
     d.mkdir(parents=True)
     (d / "findings.jsonl").write_text(json.dumps(gap("f1", "wire me")) + "\n")
     seed_session(wired)
-    with mock.patch.dict(os.environ, {"LOCI_INVESTIGATIONS_DIR": paths["loci"]}):
+    with mock.patch.dict(os.environ, {"LOCI_MEMORY_DIR": paths["loci"]}):
         run_main(wired, {"session_id": "s1"})
     assert "| ⚠ UNRESOLVED WIRING OBLIGATIONS: 1" in capsys.readouterr().out
 
@@ -1180,7 +1388,7 @@ def test_wiring_payload_fields_reach_qdrant(wired, paths, capsys):
         return orig(pid, vec, payload)
 
     wired.qdrant_upsert = spy
-    with mock.patch.dict(os.environ, {"LOCI_INVESTIGATIONS_DIR": paths["loci"]}):
+    with mock.patch.dict(os.environ, {"LOCI_MEMORY_DIR": paths["loci"]}):
         assert run_main(wired, {"session_id": "s1"}) is None
 
     assert len(sent) == 1
@@ -1190,6 +1398,33 @@ def test_wiring_payload_fields_reach_qdrant(wired, paths, capsys):
     assert "| ⚠ UNRESOLVED WIRING OBLIGATIONS: 1" in capsys.readouterr().out
 
 
+@pytest.mark.parametrize("note_count, expected_tail", [
+    (1, " | \u26a0 UNRESOLVED WIRING OBLIGATIONS: 1"),
+    (0, ""),
+])
+def test_wiring_note_survives_a_cp1252_stdout(wired, paths, note_count, expected_tail):
+    """Windows runs the hook with stdout on a pipe in the locale code page
+    (cp1252), which cannot encode the warning sign; the sync line must still be
+    written whole (as UTF-8), not die with UnicodeEncodeError after the upsert.
+    The 0 case is the twin: the plain sync line is unchanged."""
+    wired.ACTIVE_INV = "inv1"
+    d = pathlib.Path(paths["loci"]) / "inv1"
+    d.mkdir(parents=True)
+    tags = ["wiring_obligation"] if note_count else ["other"]
+    (d / "findings.jsonl").write_text(json.dumps(gap("f1", "wire me", tags=tags)) + "\n")
+    seed_session(wired)
+    raw = io.BytesIO()
+    pipe = io.TextIOWrapper(raw, encoding="cp1252", write_through=True)
+    with mock.patch.object(wired.sys, "stdout", pipe), \
+         mock.patch.dict(os.environ, {"LOCI_MEMORY_DIR": paths["loci"]}):
+        assert run_main(wired, {"session_id": "s1"}) is None
+        pipe.flush()
+    line = raw.getvalue().decode("utf-8").strip()
+    assert line.startswith("[session_end_sync] synced s1 (2 msgs) in ")
+    assert line.endswith("s" + expected_tail)
+    assert wired.cached_msg_count("s1") == 2
+
+
 def test_wiring_note_is_not_printed_when_the_upsert_fails(wired, paths, capsys):
     wired.ACTIVE_INV = "inv1"
     d = pathlib.Path(paths["loci"]) / "inv1"
@@ -1197,7 +1432,7 @@ def test_wiring_note_is_not_printed_when_the_upsert_fails(wired, paths, capsys):
     (d / "findings.jsonl").write_text(json.dumps(gap("f1", "wire me")) + "\n")
     seed_session(wired)
     wired._rec["upsert_result"] = False
-    with mock.patch.dict(os.environ, {"LOCI_INVESTIGATIONS_DIR": paths["loci"]}):
+    with mock.patch.dict(os.environ, {"LOCI_MEMORY_DIR": paths["loci"]}):
         run_main(wired, {"session_id": "s1"})
     assert capsys.readouterr().out == ""
     assert wired.cached_msg_count("s1") == -1
@@ -1431,3 +1666,100 @@ def test_main_exits_zero_when_neither_state_db_nor_transcript_has_the_session(wi
                             "transcript_path": str(tmp_path / "missing.jsonl")}) == 0
     assert wired._rec["embed"] == [] and wired._rec["upsert"] == []
     assert wired._rec["ensure"] == 0
+
+
+# ---------------------------------------------------------------------------
+# review 3: decode rows the way the deployed server does (orjson)
+# ---------------------------------------------------------------------------
+
+# Rows orjson rejects and stdlib json.loads accepts. The server parses with
+# orjson, so none of them is an obligation; the hook must agree with or
+# without orjson installed (WSL's python3 has none).
+ORJSON_REJECTS = {
+    "nan": '{"id": "x", "text": "nan", "record_type": "gap", "tags": ["wiring_obligation"], "v": NaN}',
+    "infinity": '{"id": "x", "text": "inf", "record_type": "gap", "tags": ["wiring_obligation"], "v": Infinity}',
+    "minus_infinity": '{"id": "x", "text": "-inf", "record_type": "gap", "tags": ["wiring_obligation"], "v": -Infinity}',
+    "float_overflow": '{"id": "x", "text": "big", "record_type": "gap", "tags": ["wiring_obligation"], "v": 1e400}',
+    "minus_float_overflow": '{"id": "x", "text": "-big", "record_type": "gap", "tags": ["wiring_obligation"], "v": -1e400}',
+    # orjson reads an integer literal past 64 bits as a double: 2e308 is inf.
+    "int_overflow": '{"id": "x", "text": "int", "record_type": "gap", "tags": ["wiring_obligation"], "v": 2' + "0" * 308 + '}',
+    "minus_int_overflow": '{"id": "x", "text": "-int", "record_type": "gap", "tags": ["wiring_obligation"], "v": -2' + "0" * 308 + '}',
+    "lone_surrogate_upper_escape": '{"id": "x", "text": "upper \\uD800", "record_type": "gap", "tags": ["wiring_obligation"]}',
+    "lone_surrogate_value": '{"id": "x", "text": "lone \\ud800", "record_type": "gap", "tags": ["wiring_obligation"]}',
+    "lone_surrogate_key": '{"id": "x", "text": "key", "record_type": "gap", "tags": ["wiring_obligation"], "\\udc00": 1}',
+    "lone_surrogate_in_list": '{"id": "x", "text": "tag", "record_type": "gap", "tags": ["wiring_obligation", "\\ud83d"]}',
+}
+
+
+@pytest.mark.parametrize("name", sorted(ORJSON_REJECTS))
+def test_strict_json_loads_rejects_what_orjson_rejects(hook, name):
+    why = "lone surrogate" if "surrogate" in name else "non-finite number"
+    with pytest.raises(ValueError, match=why):
+        hook._strict_json_loads(ORJSON_REJECTS[name])
+
+
+@pytest.mark.parametrize("text, expected", [
+    ('{"v": 1.5e300}', {"v": 1.5e300}),
+    ('{"v": -0.0, "n": 0}', {"v": -0.0, "n": 0}),
+    ('{"t": "pair \\ud83d\\ude00"}', {"t": "pair \U0001F600"}),
+    ('{"\\u00e9": ["\\u2028", "ok"]}', {"\u00e9": ["\u2028", "ok"]}),
+    ('[1, "two", null]', [1, "two", None]),
+    ('{"v": 17976931348623157' + "0" * 292 + '}', {"v": 17976931348623157 * 10 ** 292}),
+    ('{"v": -1' + "0" * 308 + '}', {"v": -(10 ** 308)}),
+    ('{"t": "\\uDBFF\\uDFFF"}', {"t": "\U0010ffff"}),
+])
+def test_strict_json_loads_accepts_finite_numbers_and_paired_surrogates(hook, text, expected):
+    """Twin: finite floats, a valid surrogate pair and nested strings parse."""
+    assert hook._strict_json_loads(text) == expected
+
+
+def test_strict_json_loads_rejects_a_raw_lone_surrogate(hook):
+    """A str holding an unescaped surrogate (only possible in a caller's str,
+    not in a file decoded with errors="replace") is rejected as orjson does."""
+    with pytest.raises(ValueError, match="lone surrogate"):
+        hook._strict_json_loads('{"t": "raw \ud800", "u": "\u00e9"}')
+
+
+def test_strict_json_loads_accepts_raw_non_bmp_text(hook):
+    """Twin: raw non-ASCII and non-BMP characters parse."""
+    assert hook._strict_json_loads('{"t": "raw \U0001F600", "u": "\u00e9"}') == {
+        "t": "raw \U0001F600", "u": "\u00e9"}
+
+
+@pytest.mark.parametrize("loader", ["default", "stdlib"])
+@pytest.mark.parametrize("name", sorted(ORJSON_REJECTS))
+def test_wiring_skips_a_row_orjson_cannot_parse(inv_env, monkeypatch, name, loader):
+    if loader == "stdlib":
+        monkeypatch.setattr(inv_env, "_findings_loads", inv_env._strict_json_loads)
+    d = pathlib.Path(inv_env.os.environ["LOCI_MEMORY_DIR"]) / "inv1"
+    d.mkdir(parents=True)
+    rows = [json.dumps(gap("ok", "kept")), ORJSON_REJECTS[name]]
+    (d / "findings.jsonl").write_bytes(("\n".join(rows) + "\n").encode("utf-8"))
+    payload = {}
+    assert inv_env._check_wiring_obligations("inv1", payload) == " | \u26a0 UNRESOLVED WIRING OBLIGATIONS: 1"
+    assert payload["unresolved_wiring_obligation_samples"] == ["kept"]
+
+
+@pytest.mark.parametrize("loader", ["default", "stdlib"])
+def test_wiring_counts_a_row_with_finite_numbers_and_a_surrogate_pair(inv_env, monkeypatch, loader):
+    """Twin: the same rows made valid are both counted."""
+    if loader == "stdlib":
+        monkeypatch.setattr(inv_env, "_findings_loads", inv_env._strict_json_loads)
+    d = pathlib.Path(inv_env.os.environ["LOCI_MEMORY_DIR"]) / "inv1"
+    d.mkdir(parents=True)
+    rows = [json.dumps(gap("ok", "kept")),
+            '{"id": "y", "text": "pair \\ud83d\\ude00", "record_type": "gap", '
+            '"tags": ["wiring_obligation"], "v": 1e300}']
+    (d / "findings.jsonl").write_bytes(("\n".join(rows) + "\n").encode("utf-8"))
+    payload = {}
+    assert inv_env._check_wiring_obligations("inv1", payload) == " | \u26a0 UNRESOLVED WIRING OBLIGATIONS: 2"
+    assert payload["unresolved_wiring_obligation_samples"] == ["pair \U0001F600", "kept"]
+
+
+def test_findings_loads_is_orjson_when_importable(hook):
+    try:
+        import orjson
+    except ImportError:
+        assert hook._findings_loads is hook._strict_json_loads
+    else:
+        assert hook._findings_loads is orjson.loads

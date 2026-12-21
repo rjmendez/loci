@@ -12,7 +12,7 @@ need only embeddings — no generation model — so they run on local GPU at ~ze
 All fail-open: if embeddings are unavailable, dedup returns every item as its own cluster
 (i.e. no dedup) and relevance returns null scores, with degraded=True — never an exception.
 
-Embeddings come from OLLAMA_BASE_URL/EMBED_MODEL (same config the Loci server uses). The
+Embeddings go through llm_gateway (the proxy, else OLLAMA_BASE_URL/EMBED_MODEL). The
 embed function is injectable so callers can reuse a warm client and tests can stub it.
 """
 from __future__ import annotations
@@ -20,6 +20,7 @@ from __future__ import annotations
 import logging
 import os
 import threading
+import urllib.error
 from typing import Callable, Optional
 
 logger = logging.getLogger("loci-mcp.embed_ops")
@@ -27,7 +28,7 @@ logger = logging.getLogger("loci-mcp.embed_ops")
 _OLLAMA = os.environ.get("OLLAMA_BASE_URL") or os.environ.get("OLLAMA_URL") or ""
 _EMBED_MODEL = os.environ.get("EMBED_MODEL", "")   # empty -> resolved via backends at call time
 
-# The first /api/embed call after a cold model load (nomic ~9s) can exceed a short
+# The first embed call after a cold model load (nomic ~9s) can exceed a short
 # timeout and return [] — a silent degradation. Give the first attempt a generous
 # timeout to absorb the cold load, and retry once (warm) on a timeout/connection error.
 def _int_env(name: str, default: int) -> int:
@@ -53,7 +54,7 @@ def _resolve() -> tuple[str, str]:
 
 
 def embed_texts(texts: list[str]) -> list[list[float]]:
-    """Batch-embed via Ollama /api/embed. Returns [] on any failure (fail-open).
+    """Batch-embed through llm_gateway. Returns [] on any failure (fail-open).
 
     Retries once on a timeout/connection error (the first call after a cold model
     load can exceed the timeout), with a generous first-attempt timeout. Any other
@@ -63,37 +64,30 @@ def embed_texts(texts: list[str]) -> list[list[float]]:
     base, model = _resolve()
     if not texts:
         return []
-    if not base:
+    import llm_gateway
+    target = llm_gateway.embed_target(base, model)
+    if not target.base:
         logger.warning("embed_texts: no embedding endpoint configured "
-                       "(set OLLAMA_BASE_URL or EMBED_API_KEY) — returning no vectors")
+                       "(set OLLAMA_BASE_URL or [llm].url) — returning no vectors")
         return []
-    import requests
-    transient = (requests.exceptions.Timeout, requests.exceptions.ConnectionError)
+    transient = (TimeoutError, ConnectionError, urllib.error.URLError)   # an HTTP status is not a URLError here
     for attempt, timeout in enumerate((_EMBED_TIMEOUT_COLD, _EMBED_TIMEOUT_WARM)):
         try:
-            r = requests.post(f"{base}/api/embed",
-                              json={"model": model, "input": texts}, timeout=timeout)
-            r.raise_for_status()
-            embs = r.json().get("embeddings") or []
-            if len(embs) == len(texts):
-                return embs
-            logger.warning("embed_texts: %s returned %d vector(s) for %d input(s) — "
-                           "returning no vectors", model, len(embs), len(texts))
-            return []
+            return llm_gateway.embed(target, texts, timeout=timeout)
         except transient as exc:
             if attempt == 0:
                 continue          # likely cold-load — retry once while the model warms
             logger.warning("embed_texts: %s unreachable after retry: %r — "
-                           "returning no vectors", base, exc)
+                           "returning no vectors", target.base, exc)
             return []             # persistent transient failure -> fail-open
         except Exception as exc:
-            logger.warning("embed_texts: %s failed: %r — returning no vectors", base, exc)
+            logger.warning("embed_texts: %s failed: %r — returning no vectors", target.base, exc)
             return []             # non-retryable (HTTP error, bad JSON) -> fail-open
     return []
 
 
 # --- Cold-load warm-ping ----------------------------------------------------
-# The first real /api/embed call pays the ~9s nomic cold-load. warm() fires a tiny
+# The first real embed call pays the ~9s nomic cold-load. warm() fires a tiny
 # throwaway embed in a daemon thread so that cost is absorbed BEFORE the first real
 # RAG/dedup call (called from a startup hook and/or lazily). Idempotent, non-blocking,
 # fail-open: it never blocks startup and never raises.

@@ -1,0 +1,8 @@
+# Producer class of free text whose author is recorded as an origin / author string.
+# Classes: human (the owner), tool, provider, unknown. Anything not listed is provider.
+schema = "artex-distill/origin-map/v1"
+
+[origins]      # task_constraints.origin
+
+[authors]      # ledger export `author`
+owner = "human"

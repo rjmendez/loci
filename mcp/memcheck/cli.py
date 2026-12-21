@@ -224,6 +224,9 @@ def _append_loci_audit_receipt(payload: dict) -> bool:
         "ts": _now_iso(),
         "created_at_ts": int(datetime.now(timezone.utc).timestamp()),
         "tool": tool_name,
+        # A mirror of the call, not an observation: tool_audit.is_evidence_receipt refuses this source, so the
+        # hook's row for investigation_store can never support the claim that call stored.
+        "source": "memcheck_hook",
         "investigation_id": scoped_investigation_id,
         "inputs": _compact_json(redact_tool_input(tool_input)),
         "output": output,

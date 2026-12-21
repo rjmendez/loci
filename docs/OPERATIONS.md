@@ -22,6 +22,7 @@ not live in the repo.
 | `QDRANT_API_KEY` | _(none)_ | all Qdrant-touching scripts |
 | `OLLAMA_URL` | _(none, required)_ | most embedding + generation scripts (memgas_hierarchy.py, ebbinghaus_consolidation.py, amem_consolidation.py, agentHER_relabeler.py, skillops_maintenance.py, exif_skill_discovery.py, score_trace_collector.py, eval/harness.py) |
 | `OLLAMA_BASE_URL` | _(none in code; `backends.ollama_url()` probes `http://localhost:11434`)_ | the **embedding** endpoint for 16 non-test files: `mcp/{qdrant_ops,embed_ops,backends,memcheck/llm}.py`, `scripts/hooks/{pre_llm_grounding,session_end_sync}.py`, `scripts/{loci_groom,glymphatic_sweep,gpu_warm}.py`, all of `mlops/`, `deep_think_loci/grounding/` |
+| `LOCI_LITELLM_PROXY_URL` | _(none; Ollama's `/v1`)_ | LiteLLM proxy for Loci's own generation and embedding calls (`[llm].url`). Key: `LOCI_LITELLM_API_KEY`. Only `[llm].local_models` names are sent to it (`backends.toml.example`) |
 | `LOCI_OLLAMA_GEN_URL` / `OLLAMA_GEN_URL` | _(none; falls back to `backends.ollama_gen_url()` → `ollama_url()`)_ | the **generation** endpoint, resolved separately from embeddings (`mcp/llm_local.py`). `OLLAMA_BASE_URL` deliberately does **not** feed it |
 | `LOCI_OLLAMA_GEN_MODEL` | auto (`qwen2.5:3b` if present, else first local non-embedding tag, else `qwen2.5:3b`) | the generation model tag on `gen_url` (`mcp/backends.py:ollama_gen_model`). Explicit env/config still wins. This auto-fallback prevents hardcoded defaults from silently pointing at missing local tags. |
 | `LOCI_OLLAMA_AUTO_MAX_GB` | `10` | size cap (decimal GB, as `ollama list` reports) for models the `mcp/backends.py` resolvers pick *automatically* from the local inventory. Larger installed tags are skipped: Ollama splits a model bigger than one GPU across cards, and on 11-12 GB cards those loads time out and stall its scheduler for every other model, embeddings included. Explicit env/config model names are never filtered. |
@@ -130,6 +131,33 @@ Benchmark gate before promoting defaults:
 - `role_sessions={...}` optional role→session map
 - `expensive_roles=[]` optional expensive-role set
 - `require_mapped_session=false` (strict fail-closed toggle)
+
+#### Command offload lanes
+
+A session name in `role_sessions` may name a command lane instead of a tmux session
+(`mcp/offload_lane.py`, readers in `backends.offload_lane`). With no `[offload_lane.<name>]`
+table nothing changes. Example, serving the `triage` role with the bma-offload tool:
+
+```toml
+[tmux_offload]
+enabled = true
+role_sessions = { triage = "copilot" }
+
+[offload_lane.copilot]
+command = ["python", "<path to>/offload.py"]
+allow_cloud = false
+ask_args = ["--no-loci"]
+```
+
+- Available when `<command> health` exits 0 within `health_timeout_s` (default 30). Success and failure are both cached for `cache_ttl_s` (60), and concurrent callers share one probe.
+- The command runs in its own process group and sees only an allow-listed environment (PATH, system/temp/home dirs, `OFFLOAD_*`) plus any names in `env_passthrough`. On timeout the whole process tree is killed.
+- `ask_args` (default empty) are appended after `ask --prompt -`; use `["--no-loci"]` with offload.py so the lane prompt does not call back into Loci.
+- A zero-exit JSON object without an `answer` key (for example `{"error": ...}`) is a failure and falls back.
+- Dispatch runs `<command> ask --prompt -` with the prompt on stdin, `--local-only` appended unless `allow_cloud = true`, hard `timeout_s` (180), output capped at `max_chars` (20000). A JSON `{"answer": ...}` stdout is unwrapped.
+- Fail open: timeout, non-zero exit, empty output or (for `fmt=json`) a non-JSON reply returns to the normal Ollama/cloud tiers. A served call reports `tier: "command-lane"`.
+- `require_mapped_session = true` still refuses with the same text when the lane's health fails.
+- `loci_health` no longer lists an expected companion (`LOCI_TMUX_COMPANION_SESSIONS`, default `claude,copilot`) as missing when a healthy command lane has that name; it reports `tmux_companion_command_lanes` instead. It reads the lane's cached health only (up to 5 TTLs old) and never runs the command, so the lane shows as missing until a dispatch has probed it.
+- The command must read the prompt from stdin when given `--prompt -`.
 
 ### Opt-in heavier Ollama generation tags
 
@@ -415,8 +443,8 @@ Reference crontab line for the live profile copy:
 
 | ID | Name | Interval | Script |
 |---|---|---|---|
-| `5872853d8b28` | mnemosyne-consolidation | 20m | `mnemosyne_activity_check.py` |
-| `65355f0c518f` | mnemosyne-session-summarizer | 20m | `mnemosyne_activity_check.py` |
+| `5872853d8b28` | mnemosyne-consolidation | 20m | `mnemosyne_gate_consolidation.py` |
+| `65355f0c518f` | mnemosyne-session-summarizer | 20m | `mnemosyne_gate_session_summarizer.py` |
 | `b40ae8101c2a` | mnemosyne-sleep-cli | 30m | `mnemosyne_sleep_all.sh` |
 | `c857cd706f67` | mnemosyne-qdrant-sync | 30m | `mnemosyne_qdrant_sync.py` |
 | `a9fc1ea0886a` | state-db-qdrant-sync | 5m | `state_db_qdrant_sync.py` |
@@ -426,8 +454,29 @@ Reference crontab line for the live profile copy:
 segments, and any resolved script outside `<root>/scripts`; invalid job entries are
 persisted as `last_status=error` with reason instead of being executed.
 
-**mnemosyne-consolidation** and **mnemosyne-session-summarizer** both use
-`mnemosyne_activity_check.py` as the pre-flight gate script. They differ in the
+**mnemosyne-consolidation** and **mnemosyne-session-summarizer** each run their own
+wrapper around `mnemosyne_activity_check.py --job <name>` as the pre-flight gate, so
+each job keeps its own last-seen count per bank (`~/.hermes/mnemosyne/gate/<job>/<bank>.count`,
+override `MNEMOSYNE_GATE_STATE_DIR`). The consolidation gate counts the rows a sleep pass
+would consolidate (unconsolidated, unpinned, unsuperseded, older than the sleep cutoff, not
+source `session-summary`); sleep stamps `consolidated_at` rather than deleting, so that
+count drops after a sleep. It fires on a rise, and again while the count stays at or
+above `MNEMOSYNE_GATE_REFIRE_MIN` (default 1) with no rise for
+`MNEMOSYNE_GATE_REFIRE_HOURS` (default 6) since its last fire (`<bank>.fired`), so a
+skipped or failed sleep is asked for again. The summarizer gate keeps a `MAX(rowid)`
+watermark (`<bank>.rowid`) and fires on rows above it not written by itself, any age, so
+it fires on the rows written since its last look instead of waiting ~84 h for them to
+pass the sleep cutoff, and trims or source rewrites cannot mask new rows (the first run
+after upgrading from `<bank>.count` starts the watermark silently). A state file that
+cannot be written gets its own line, "WARNING: gate state could not be written for
+<bank> (...)", and that bank's growth is reported again once it is writable; the
+summarizer also keeps `<bank>.topid` (the id at the watermark) so a reused top rowid
+is still counted (only a single one: when several top rows are deleted and rewritten,
+rows landing below the watermark are missed; none is kept when the top id is NULL); bad `MNEMOSYNE_GATE_REFIRE_*` values
+fall back to the defaults with a note on stderr. Every observed
+count is stored, so a drop resets the baseline. Bank names and
+paths come from `scripts/mnemosyne_banks.py`, the same list `mnemosyne_sleep_all.sh`
+iterates; the prompts sleep exactly the banks the gate names. They differ in the
 agent prompt: consolidation runs a lightweight `mnemosyne_sleep` pass, while the
 session-summarizer archives structured session facts, triples, and scratchpad state.
 
@@ -472,9 +521,16 @@ The wrapper's exit codes:
 | 1 | a pass raised |
 | 3 | a pass **refused** or **degraded** |
 
-The refusal that matters: `connect()` reads `_retention_days()` before touching
-Qdrant and refuses when it is not 0, because `_get_qdrant()` runs the startup
-purge on its first call in a process. Grooming re-indexes findings; with a non-zero
+Every read-only pass — `index` without `--apply`, `recall`, `knn_tags` — connects
+through `qdrant_ops._qdrant_client_readonly()` (`connect(write=False)`), which
+never reconfigures the collection, builds payload indexes or purges; `recall` and
+`knn_tags` search through that same connection. Only `index --apply` takes the
+mutating connection, `_get_qdrant()`, which on first use in a process runs
+`update_collection`, 17 `create_payload_index` calls and `_purge_old_records`.
+
+The refusal that matters: for `--apply`, `connect(write=True)` reads
+`_retention_days()` before touching Qdrant and refuses when it is not 0, because
+`_get_qdrant()` runs the startup purge on its first call in a process. Grooming re-indexes findings; with a non-zero
 retention window that becomes an index-then-delete loop that reports success. The
 wrapper prints the pass's own reason on stderr and appends one line per run to
 `$LOCI_GROOM_STATE/runs.jsonl` (default `~/.loci/groom/runs.jsonl`), so "did this
@@ -482,7 +538,8 @@ ever actually run" has an answer.
 
 Per-run ceilings: `LOCI_GROOM_VERIFY_INVESTIGATIONS` (5),
 `LOCI_GROOM_VERIFY_FINDINGS` (10), `LOCI_GROOM_SUMMARY_INVESTIGATIONS` (12),
-`LOCI_GROOM_REFLECT_ITEMS` (3), `LOCI_GROOM_BATCH` (16). `LOCI_GROOM_MODEL` is
+`LOCI_GROOM_REFLECT_ITEMS` (3), `LOCI_GROOM_BATCH` (16), `LOCI_GROOM_INDEX_MAX`
+(2000: findings `index --apply` embeds per run unless `--limit` is given). `LOCI_GROOM_MODEL` is
 unset on purpose — each backend names the same model differently, so
 each tier resolves its own.
 
@@ -803,11 +860,144 @@ more than half of this host's points in one run unless `--force-prune` is also g
 
 ```bash
 $LOCI/scripts/loci_groom_cron.sh index          # dry run: reports coverage, writes nothing
-$LOCI/scripts/loci_groom_cron.sh index --apply  # upsert the missing findings
+$LOCI/scripts/loci_groom_cron.sh index --apply  # upsert missing hot/warm findings
 ```
+
+Index coverage and missing counts exclude intentional cold-tier findings; legacy
+findings without a tier remain eligible. The report retains total `on_disk` and
+collection-wide `indexed` counts, adds `eligible` and `cold` counts, and reports
+failed writes (including missing text) as `failed` with status `degraded`.
+`indexed` counts every point in the shared collection; `indexed_eligible` is the
+part that covers this corpus and `foreign_points` the points no local finding
+owns (other hosts' investigations).
+A finding whose id Qdrant cannot take as a point id (not a UUID or unsigned
+int) can never be indexed: it is counted as `unindexable`, listed in
+`unindexable_ids` (first 20) and skipped, and does not make the run degraded.
+Only UUID strings (any form Qdrant parses; compared in canonical lower-case
+form) and ints in [0, 2**64) are point ids; a digit string such as `"123"` is
+not. `--limit` must be a positive integer. A dry run's `sample_missing` is in
+the order `--apply` takes them, newest first.
+
+Lock spans: a finding whose investigation logs were written within the racy
+window (2 s) goes to the back of the batch (up to 3 times) so settled
+investigations proceed; otherwise the pass waits the window out, unlocked,
+before its locked check. The locked lookup is then two stats, and only a write
+landing between that refresh and the lock costs a parse under it.
+
+`--apply` embeds at most `cap` findings per run (`LOCI_GROOM_INDEX_MAX`, default
+2000, or `--limit`), newest `created_at_ts` first, reports `backlog` (missing
+findings left for later runs) and logs a warning when the cap held some back. A
+dry run reports `cap` and `would_apply`, what the next `--apply` would embed.
+
+Backfill plan for the 2026-12-17 backlog (43,712 eligible findings missing, none
+purged — retention is 0): 40,965 are the `icepick-dataset` bulk ingest of
+2026-10-29, written straight to JSONL and never embedded; 2,747 are scattered
+store-time index failures (1,874 in `flybrain-queue-health`). The scheduled
+`index --apply` drains it at the default cap in 22 runs, newest first, so the
+scattered recent losses go first and the bulk dataset last. To keep a dataset out
+of the index, demote it to cold (`memory_demote`) before those runs reach it.
+
+Retracted findings (folded from the investigation's `retractions.jsonl`) are not
+eligible either and are counted as `retracted`: `memory_retract` keeps the Qdrant
+point and flags its payload, and a re-upsert from the JSONL row would write the
+point back without that flag.
+
+`memory_demote` and `memory_retract` can land while `--apply` runs, after the pass
+took its snapshot. Each write therefore re-reads the finding's current state (last
+row for the id, plus the retraction log) under the investigation `.lock` first,
+skips it if it is now cold, retracted or gone (`skipped_now_cold`,
+`skipped_now_retracted`, `skipped_now_gone`), and upserts the row it just read.
+After a successful upsert it checks again under the same lock: a finding demoted
+during the embedding has the point just written deleted (`rolled_back_now_cold`,
+`rolled_back_now_gone`); one retracted meanwhile has it flagged `retracted` as
+`memory_retract` would (`flagged_now_retracted`). A failed upsert is counted as
+`failed` and not rolled back. The logs are parsed outside the lock and re-parsed
+only when their (inode, mtime_ns, size) changed, so a locked span is two `stat`
+calls; store calls give up on that lock after 1.5 s. A log modified within 2 s of
+its parse is not trusted from the cache (a same-size rewrite in one timestamp tick
+keeps that key) and is re-parsed on each check, under the lock too, until it
+settles. A finding whose check failed
+(busy lock, unreadable log) is counted as `failed`; one whose re-check failed is
+also listed in `unverified`. An investigation whose `retractions.jsonl` cannot be
+read is listed in `retractions_unreadable`.
 
 Exit 3 means the pass refused or degraded; the reason is on stderr. See
 [Passive grooming tier](#passive-grooming-tier).
+
+### Merge re-verification poller
+
+`scripts/merge_reverify.py` polls `gh` for PRs merged since a per-repo high-water
+mark (`$LOCI_MEMORY_DIR/_reverify/state.json`). For each finding that cites a
+changed file (exact path in the text or in `code_refs`, including the old path of
+a rename) it records the merge on the finding's one open re-verify item in its own
+investigation's coordination queue (`scope_kind` `finding_reverify`). `notes.merges`
+lists each merge with its PR, merge SHA, changed files, changed line ranges and
+the cited lines that fall inside changed hunks. It never demotes or retracts.
+
+- One open item per finding: while an item is `queued` or `claimed`, later merges
+  are appended to it. Once it is `done`, `blocked` or `cancelled`, the next merge
+  opens a new item, `reverify:<finding id>:<sha[:12] of that merge>`.
+- Idempotent per (finding, merge SHA): a rerun or a reset mark changes nothing.
+- Cold and retracted findings are skipped (re-checked under the investigation
+  `.lock` at enqueue time). Each repo only reaches the investigations in its scope
+  (`DEFAULT_SCOPES`, or `--config`).
+- A file changed by more than `--churn-threshold` (3) of the repo's merges in the
+  last `--churn-days` (14) is churned. The window is time-based, so a repo merging
+  150 PRs a week is weighed over the same span as one merging three. A merge whose
+  every cited file is churned is marked `low_priority`, and an item whose merges
+  are all low priority has `priority: low`. It is still queued.
+- Churn is counted over the window ending at the run time, not at each merge's
+  time: every merge recorded in one run sees the same counts.
+- `--config` takes `{repo: [investigation globs]}`, or per repo
+  `{"investigations": [...], "churn_days": N, "churn_threshold": K}` to override
+  the churn settings for that repo. `investigations` is required, `churn_days` is a
+  number in (0, 3650], `churn_threshold` an integer >= 0, and other keys are
+  rejected. A bad entry degrades that repo (`error: config: ...`); the other
+  repos still run. Bad command-line values are refused before anything runs.
+- Searches start one day before the mark (the search is date-only, and its day
+  need not be UTC); results at or before the mark are dropped. Only merges at
+  least 5 minutes old are recorded, and the mark only moves over those. A merge
+  the search index shows within those 5 minutes is picked up next run; one that
+  shows up later than that, behind a mark that has already moved past it, is
+  missed.
+- A search that returns `--limit` PRs may be cut off: the repo is degraded and its
+  mark stays. `--limit` is at most 1000, because GitHub search returns no more
+  than 1000 results. A repo with 1000 or more merges since the day before its
+  mark therefore stays degraded on every run until the mark is moved by hand. To
+  do that, stop any scheduled run, edit `$LOCI_MEMORY_DIR/_reverify/state.json`
+  and set `repos["<owner/name>"]` to a later merge, for example
+  `{"merged_at": "2026-12-10T00:00:00Z", "pr": 0, "merge_sha": ""}`. Merges at or
+  before that time are then never queued for that repo.
+- A retraction or findings log that cannot be read (for example a directory or
+  a permission error) leaves that investigation out of the run
+  (`retractions_unreadable`). Repos whose scope covers it are degraded and keep
+  their mark until it is readable; other repos run normally. If the log becomes
+  unreadable during the run, the write fails for that PR and the mark stays.
+- First run per repo: only merges from the last `--initial-days` (7) count, and the
+  mark is always set (`--initial-days 0` queues nothing and starts the mark at now
+  minus the 5-minute settle time).
+- A PR whose items could not all be written keeps the mark before it, so the next
+  run retries. Exit 3 means degraded (a `gh` error or a failed write).
+
+There is no webhook: nothing on this host accepts inbound connections. It needs
+`gh` logged in.
+
+```bash
+python $LOCI/scripts/merge_reverify.py --dry-run          # what would be queued; writes nothing
+python $LOCI/scripts/merge_reverify.py                    # enqueue + advance the marks
+python $LOCI/scripts/merge_reverify.py --repo rjmendez/loci --json
+```
+
+Scheduling it (not done by default; the owner approves it) -- Windows, hourly:
+
+```powershell
+$py = (Get-Command python).Source
+$act = New-ScheduledTaskAction -Execute $py -Argument "$env:LOCI\scripts\merge_reverify.py"
+$trg = New-ScheduledTaskTrigger -Once -At (Get-Date) -RepetitionInterval (New-TimeSpan -Hours 1)
+Register-ScheduledTask -TaskName "Loci-MergeReverify" -Action $act -Trigger $trg
+```
+
+or cron: `23 * * * * python $LOCI/scripts/merge_reverify.py >> ~/.loci/reverify.log 2>&1`.
 
 ### Check the adversarial skeptic
 

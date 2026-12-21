@@ -1,0 +1,17 @@
+# activity.worker -> llm_usage.worker. Keys and values are exact names or sha256:<hex> of them.
+# An activity worker missing here gives unknown_model:worker_unmapped.
+# Only identities are listed today: names that appear verbatim in both tables (probe 2026-12-20).
+schema = "artex-distill/worker-map/v1"
+
+[attribution]
+# A step is attributed to the single ok call with offset_min <= step.ts - call.ts <= offset_max.
+# The spec default is 0..1 s (the call precedes the step). ARTEX logs the llm_usage row when the call
+# completes, after the step's activity row: on 2026-12-20, of 1421 tool_use steps by the mapped
+# worker, 0 had a preceding same-task call within 1 s and 1274 had one within +-1 s. Hence -1..1.
+offset_min_seconds = -1.0
+offset_max_seconds = 1.0
+ok_statuses = ["ok"]
+
+[workers]
+"sha256:244b8435061420f6b2887681bbe2d24b18fc8f790a75c5bf16937bb8417e651a" = "sha256:244b8435061420f6b2887681bbe2d24b18fc8f790a75c5bf16937bb8417e651a"
+"sha256:87eba76e7f3164534045ba922e7770fb58bbd14ad732bbf5ba6f11cc56989e6e" = "sha256:87eba76e7f3164534045ba922e7770fb58bbd14ad732bbf5ba6f11cc56989e6e"

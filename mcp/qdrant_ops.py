@@ -13,13 +13,17 @@ from __future__ import annotations
 import collections
 import logging
 import os
+import re
 import socket
 import threading
 import time
 from typing import Optional
 from urllib.parse import urlparse
 
+import llm_gateway
 from inv_store import _CONFIDENCE_RANK
+from retry_latch import RetryLatch
+from quarantine import names_quarantine
 
 logger = logging.getLogger("loci-mcp")
 
@@ -32,6 +36,8 @@ VECTOR_DIM = int(os.environ.get("MNEMOSYNE_EMBEDDING_DIM", 768))
 # --- Lazy singletons / fail-open latches ---
 _sparse_model = None
 _sparse_model_lock = threading.Lock()          # guards _sparse_model lazy-init (#106)
+# None = not yet tried, False = the last load failed (_sparse_latch decides when to retry), else the model.
+_sparse_latch = RetryLatch("sparse_embedder", base_s=60.0, cap_s=600.0)
 _qdrant_client: tuple | None = None    # (QdrantClient, collection_name) singleton
 _qdrant_failed_at: float | None = None  # monotonic timestamp of last connection failure
 _QDRANT_RETRY_SECONDS = 60             # backoff before retrying after a transient failure
@@ -53,6 +59,9 @@ def _float_env(name: str, default: float) -> float:
 
 # Transport hardening (retry + bounded backoff + brownout circuit breaker).
 _EMBED_RETRY_ATTEMPTS = max(1, _int_env("LOCI_EMBED_RETRY_ATTEMPTS", 2))
+# Per-request embed timeout. 10 s was shorter than a cold nomic-embed-text load (~12 s on this host),
+# so each cold call timed out and tripped the brownout breaker. 60 s covers a cold load; warm calls are ~25 ms.
+_EMBED_TIMEOUT_S = max(1.0, _float_env("LOCI_EMBED_TIMEOUT_S", 60.0))
 _QDRANT_QUERY_RETRY_ATTEMPTS = max(1, _int_env("LOCI_QDRANT_QUERY_RETRY_ATTEMPTS", 3))
 _TRANSPORT_BACKOFF_BASE_S = max(0.01, _float_env("LOCI_TRANSPORT_BACKOFF_BASE_S", 0.2))
 _TRANSPORT_BACKOFF_CAP_S = max(_TRANSPORT_BACKOFF_BASE_S, _float_env("LOCI_TRANSPORT_BACKOFF_CAP_S", 1.5))
@@ -77,6 +86,7 @@ _HEALTH_WINDOW_S = 900.0
 _health_events = {
     "embed": collections.deque(maxlen=200),
     "index_write": collections.deque(maxlen=200),
+    "sparse": collections.deque(maxlen=200),
 }
 
 
@@ -246,17 +256,38 @@ def _query_points_with_retry(call, *, attempts: int, op: str = "qdrant_query"):
 
 
 def _get_sparse_embedder():
+    """The BM25 sparse embedder, or None while unavailable.
+
+    A load failure is NOT latched for the life of the process: a transient one (HF Hub blip during the
+    model download, a cache-dir permission error) retries after an exponential backoff (60 s, 120 s ...
+    capped at 10 min), like _get_qdrant. Only ImportError (fastembed absent) is permanent. Each failure
+    is a WARNING and counted in _health_note('sparse'); sparse_health() exposes the state to loci_health.
+    """
     global _sparse_model
-    if _sparse_model is None:
-        with _sparse_model_lock:
-            if _sparse_model is None:
-                try:
-                    from fastembed import SparseTextEmbedding
-                    _sparse_model = SparseTextEmbedding("Qdrant/bm25", language="english", avg_len=200, disable_stemmer=True)
-                except Exception as exc:
-                    logger.warning("SparseTextEmbedding unavailable: %s", exc)
-                    _sparse_model = False
-    return _sparse_model if _sparse_model is not False else None
+    model = _sparse_model
+    if model is not None and model is not False:
+        return model
+    with _sparse_model_lock:
+        if _sparse_model is not None and _sparse_model is not False:
+            return _sparse_model
+        if not _sparse_latch.allow():
+            return None
+        try:
+            from fastembed import SparseTextEmbedding
+            _sparse_model = SparseTextEmbedding("Qdrant/bm25", language="english", avg_len=200, disable_stemmer=True)
+        except Exception as exc:
+            _sparse_model = False
+            _sparse_latch.failure(exc)
+            return None
+        _sparse_latch.success()
+        return _sparse_model
+
+
+def sparse_health() -> dict:
+    """Sparse-embedder state for loci_health: the retry latch plus whether a model is loaded. Never loads it."""
+    out = _sparse_latch.state()
+    out["loaded"] = _sparse_model is not None and _sparse_model is not False
+    return out
 
 
 def _get_cross_encoder():
@@ -280,7 +311,8 @@ def _get_cross_encoder():
 
 
 def _embed_sparse(text: str):
-    """Returns a SparseVector or None."""
+    """Returns a SparseVector or None. None means this call has no sparse vector: it is counted in
+    _health_note('sparse') and logged at WARNING (rate-limited), never silently."""
     cached = _embed_sparse_cache.get(text)
     if cached is not None:
         try:
@@ -290,6 +322,10 @@ def _embed_sparse(text: str):
             logger.debug("_embed_sparse: fail-open swallow: %r", exc)
     model = _get_sparse_embedder()
     if model is None:
+        _health_note("sparse", False)
+        _sparse_latch.warn("unavailable", "sparse embedder unavailable: hybrid search is dense-only and "
+                           "points are written without a sparse vector (%s)",
+                           _sparse_latch.state()["last_error"] or "not loaded")
         return None
     try:
         from qdrant_client.models import SparseVector
@@ -300,9 +336,12 @@ def _embed_sparse(text: str):
             if len(_embed_sparse_cache) >= _EMBED_CACHE_MAXSIZE:
                 _embed_sparse_cache.pop(next(iter(_embed_sparse_cache)))
             _embed_sparse_cache[text] = (tuple(indices), tuple(values))
+        _health_note("sparse", True)
         return SparseVector(indices=indices, values=values)
     except Exception as exc:
-        logger.debug("sparse embed failed: %s", exc)
+        _health_note("sparse", False)
+        _sparse_latch.warn("embed", "sparse embed failed (%s: %s); this call is dense-only",
+                           type(exc).__name__, str(exc)[:200])
         return None
 
 
@@ -572,7 +611,7 @@ if not os.environ.get("QDRANT_URL"):
         "QDRANT_URL is not set — Qdrant semantic search disabled. "
         "Set QDRANT_URL in your .env to enable vector search."
     )
-if not _OLLAMA_BASE and not _EMBED_API_KEY:
+if not _OLLAMA_BASE and not _EMBED_API_KEY and not llm_gateway.proxy_url():
     logger.warning(
         "OLLAMA_BASE_URL and EMBED_API_KEY are both unset — embedding disabled. "
         "Set OLLAMA_BASE_URL for local Ollama or EMBED_API_KEY for a cloud provider."
@@ -590,41 +629,33 @@ def _embed_auth_headers() -> dict:
 
 
 def _embed(text: str, use_cache: bool = True) -> list[float] | None:
-    """Single-text embed via OpenAI-compat /v1/embeddings.
-    Works with Ollama (EMBED_API_KEY unset) and cloud providers (set EMBED_API_KEY).
+    """Single-text embed through llm_gateway: the proxy, else OLLAMA_BASE_URL's /v1
+    (Ollama with EMBED_API_KEY unset, or a cloud provider with it set).
 
     ``use_cache=False`` neither reads nor fills the in-process cache, so the result
     reflects the embedder right now (health probes; see ``_embed_uncached``)."""
     cached = _embed_cache.get(text) if use_cache else None
     if cached is not None:
         return cached
-    if not _OLLAMA_BASE:
+    target = llm_gateway.embed_target(_OLLAMA_BASE, _EMBED_MODEL, _embed_auth_headers())
+    if not target.base:
         return None
     open_now, remaining = _breaker_is_open("embed")
     if open_now:
         logger.warning("embed brownout active; skipping request for %.2fs", remaining)
         _health_note("embed", False)
         return None
-    if not _endpoint_ready(_OLLAMA_BASE):
-        logger.warning("embed readiness gate blocked request: endpoint unreachable (%s)", _OLLAMA_BASE)
+    if not _endpoint_ready(target.base):
+        alt = llm_gateway.fallback_target(target, "readiness probe failed")
+        if alt is not None and _endpoint_ready(alt.base):
+            target = alt
+    if not _endpoint_ready(target.base):
+        logger.warning("embed readiness gate blocked request: endpoint unreachable (%s)", target.base)
         _health_note("embed", False)
-        return None
-    try:
-        import requests as _req
-    except Exception as exc:
-        logger.warning("embed failed: requests unavailable (%s)", exc)
         return None
 
     def _one_attempt():
-        r = _req.post(
-            f"{_OLLAMA_BASE.rstrip('/')}/v1/embeddings",
-            json={"model": _EMBED_MODEL, "input": [text]},
-            headers=_embed_auth_headers(),
-            timeout=10,
-        )
-        r.raise_for_status()
-        data = r.json().get("data", [])
-        return list(data[0]["embedding"]) if data else None
+        return llm_gateway.embed(target, [text], timeout=_EMBED_TIMEOUT_S)[0]
 
     try:
         result = _query_points_with_retry(_one_attempt, attempts=_EMBED_RETRY_ATTEMPTS, op="embed")
@@ -648,12 +679,40 @@ def _embed_uncached(text: str) -> list[float] | None:
     return _embed(text, use_cache=False)
 
 
+# 32 hex digits, or 8-4-4-4-12 bare, braced or as a urn. `uuid.UUID` is looser: it
+# drops every hyphen (and "urn:"/"uuid:" anywhere) before parsing, so it takes
+# "12345678-1234-1234-1234-1234-56789abc", which Qdrant rejects.
+_UUID_HYPHENATED = r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}"
+_POINT_ID_UUID_RE = re.compile(
+    rf"[0-9a-fA-F]{{32}}|{_UUID_HYPHENATED}|\{{{_UUID_HYPHENATED}\}}|urn:uuid:{_UUID_HYPHENATED}")
+
+
+def _valid_point_id(point_id) -> bool:
+    """True if Qdrant takes ``point_id`` as a point id: an int in [0, 2**64) or a UUID.
+
+    A str must be a UUID in a form Qdrant parses (simple, hyphenated 8-4-4-4-12,
+    braced or urn): ``_qdrant_upsert`` sends str ids, and Qdrant rejects a digit
+    string such as "123" as a point id. Anything else is rejected on upsert, so a
+    finding carrying such an id can never be indexed under it.
+    """
+    if isinstance(point_id, bool):
+        return False
+    if isinstance(point_id, int):
+        return 0 <= point_id < 2**64
+    if not isinstance(point_id, str):
+        return False
+    return _POINT_ID_UUID_RE.fullmatch(point_id) is not None
+
+
 def _qdrant_upsert(point_id: str, text: str, payload: dict) -> bool:
     """Store a point with dense + sparse vectors. Fails silently.
 
     Returns True only once the upsert call succeeded, so a caller that counts
-    indexed points can tell a written point from a swallowed failure.
+    indexed points can tell a written point from a swallowed failure. A payload
+    naming a quarantine investigation is never indexed, whichever tool sends it.
     """
+    if names_quarantine(payload):
+        return False
     client, col = _get_qdrant()
     if client is None:
         return False
@@ -662,6 +721,9 @@ def _qdrant_upsert(point_id: str, text: str, payload: dict) -> bool:
         _health_note("index_write", False)
         return False
     sparse_vec = _embed_sparse(text)
+    if sparse_vec is None and "sparse" not in payload:
+        # Permanent gap in the store: mark the point so it can be found and re-embedded later.
+        payload = {**payload, "sparse": False}
     # Stamp multi-tenancy fields if not already set by the caller.
     _agent_id  = os.environ.get("HERMES_AGENT_ID", "")
     _namespace = os.environ.get("LOCI_NAMESPACE", "")
@@ -731,24 +793,35 @@ def _quant_search_params():
 def _ce_rerank(query: str, rows: list[dict], top_k: int) -> tuple[list[dict], bool]:
     """Cross-encoder rerank of ``rows`` against ``query``, truncated to ``top_k``.
 
-    Returns ``(rows, True)`` only when the cross-encoder scored every row and the
-    sort completed.  Returns ``(rows, False)`` — original bi-encoder order, still
-    truncated to ``top_k`` — when the cross-encoder is unavailable or scoring
-    raised, so the return count is consistent whether CE is installed or not.
+    Returns ``(rows, True)`` when the cross-encoder scored the rows and the sort
+    completed.  Returns ``(rows, False)`` — original bi-encoder order, still
+    truncated to ``top_k`` — when the cross-encoder is unavailable, scoring raised,
+    or the search's rerank budget (``reranker.RerankBudget``: LOCI_RERANK_BUDGET_S,
+    LOCI_RERANK_MAX_PAIRS) was already spent, so the return count is consistent
+    whether CE is installed or not.
+
+    When the budget runs out part-way the rows scored so far are sorted by ``ce_score``
+    and the unscored remainder follows in its original bi-encoder order (still
+    ``True``; the shared budget records the search as degraded).
     """
     ce = _get_cross_encoder()
     if ce is not None and rows:
-        try:
-            pairs = [(query, str(r.get("text", ""))[:RERANK_MAX_CHARS]) for r in rows]
-            ce_scores = ce.predict(pairs)
-            for row, ce_score in zip(rows, ce_scores):
-                row["ce_score"] = round(float(ce_score), 4)
-            return sorted(rows, key=lambda r: r.get("ce_score", 0.0), reverse=True)[:top_k], True
-        except Exception as exc:
-            logger.debug("Cross-encoder reranking failed, using bi-encoder order: %s", exc)
-            # All rows scored or none: strip partial ce_score annotations written before the exception.
-            for row in rows:
-                row.pop("ce_score", None)
+        import reranker
+        with reranker.search_budget() as budget:
+            try:
+                pairs = [(query, str(r.get("text", ""))[:RERANK_MAX_CHARS]) for r in rows]
+                scores = reranker.score_pairs(ce, pairs, budget)
+            except Exception as exc:
+                logger.debug("Cross-encoder reranking failed, using bi-encoder order: %s", exc)
+                reranker.mark_error(budget, exc)
+                return rows[:top_k], False
+        scored = [(row, sc) for row, sc in zip(rows, scores) if sc is not None]
+        if scored:
+            for row, sc in scored:
+                row["ce_score"] = round(sc, 4)
+            unscored = [row for row, sc in zip(rows, scores) if sc is None]
+            ranked = sorted((row for row, _ in scored), key=lambda r: r.get("ce_score", 0.0), reverse=True)
+            return (ranked + unscored)[:top_k], True
     return rows[:top_k], False
 
 
@@ -760,8 +833,13 @@ def _qdrant_similarity_search(
     rerank: bool = True,
     min_confidence: Optional[str] = None,
     rerank_top_k: Optional[int] = None,
+    conn: Optional[tuple] = None,
 ) -> dict:
     """Hybrid dense + sparse retrieval with optional cross-encoder reranking.
+
+    ``conn`` is a ``(client, collection)`` pair to search through instead of
+    ``_get_qdrant()``; a read-only caller passes ``_qdrant_client_readonly()``
+    so searching never reconfigures the collection or runs the startup purge.
 
     Two-stage pipeline (per arXiv production recommendations):
     Stage 1 — bi-encoder: retrieve ``limit * 5`` candidates fast via RRF fusion.
@@ -773,7 +851,7 @@ def _qdrant_similarity_search(
     instead of as independent vectors. Falls back to bi-encoder scores if the
     cross-encoder is unavailable.
     """
-    client, col = _get_qdrant()
+    client, col = conn if conn is not None else _get_qdrant()
     if client is None:
         return {"ok": False, "reason": "qdrant_unavailable", "results": []}
     qdrant_url = os.environ.get("QDRANT_URL", "")
@@ -965,7 +1043,7 @@ def probe_collection(query_vec, client, name: str, limit: int = 3) -> dict:
     if our_dim is None:
         out["status"] = "error"
         out["detail"] = "no embedder — dense vector unavailable"
-        if _OLLAMA_BASE or _EMBED_API_KEY:
+        if _OLLAMA_BASE or _EMBED_API_KEY or llm_gateway.proxy_url():
             out["remediation"] = (
                 "The embedder (OLLAMA_BASE_URL / EMBED_API_KEY) is configured but returned "
                 "no vector: it is down, timing out, or the embed brownout breaker is open. "

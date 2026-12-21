@@ -14,11 +14,11 @@ fan out), while staying:
 
 Config follows loci's ``.env`` conventions (no new required vars):
 
-  Embeddings  OLLAMA_BASE_URL (no ``/v1`` suffix; ``/v1/embeddings`` appended),
+  Embeddings  llm_gateway: the proxy, else OLLAMA_BASE_URL's ``/v1/embeddings``,
               EMBED_MODEL / MNEMOSYNE_EMBEDDING_MODEL (default ``nomic-embed-text``).
   LLM         provider auto-detected: ANTHROPIC_API_KEY → anthropic,
               GITHUB_COPILOT_OAUTH_TOKEN → copilot, else local Ollama
-              (``/api/generate`` at OLLAMA_BASE_URL). Model from MEMCHECK_LLM_MODEL,
+              (llm_gateway: the proxy, else Ollama's ``/v1``). Model from MEMCHECK_LLM_MODEL,
               falling back to SWR_LLM_MODEL, default ``llama3.2:latest``.
 """
 
@@ -32,6 +32,7 @@ import sys as _sys
 # mcp/ is this file's grandparent; vecmath lives there.
 _sys.path.insert(0, _os.path.dirname(_os.path.dirname(_os.path.abspath(__file__))))
 from vecmath import cosine as _vecmath_cosine  # noqa: E402
+import llm_gateway  # noqa: E402
 import os
 import urllib.request
 
@@ -39,6 +40,7 @@ __all__ = [
     "llm_available",
     "embeddings_available",
     "call_llm",
+    "judge_chain",
     "embed_texts",
     "cosine",
 ]
@@ -171,7 +173,7 @@ def _openrouter_enabled() -> bool:
 
 
 def _call_openrouter(prompt: str, json_mode: bool, timeout: float,
-                     max_tokens: int) -> str | None:
+                     max_tokens: int, answered: dict | None = None) -> str | None:
     """Free/cheap ladder. Reuses mcp/openrouter.py so the ladder and its
     HTTP-200-with-error-envelope handling live in one place."""
     try:
@@ -185,6 +187,8 @@ def _call_openrouter(prompt: str, json_mode: bool, timeout: float,
     if not first.get("ok"):
         _log.warning("openrouter declined: %s", str(first.get("why") or "")[:160])
         return None
+    if answered is not None and first.get("model"):
+        answered["model"] = str(first["model"])
     return first.get("text") or None
 
 
@@ -201,6 +205,46 @@ def _provider_order() -> list:
         if p not in order:
             order.append(p)
     return order
+
+
+def _anthropic_model() -> str:
+    return os.environ.get("MEMCHECK_ANTHROPIC_MODEL", "claude-haiku-4-5")
+
+
+def _copilot_model() -> str:
+    return os.environ.get("MEMCHECK_COPILOT_MODEL", "claude-sonnet-4.6")
+
+
+def _openrouter_models() -> str:
+    try:
+        import openrouter
+        return ",".join(openrouter.DEFAULT_LADDER)
+    except Exception:
+        return "openrouter"
+
+
+def judge_chain() -> list:
+    """The (provider, model) pairs call_llm would try, in order, for a default call.
+
+    Anything that changes which provider or model can answer changes this list:
+    MEMCHECK_LLM_PROVIDER, the provider keys, LOCI_MEMCHECK_NO_REMOTE, and each
+    provider's model. A cache of judge replies keys on it, so a reply from one
+    configuration is never served under another.
+    """
+    chain = []
+    for provider in _provider_order():
+        if provider == "anthropic":
+            if _anthropic_key():
+                chain.append(("anthropic", _anthropic_model()))
+        elif provider == "copilot":
+            if _copilot_token():
+                chain.append(("copilot", _copilot_model()))
+        elif provider == "openrouter":
+            if _openrouter_enabled():
+                chain.append(("openrouter", _openrouter_models()))
+        else:  # call_llm sends any other name to the local tier
+            chain.append((provider, _llm_model()))
+    return chain
 
 
 def _post_json(url: str, payload: dict, headers: dict, timeout: float) -> dict | None:
@@ -224,9 +268,13 @@ def call_llm(
     timeout: float = 60.0,
     max_tokens: int = 1024,
     model: str | None = None,
-    options: dict | None = None,
+    report: dict | None = None,
 ) -> str | None:
     """Single-shot completion against the resolved provider. None on any failure.
+
+    ``report`` (optional) receives ``provider`` and ``model`` of the provider that
+    answered, so a caller that keeps the reply can say where it came from: the
+    first-choice provider or a fallback.
 
     json_mode hints the backend to emit JSON (Ollama ``format=json``; for cloud
     providers it is folded into the prompt by the caller). Fail-open: returns
@@ -243,6 +291,7 @@ def call_llm(
     # A configured provider that cannot transact is not an available provider.
     # Ollama is always last because it is local, free, and needs no credit.
     order = _provider_order()
+    via_fallback = False   # did any attempt reach llm_gateway's direct-Ollama fallback (proxy alias down)?
 
     for provider in order:
         if provider == "anthropic" and not _anthropic_key():
@@ -251,56 +300,75 @@ def call_llm(
             continue
         if provider == "openrouter" and not _openrouter_enabled():
             continue
+        answered: dict = {}
         try:
             if provider == "anthropic":
                 out = _call_anthropic(prompt, timeout, max_tokens)
+                answered_model = _anthropic_model()
             elif provider == "copilot":
                 out = _call_copilot(prompt, timeout, max_tokens)
+                answered_model = _copilot_model()
             elif provider == "openrouter":
-                out = _call_openrouter(prompt, json_mode, timeout, max_tokens)
+                out = _call_openrouter(prompt, json_mode, timeout, max_tokens, answered=answered)
+                answered_model = answered.get("model") or _openrouter_models()
             else:
-                out = _call_ollama(prompt, json_mode, timeout, model=model,
-                                   options=options)
+                out = _call_ollama(prompt, json_mode, timeout, model=model, answered=answered)
+                answered_model = answered.get("model") or model or _llm_model()
         except Exception as exc:  # noqa: BLE001 — fail-open, but say which one
             _log.warning("call_llm provider=%s raised, trying next: %r", provider, exc)
             continue
         if out:
+            if report is not None:
+                report["provider"] = provider
+                report["model"] = answered_model
+                if answered.get("fallback"):
+                    report["fallback"] = True
+                if answered.get("deployment_model"):
+                    report["deployment_model"] = answered["deployment_model"]
             return out
+        via_fallback = via_fallback or bool(answered.get("fallback"))
         _log.warning("call_llm provider=%s returned nothing, trying next", provider)
     _log.warning("call_llm: every provider failed (tried %s)", ", ".join(order))
+    if via_fallback and report is not None:
+        # The failure came (at least in part) from the fallback tag, not the configured chain: a caller must not
+        # record it as the chain's failure (contradiction_llm would skip the pair for judge_retry_s).
+        report["fallback"] = True
     return None
 
 
-def _placement(model: str) -> dict:
-    """Request options that put ``model`` on its pool home card, or {} (a different option set reloads a loaded model)."""
-    try:
-        import model_pool
-        return model_pool.options_for(model)
-    except Exception:
-        return {}
-
-
 def _call_ollama(prompt: str, json_mode: bool, timeout: float,
-                 model: str | None = None, options: dict | None = None) -> str | None:
+                 model: str | None = None, answered: dict | None = None) -> str | None:
+    """The local tier: the proxy's local model, else an Ollama tag.
+
+    When the model is a proxy alias and the proxy cannot be connected to, llm_gateway
+    answers from a direct Ollama tag and marks ``raw["loci_fallback_model"]``. That tag,
+    not the alias, answered: ``answered`` gets ``{"model": <tag>, "fallback": True}`` so
+    the caller can report it and not cache the reply under the alias's chain."""
     model = model or _llm_model()
-    payload: dict = {"model": model, "prompt": prompt, "stream": False}
-    if json_mode:
-        payload["format"] = "json"
-    # qwen extended-thinking is noisy for a yes/no judge — disable when present.
-    if "qwen" in model.lower():
-        payload["think"] = False
-    placement = _placement(model)
-    if options or placement:
-        payload["options"] = {**(options or {}), **placement}
-    data = _post_json(f"{_ollama_gen_base()}/api/generate", payload, {}, timeout)
-    if not data:
+    target = llm_gateway.chat_target(model, _ollama_gen_base)
+    try:
+        # qwen extended-thinking is noisy for a yes/no judge — disable when present.
+        resp = llm_gateway.chat(target, prompt, timeout=timeout, json_mode=json_mode,
+                                think=False if "qwen" in model.lower() else None)
+    except Exception as exc:  # noqa: BLE001 — fail-open boundary
+        _log.debug("local llm call to %s failed, degrading to None: %r", target.base, exc)
         return None
-    _warn_if_truncated(prompt, data, model)
-    text = (data.get("response") or "").strip()
-    return text or None
+    _warn_if_truncated(prompt, resp.prompt_tokens, model)
+    raw = resp.raw if isinstance(resp.raw, dict) else {}
+    fallback = raw.get("loci_fallback_model")
+    if fallback and answered is not None:
+        answered["model"] = str(fallback)
+        answered["fallback"] = True
+    elif answered is not None:
+        # The proxy names the deployment that served the alias; recorded beside the alias (the cache key cannot
+        # see the proxy remapping the alias, but answered_by can say what answered).
+        deployment = raw.get("model") or getattr(resp, "model", None)
+        if isinstance(deployment, str) and deployment and deployment != model:
+            answered["deployment_model"] = deployment
+    return (resp.content or "").strip() or None
 
 
-def _warn_if_truncated(prompt: str, data: dict, model: str) -> None:
+def _warn_if_truncated(prompt: str, prompt_tokens: int, model: str) -> None:
     """Say so when the server silently dropped part of the prompt.
 
     Ollama truncates a prompt that exceeds the LOADED context window and returns
@@ -318,7 +386,7 @@ def _warn_if_truncated(prompt: str, data: dict, model: str) -> None:
     is generous — this must not cry wolf on ordinary prompts.
     """
     try:
-        evaluated = int(data.get("prompt_eval_count") or 0)
+        evaluated = int(prompt_tokens or 0)
     except (TypeError, ValueError):
         return
     if evaluated <= 0:
@@ -344,7 +412,7 @@ def _warn_if_truncated(prompt: str, data: dict, model: str) -> None:
 
 
 def _call_anthropic(prompt: str, timeout: float, max_tokens: int) -> str | None:
-    model = os.environ.get("MEMCHECK_ANTHROPIC_MODEL", "claude-haiku-4-5")
+    model = _anthropic_model()
     data = _post_json(
         "https://api.anthropic.com/v1/messages",
         {
@@ -367,7 +435,7 @@ def _call_anthropic(prompt: str, timeout: float, max_tokens: int) -> str | None:
 
 
 def _call_copilot(prompt: str, timeout: float, max_tokens: int) -> str | None:
-    model = os.environ.get("MEMCHECK_COPILOT_MODEL", "claude-sonnet-4.6")
+    model = _copilot_model()
     data = _post_json(
         "https://api.githubcopilot.com/chat/completions",
         {
@@ -390,28 +458,23 @@ def _call_copilot(prompt: str, timeout: float, max_tokens: int) -> str | None:
 
 
 def embed_texts(texts: list[str], *, timeout: float = 60.0, batch: int = 16) -> list[list[float]]:
-    """Embed texts via the local nomic endpoint. Returns [] on any failure.
+    """Embed texts through llm_gateway (nomic). Returns [] on any failure.
 
-    Mirrors ground_gate.py: OLLAMA_BASE_URL + ``/v1/embeddings``, EMBED_MODEL.
+    Mirrors ground_gate.py: EMBED_MODEL, inputs cut to 2000 chars.
     Output is NOT normalized — use ``cosine`` which normalizes per-pair.
     """
     if not texts:
         return []
-    url = f"{_ollama_base()}/v1/embeddings"
+    target = llm_gateway.embed_target(_ollama_base(), _embed_model())
     out: list[list[float]] = []
     for i in range(0, len(texts), batch):
         chunk = [t[:2000] for t in texts[i : i + batch]]
-        data = _post_json(url, {"model": _embed_model(), "input": chunk}, {}, timeout)
-        if not data or "data" not in data:
-            # fail-open: partial embeds are useless for pairwise cosine
-            _log.warning("embed_texts: %s returned no data for batch %d — "
-                         "returning no vectors", url, i // batch)
-            return []
         try:
-            out.extend(d["embedding"] for d in data["data"])
-        except (KeyError, TypeError) as exc:
-            _log.warning("embed_texts: malformed embedding payload from %s: %r — "
-                         "returning no vectors", url, exc)
+            out.extend(llm_gateway.embed(target, chunk, timeout=timeout))
+        except Exception as exc:  # noqa: BLE001
+            # fail-open: partial embeds are useless for pairwise cosine
+            _log.warning("embed_texts: %s failed for batch %d: %r — returning no vectors",
+                         target.base, i // batch, exc)
             return []
     return out
 
