@@ -8,6 +8,7 @@
     python -m mlops.artex_distill ingest --data-dir D:/artex_distill [--dry-run | --write] [--registry T-FW-D]
     python -m mlops.artex_distill ingest --data-dir D:/artex_distill --sweep-legacy     # plan only
     python -m mlops.artex_distill coverage-export --data-dir D:/artex_distill [--out PATH]
+    python -m mlops.artex_distill recall [--dry-run | --write] [--limit 500]            # every ARTEX task
 
 Exit: 0 exported and the promotion gate is satisfied; 1 exported but the gate holds (too few test
 rows, no split possible); 2 input, extract, config, accounting or gate self-check error.
@@ -19,6 +20,8 @@ Sources default to ``<data-dir>/inputs/``: ``registries/*-registry.jsonl``, ``co
 the staged trees (``inputs/trees/<task>``). ``--dry-run`` is the default and writes nothing anywhere: no
 Loci, no ledger, no file; stdout carries aggregates only (no claim, fact or anchor text). ``--write``
 stores into the Loci investigation and appends ``<data-dir>/ingest/write_ledger.jsonl``.
+``recall`` (zero LLM; recall.py) lands every task's goals, facts, findings and run statistics in the
+separate investigation ``artex-results``; dry run by default, exit 2 when any store failed.
 ``coverage-export`` folds the live Loci export into ``inputs/coverage.jsonl`` (+ ``coverage_<sha8>.jsonl``).
 """
 from __future__ import annotations
@@ -32,7 +35,7 @@ import traceback
 from pathlib import Path
 from typing import Sequence
 
-from . import coverage_export, ingest, loci_write
+from . import coverage_export, ingest, loci_write, recall
 from .config import CONFIG_DIR
 from .errors import ArtexDistillError
 from .export import ExportInputs, run_export
@@ -167,6 +170,24 @@ def run_coverage_export(a: argparse.Namespace) -> int:
     return 0
 
 
+def run_recall(a: argparse.Namespace) -> int:
+    if a.limit < 1:
+        raise ArtexDistillError("recall: --limit must be at least 1")
+    psql = psql_argv(a.distro, a.container)
+    tables = {t: fetch(subprocess_runner, psql, a.timeout, t)[0] for t in recall.TABLES}
+    records = recall.compute(tables)
+    client = make_loci_client()
+    out = {"schema": "artex-recall-run/v1", "mode": "write" if a.write else "dry_run",
+           "investigation": a.investigation, "extract_rows": {t: len(v) for t, v in tables.items()},
+           "computed": recall.summary(records)}
+    if a.write:
+        out["write"] = recall.write(client, records, a.investigation, a.limit)
+    else:
+        out["plan"] = recall.plan_counts(*recall.plan(records, client.export(a.investigation)))
+    _print(out)
+    return 2 if a.write and out["write"]["failed"] else 0
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     ap = argparse.ArgumentParser(prog="python -m mlops.artex_distill", description="ARTEX distillation export")
     ap.add_argument("--check", action="store_true", help="self-test on synthetic fixtures")
@@ -221,6 +242,15 @@ def main(argv: Sequence[str] | None = None) -> int:
     c.add_argument("--data-dir", required=True, type=Path)
     c.add_argument("--out", type=Path)
     c.add_argument("--investigation", default=loci_write.INVESTIGATION)
+    q = sub.add_parser("recall", help="land every ARTEX task in Loci (dry run by default)")
+    qm = q.add_mutually_exclusive_group()
+    qm.add_argument("--dry-run", action="store_true", help="print aggregates and the plan; write nothing (default)")
+    qm.add_argument("--write", action="store_true", help="store into Loci")
+    q.add_argument("--limit", type=int, default=500, help="most records stored in one run")
+    q.add_argument("--investigation", default=recall.INVESTIGATION)
+    q.add_argument("--distro", default="Debian")
+    q.add_argument("--container", default="artex-postgres-1")
+    q.add_argument("--timeout", type=float, default=120.0, help="seconds per extract query")
     a = ap.parse_args(argv)
     try:
         if a.check:
@@ -230,10 +260,12 @@ def main(argv: Sequence[str] | None = None) -> int:
             return 0
         if a.cmd == "ingest":
             return run_ingest(a)
+        if a.cmd == "recall":
+            return run_recall(a)
         if a.cmd == "coverage-export":
             return run_coverage_export(a)
         if a.cmd != "export":
-            ap.error("give --check or a command (export, router, ingest, coverage-export)")
+            ap.error("give --check or a command (export, router, ingest, recall, coverage-export)")
         manifest, _ = run_export(a.data_dir, a.run_id, _inputs(a), subprocess_runner, config_dir=a.config_dir,
                                  psql=psql_argv(a.distro, a.container), timeout_s=a.timeout)
     except ArtexDistillError as ex:
