@@ -67,86 +67,97 @@ try:
 except Exception:
     pass
 
+
+def _env_num(name: str, default, positive: bool = False):
+    """A numeric setting of ``default``'s type. Unset or unusable (not a number, not
+    finite, or not above zero where ``positive``) gives the default: a typo in an env
+    file must not end the hook."""
+    try:
+        value = type(default)(os.environ.get(name, default))
+        usable = math.isfinite(value) and (value > 0 or not positive)
+    except (ValueError, OverflowError):
+        return default
+    return value if usable else default
+
+
 SA_ENABLED    = os.environ.get("HOOK_SA_ENABLED", "true").lower() not in ("false", "0", "no")
-SA_TIMEOUT_MS = float(os.environ.get("HOOK_SA_TIMEOUT_MS", "25"))  # skip if SA takes > 25ms
+SA_TIMEOUT_MS = _env_num("HOOK_SA_TIMEOUT_MS", 25.0)  # skip if SA takes > 25ms
 
 # ── env ──────────────────────────────────────────────────────────────────────
 _HERMES_HOME    = os.environ.get("HERMES_HOME", os.path.expanduser("~/.hermes"))
 _HERMES_PROFILE = os.environ.get("HERMES_PROFILE", "")
 _PROFILE_DIR    = (os.path.join(_HERMES_HOME, "profiles", _HERMES_PROFILE)
                    if _HERMES_PROFILE else _HERMES_HOME)
-_ENV_FILE = os.path.join(_PROFILE_DIR, ".env")
-if os.path.exists(_ENV_FILE):
-    with open(_ENV_FILE) as _f:
-        for _line in _f:
-            _line = _line.strip()
-            if _line and not _line.startswith("#") and "=" in _line:
-                _k, _, _v = _line.partition("=")
-                os.environ.setdefault(_k.strip(), _v.strip())
 
-# Copilot CLI runs on Windows and is installed outside the Hermes profile.
-# Load the Loci-native env file when present, but preserve explicitly exported
-# process environment (including MNEMOSYNE profile values) over file values.
-_LOCI_ENV_FILE = os.environ.get(
-    "LOCI_ENV_FILE",
-    os.path.join(os.path.expanduser("~"), ".loci", ".env"),
-)
-if os.path.exists(_LOCI_ENV_FILE):
-    with open(_LOCI_ENV_FILE) as _f:
-        for _line in _f:
-            _line = _line.strip()
-            if _line and not _line.startswith("#") and "=" in _line:
-                _k, _, _v = _line.partition("=")
-                _k = _k.strip()
-                _v = _v.strip().strip("\"'")
-                if _k:
-                    os.environ.setdefault(_k, _v)
 
-# Resolve Qdrant, Ollama and embed-model settings through the same backends
-# chain used by the MCP server. This keeps unattended/hook processes from
-# disagreeing with the live server when neither process environment nor .env
-# exports carry the endpoint.
-_profile_home = os.environ.get("HOME") or os.environ.get("USERPROFILE") or ""
-_backend_config = os.environ.get(
-    "LOCI_CONFIG",
-    os.path.join(_profile_home, ".loci", "backends.toml") if _profile_home else "",
-)
+def _load_env_file(path: str) -> None:
+    """Fill unset variables from a KEY=VALUE file. An unreadable file or a line the
+    environment rejects (a NUL byte) is skipped; the hook runs on what is left."""
+    try:
+        with open(path, encoding="utf-8", errors="replace") as f:
+            lines = f.readlines()
+    except (OSError, ValueError):
+        return
+    for line in lines:
+        key, sep, value = line.strip().partition("=")
+        key = key.strip()
+        if not key or not sep or key.startswith("#"):
+            continue
+        try:
+            os.environ.setdefault(key, value.strip().strip("\"'"))
+        except (OSError, ValueError):
+            continue
+
+
+# An exported embedding endpoint outranks every file. The two names for it are
+# compared only within a tier, so note here which one the caller exported.
+_OLLAMA_EXPORTED_ALONE = (bool(os.environ.get("OLLAMA_BASE_URL"))
+                          and not os.environ.get("MNEMOSYNE_EMBEDDING_API_URL"))
+
+_load_env_file(os.path.join(_PROFILE_DIR, ".env"))
+# Copilot CLI runs outside the Hermes profile and has only the Loci env file.
+_load_env_file(os.environ.get("LOCI_ENV_FILE",
+                              os.path.join(os.path.expanduser("~"), ".loci", ".env")))
+
+# Endpoints still unset come from the chain the MCP server uses (repo .env files, then
+# backends.toml). LOCI_CONFIG="" means unset, as in mcp/backends.py. A copy of this hook
+# deployed without the repo has no mcp/ beside it and keeps what it has.
+_LOCI_CONFIG = (os.environ.get("LOCI_CONFIG")
+                or os.path.join(os.path.expanduser("~"), ".loci", "backends.toml"))
 try:
-    if os.environ.get("LOCI_CONFIG") or os.path.exists(_backend_config):
-        _HOOK_REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
-        _HOOK_MCP_DIR = os.path.join(_HOOK_REPO_ROOT, "mcp")
-        if _HOOK_MCP_DIR not in sys.path:
-            sys.path.insert(0, _HOOK_MCP_DIR)
-        import backends as _loci_backends
-        _loci_backends.load_env(_HOOK_REPO_ROOT)
-    # Unattended Copilot hook processes do not inherit start_loci.ps1's
-    # LOCI_LOCAL_OLLAMA setting. Prefer the resident-proxy URL from
-    # ~/.loci/backends.toml over the probe's harmless 11434 placeholder.
-    _profile_home = os.environ.get("HOME") or os.environ.get("USERPROFILE") or ""
-    _backend_config = os.environ.get(
-        "LOCI_CONFIG",
-        os.path.join(_profile_home, ".loci", "backends.toml") if _profile_home else "",
-    )
-    _configured_ollama = (
-        _loci_backends._cfg("ollama", "url", "")
-        if os.path.exists(_backend_config) else ""
-    )
-    if _configured_ollama:
-        _resolved_ollama = os.environ.get("OLLAMA_BASE_URL", "")
-        if not _resolved_ollama or _resolved_ollama.rstrip("/") in (
-            "http://localhost:11434", "http://127.0.0.1:11434",
-        ):
-            os.environ["OLLAMA_BASE_URL"] = _configured_ollama
+    if os.path.exists(_LOCI_CONFIG):
+        _REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
+        _MCP_DIR = os.path.join(_REPO_ROOT, "mcp")
+        if _MCP_DIR not in sys.path:
+            sys.path.insert(0, _MCP_DIR)
+        import backends as _backends
+        # load_env probes localhost:11434 before it reads [ollama].url, up to 1 s on every
+        # prompt. OLLAMA_URL answers it without the probe, and still ranks below an
+        # OLLAMA_BASE_URL from the repo .env files.
+        _configured = _backends._cfg("ollama", "url", "")
+        _lend = bool(_configured) and not (os.environ.get("OLLAMA_BASE_URL")
+                                           or os.environ.get("OLLAMA_URL"))
+        if _lend:
+            os.environ["OLLAMA_URL"] = _configured
+        try:
+            _backends.load_env(_REPO_ROOT)
+        finally:
+            if _lend:
+                os.environ.pop("OLLAMA_URL", None)
 except Exception:
     pass
+
+if _OLLAMA_EXPORTED_ALONE:
+    os.environ.pop("MNEMOSYNE_EMBEDDING_API_URL", None)
 
 # ── constants ─────────────────────────────────────────────────────────────────
 QDRANT_URL   = os.environ.get("QDRANT_URL")
 QDRANT_KEY   = os.environ.get("QDRANT_API_KEY", "")
 def _embed_base_url() -> Optional[str]:
     """OpenAI-compatible embeddings base. OLLAMA_BASE_URL is a bare host and needs
-    /v1; MNEMOSYNE_EMBEDDING_API_URL is an existing full /v1 endpoint and wins
-    when both variables are present."""
+    /v1; MNEMOSYNE_EMBEDDING_API_URL is already a full /v1 endpoint and wins when both
+    are present. session_end_sync._embeddings_url must keep the same order: it writes
+    the vectors this hook searches."""
     api = os.environ.get("MNEMOSYNE_EMBEDDING_API_URL")
     if api:
         return api.rstrip("/")
@@ -162,32 +173,32 @@ _EMBED_API_KEY_HEADER = os.environ.get("EMBED_API_KEY_HEADER", "Authorization")
 RULES_DIR    = os.environ.get("HOOK_RULES_DIR",
                               os.path.join(_PROFILE_DIR, "rules"))
 
-RECALL_TOP_K      = int(os.environ.get("HOOK_RECALL_TOP_K",          "3"))
-MIN_IMPORTANCE    = float(os.environ.get("HOOK_RECALL_MIN_IMPORTANCE", "0.2"))
-MIN_SCORE         = float(os.environ.get("HOOK_RECALL_MIN_SCORE",      "0.55"))
+RECALL_TOP_K      = _env_num("HOOK_RECALL_TOP_K", 3)
+MIN_IMPORTANCE    = _env_num("HOOK_RECALL_MIN_IMPORTANCE", 0.2)
+MIN_SCORE         = _env_num("HOOK_RECALL_MIN_SCORE", 0.55)
 # Every named collection on this instance uses "dense"; overridable if that changes.
 VECTOR_NAME       = os.environ.get("HOOK_RECALL_VECTOR_NAME",    "dense")
-MAX_CONTENT_CHARS = int(os.environ.get("HOOK_RECALL_MAX_CHARS",        "200"))
-RULES_MAX_CHARS   = int(os.environ.get("HOOK_RULES_MAX_CHARS",         "1200"))
-EMBED_TIMEOUT     = float(os.environ.get("HOOK_EMBED_TIMEOUT",         "3.0"))
-QDRANT_TIMEOUT    = float(os.environ.get("HOOK_QDRANT_TIMEOUT",        "2.0"))
-WORKERS           = int(os.environ.get("HOOK_QDRANT_WORKERS",          "8"))
+MAX_CONTENT_CHARS = _env_num("HOOK_RECALL_MAX_CHARS", 200)
+RULES_MAX_CHARS   = _env_num("HOOK_RULES_MAX_CHARS", 1200)
+EMBED_TIMEOUT     = _env_num("HOOK_EMBED_TIMEOUT", 3.0)
+QDRANT_TIMEOUT    = _env_num("HOOK_QDRANT_TIMEOUT", 2.0)
+WORKERS           = _env_num("HOOK_QDRANT_WORKERS", 8, positive=True)
 
 # Must sum to 1.0.
-RANKER_W_RELEVANCE = float(os.environ.get("HOOK_RANKER_W_RELEVANCE", "0.50"))
-RANKER_W_RECENCY   = float(os.environ.get("HOOK_RANKER_W_RECENCY",   "0.20"))
-RANKER_W_TRUST     = float(os.environ.get("HOOK_RANKER_W_TRUST",     "0.15"))
-RANKER_W_TYPE      = float(os.environ.get("HOOK_RANKER_W_TYPE",      "0.15"))
+RANKER_W_RELEVANCE = _env_num("HOOK_RANKER_W_RELEVANCE", 0.50)
+RANKER_W_RECENCY   = _env_num("HOOK_RANKER_W_RECENCY", 0.20)
+RANKER_W_TRUST     = _env_num("HOOK_RANKER_W_TRUST", 0.15)
+RANKER_W_TYPE      = _env_num("HOOK_RANKER_W_TYPE", 0.15)
 # Half-life for recency decay (days). 7 = a week-old finding scores 0.5 on recency.
-RECENCY_HALFLIFE_DAYS = float(os.environ.get("HOOK_RECENCY_HALFLIFE_DAYS", "7"))
+RECENCY_HALFLIFE_DAYS = _env_num("HOOK_RECENCY_HALFLIFE_DAYS", 7.0, positive=True)
 # MMR lambda: 1.0 = pure relevance, 0.0 = pure diversity.
-MMR_LAMBDA = float(os.environ.get("HOOK_MMR_LAMBDA", "0.75"))
+MMR_LAMBDA = _env_num("HOOK_MMR_LAMBDA", 0.75)
 
 # Stigmergic recall: retrieval deposits pheromone, timestamp decay prevents monoculture lock-in.
-PHERO_BETA         = float(os.environ.get("HOOK_PHERO_BETA",        "0.08"))  # score boost coefficient
-PHERO_HALFLIFE_H   = float(os.environ.get("HOOK_PHERO_HALFLIFE_H",  "24"))    # pheromone half-life in hours
-PHERO_DEPOSIT      = float(os.environ.get("HOOK_PHERO_DEPOSIT",     "1.0"))   # amount deposited per retrieval
-PHERO_EPSILON      = float(os.environ.get("HOOK_PHERO_EPSILON",     "0.05"))  # ε-exploration probability
+PHERO_BETA         = _env_num("HOOK_PHERO_BETA", 0.08)  # score boost coefficient
+PHERO_HALFLIFE_H   = _env_num("HOOK_PHERO_HALFLIFE_H", 24.0, positive=True)    # pheromone half-life in hours
+PHERO_DEPOSIT      = _env_num("HOOK_PHERO_DEPOSIT", 1.0)   # amount deposited per retrieval
+PHERO_EPSILON      = _env_num("HOOK_PHERO_EPSILON", 0.05)  # ε-exploration probability
 
 # Project-specific collections are added via GROUNDING_EXTRA_COLLECTIONS=name1,name2.
 _EXTRA_FIELD_MAP: dict[str, tuple] = {
@@ -636,11 +647,13 @@ def main() -> None:
     global _HOST_EVENT
     _HOST_EVENT = event_name
 
-    extra = payload.get("extra") or {}
+    extra = payload.get("extra")
+    if not isinstance(extra, dict):
+        extra = {}
 
     # Lightweight path, NOT a skip: exiting here leaves every workflow subagent ungrounded.
     task_id = extra.get("task_id") or payload.get("session_id") or ""
-    is_subagent = "subagent" in task_id.lower() or bool(os.environ.get("HERMES_SUBAGENT"))
+    is_subagent = "subagent" in str(task_id).lower() or bool(os.environ.get("HERMES_SUBAGENT"))
 
     # Claude Code puts the text at the top level; Hermes nested it under extra.user_message.
     user_message = payload.get("prompt") or extra.get("user_message") or ""

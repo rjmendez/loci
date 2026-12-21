@@ -26,6 +26,7 @@ import math
 import os
 import pathlib
 import builtins
+import subprocess
 import sys
 import urllib.error
 import time
@@ -170,27 +171,6 @@ def test_mnemosyne_embedding_api_url_wins_over_ollama_base():
     assert h.OLLAMA_URL == "http://right:11440/v1"
 
 
-def test_localhost_placeholder_resolves_to_configured_proxy(monkeypatch, tmp_path):
-    config = tmp_path / "backends.toml"
-    config.write_text('[ollama]\nurl = "http://127.0.0.1:11435"\n')
-    h = load_hook({
-        "LOCI_CONFIG": str(config),
-        "OLLAMA_BASE_URL": "http://localhost:11434",
-    })
-    assert h.OLLAMA_URL == "http://127.0.0.1:11435/v1"
-
-
-def test_prompt_only_copilot_payload_emits_claude_context(hook):
-    calls = fake_urlopen(hook, Resp({"data": [{"embedding": [0.1, 0.2, 0.3]}]}))
-    try:
-        code, out = run_main(hook, {"prompt": "Fix Loci grounding"})
-    finally:
-        calls.stop()
-    assert code is None
-    context = context_of(out)
-    assert "[GROUNDING DIRECTIVE" in context or "MEMORY MATCH" in context
-
-
 def test_sa_enabled_false_words():
     for word in ("false", "FALSE", "0", "no"):
         assert load_hook({"HOOK_SA_ENABLED": word}).SA_ENABLED is False
@@ -252,6 +232,307 @@ def test_hermes_profile_selects_a_profile_subdirectory(tmp_path):
     assert h.MIN_SCORE == 0.91
     # RULES_DIR defaults under the profile dir too
     assert h.RULES_DIR == str(prof / "rules")
+
+
+# ---------------------------------------------------------------------------
+# env files and backends.toml
+#
+# Resolution happens at import and goes through mcp/backends.py, which fixes its config
+# path at its own import. Each case therefore runs the hook in a fresh interpreter, so
+# it cannot see, or leave behind, another test's sys.modules, sys.path or environment.
+# ---------------------------------------------------------------------------
+
+_DRIVER = r'''
+import importlib.util, json, os, socket, sys, types
+
+connects, dotenv_calls = [], []
+
+def refuse(address, *args, **kwargs):
+    connects.append(list(address[:2]))
+    raise ConnectionRefusedError("recorded by the test driver")
+
+socket.create_connection = refuse
+
+# Stands in for python-dotenv so the checkout's own .env files are never read.
+repo_env = json.loads(sys.argv[2])
+
+def load_dotenv(path, override=False):
+    dotenv_calls.append(["/".join(path.parts[len(path.parts) - (2 if override else 1):]), override])
+    for key, value in repo_env.items():
+        if override or key not in os.environ:
+            os.environ[key] = value
+
+fake = types.ModuleType("dotenv")
+fake.load_dotenv = load_dotenv
+sys.modules["dotenv"] = fake
+
+spec = importlib.util.spec_from_file_location("hook_uut", sys.argv[1])
+hook = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(hook)
+print(json.dumps({
+    "ollama": hook.OLLAMA_URL, "qdrant": hook.QDRANT_URL, "key": hook.QDRANT_KEY,
+    "model": hook.EMBED_MODEL, "top_k": hook.RECALL_TOP_K, "min_score": hook.MIN_SCORE,
+    "ollama_url_var": os.environ.get("OLLAMA_URL"),
+    "connects": connects, "dotenv": dotenv_calls,
+}))
+'''
+
+CONFIG = ('[ollama]\nurl = "http://cfg-ollama:11435"\n'
+          '[qdrant]\nurl = "http://cfg-qdrant:6333"\napi_key = "cfg-key"\n')
+UNRESOLVED = {"ollama": None, "qdrant": None, "key": "", "model": "nomic-embed-text",
+              "top_k": 3, "min_score": 0.55, "ollama_url_var": None,
+              "connects": [], "dotenv": []}
+REPO_DOTENVS = [[".env", False], ["mcp/.env", True]]
+FROM_CONFIG = {**UNRESOLVED, "ollama": "http://cfg-ollama:11435/v1",
+               "qdrant": "http://cfg-qdrant:6333", "key": "cfg-key", "dotenv": REPO_DOTENVS}
+
+
+class Box:
+    """A throwaway home directory and one fresh-interpreter import of the hook in it."""
+
+    def __init__(self, tmp_path):
+        self.home = tmp_path / "home"
+        self.loci_env = self.home / ".loci" / ".env"
+        self.hermes_env = self.home / ".hermes" / ".env"
+        self.config = self.home / ".loci" / "backends.toml"
+        self.loci_env.parent.mkdir(parents=True)
+        self.hermes_env.parent.mkdir()
+
+    def resolve(self, env=None, repo_env=None, hook_path=HOOK_PATH):
+        child = {k: os.environ[k] for k in ("PATH", "SYSTEMROOT") if k in os.environ}
+        child.update({"HOME": str(self.home), "USERPROFILE": str(self.home), **(env or {})})
+        done = subprocess.run(
+            [sys.executable, "-c", _DRIVER, str(hook_path), json.dumps(repo_env or {})],
+            env=child, capture_output=True, text=True, timeout=25)
+        assert done.returncode == 0, done.stderr
+        return json.loads(done.stdout)
+
+
+@pytest.fixture
+def box(tmp_path):
+    return Box(tmp_path)
+
+
+def test_no_files_and_no_exports_resolve_nothing(box):
+    assert box.resolve() == UNRESOLVED
+
+
+def test_unset_endpoints_come_from_backends_toml_without_probing_localhost(box):
+    box.config.write_text(CONFIG)
+    assert box.resolve() == FROM_CONFIG
+
+
+def test_local_ollama_is_probed_when_backends_toml_names_none(box):
+    """Twin of the no-probe test: the recorder does see a probe when there is one."""
+    box.config.write_text('[qdrant]\nurl = "http://cfg-qdrant:6333"\n')
+    assert box.resolve() == {**UNRESOLVED, "qdrant": "http://cfg-qdrant:6333",
+                             "connects": [["localhost", 11434]], "dotenv": REPO_DOTENVS}
+
+
+def test_loci_config_names_the_config_file(box, tmp_path):
+    other = tmp_path / "other.toml"
+    other.write_text('[ollama]\nurl = "http://other:1"\n')
+    box.config.write_text(CONFIG)
+    assert box.resolve({"LOCI_CONFIG": str(other)}) == {
+        **UNRESOLVED, "ollama": "http://other:1/v1", "dotenv": REPO_DOTENVS}
+
+
+def test_empty_loci_config_means_the_default_path(box):
+    box.config.write_text(CONFIG)
+    assert box.resolve({"LOCI_CONFIG": ""}) == FROM_CONFIG
+
+
+@pytest.mark.parametrize("url", ["http://localhost:11434", "http://127.0.0.1:11434",
+                                 "http://exported:9"])
+def test_exported_ollama_base_url_beats_backends_toml(box, url):
+    box.config.write_text(CONFIG)
+    assert box.resolve({"OLLAMA_BASE_URL": url}) == {**FROM_CONFIG, "ollama": url + "/v1"}
+
+
+def test_exported_ollama_url_beats_backends_toml_and_is_kept(box):
+    box.config.write_text(CONFIG)
+    assert box.resolve({"OLLAMA_URL": "http://exported:9"}) == {
+        **FROM_CONFIG, "ollama": "http://exported:9/v1", "ollama_url_var": "http://exported:9"}
+
+
+def test_repo_dotenv_beats_backends_toml(box):
+    box.config.write_text(CONFIG)
+    assert box.resolve(repo_env={"OLLAMA_BASE_URL": "http://repo:9"}) == {
+        **FROM_CONFIG, "ollama": "http://repo:9/v1"}
+
+
+@pytest.mark.parametrize("exported,expected", [
+    ({"OLLAMA_BASE_URL": "http://exported:9"}, "http://exported:9/v1"),
+    ({"MNEMOSYNE_EMBEDDING_API_URL": "http://exported:8/v1"}, "http://exported:8/v1"),
+    ({"OLLAMA_BASE_URL": "http://exported:9",
+      "MNEMOSYNE_EMBEDDING_API_URL": "http://exported:8/v1"}, "http://exported:8/v1"),
+    ({}, "http://file:7/v1"),
+])
+@pytest.mark.parametrize("source", ["hermes", "loci", "repo"])
+def test_exported_embedding_endpoint_beats_one_found_in_a_file(box, source, exported, expected):
+    box.config.write_text(CONFIG)
+    repo_env = None
+    if source == "repo":
+        repo_env = {"MNEMOSYNE_EMBEDDING_API_URL": "http://file:7/v1"}
+    else:
+        path = box.hermes_env if source == "hermes" else box.loci_env
+        path.write_text("MNEMOSYNE_EMBEDDING_API_URL=http://file:7/v1\n")
+    assert box.resolve(exported, repo_env) == {**FROM_CONFIG, "ollama": expected}
+
+
+def test_loci_env_file_fills_unset_variables_only(box):
+    box.loci_env.write_text(
+        "# QDRANT_API_KEY=commented\n"
+        "\n"
+        "no_equals_here\n"
+        "=no key\n"
+        "QDRANT_URL=http://file:6333\n"
+        '  MNEMOSYNE_EMBEDDING_MODEL = "double-quoted"  \n'
+        "QDRANT_API_KEY='single=quoted'\n"
+        "HOOK_RECALL_TOP_K=9\n")
+    assert box.resolve({"QDRANT_URL": "http://exported:6333"}) == {
+        **UNRESOLVED, "qdrant": "http://exported:6333", "model": "double-quoted",
+        "key": "single=quoted", "top_k": 9}
+
+
+def test_loci_env_file_variable_replaces_the_default_path(box, tmp_path):
+    box.loci_env.write_text("HOOK_RECALL_TOP_K=9\n")
+    other = tmp_path / "other.env"
+    other.write_text("HOOK_RECALL_TOP_K=7\n")
+    assert box.resolve({"LOCI_ENV_FILE": str(other)}) == {**UNRESOLVED, "top_k": 7}
+    assert box.resolve({"LOCI_ENV_FILE": str(tmp_path / "missing.env")}) == UNRESOLVED
+
+
+@pytest.mark.parametrize("raw,model", [
+    ("MNEMOSYNE_EMBEDDING_MODEL=a\u201cb\u201dc\n".encode(), "a\u201cb\u201dc"),
+    (b"MNEMOSYNE_EMBEDDING_MODEL=a\xffb\n", "a\ufffdb"),
+    (b"MNEMOSYNE_EMBEDDING_MODEL=a\x00b\n", "nomic-embed-text"),
+], ids=["smart-quotes", "invalid-utf8", "nul"])
+@pytest.mark.parametrize("source", ["hermes", "loci"])
+def test_env_file_with_awkward_bytes_still_loads_its_other_lines(box, source, raw, model):
+    path = box.hermes_env if source == "hermes" else box.loci_env
+    path.write_bytes(raw + b"HOOK_RECALL_TOP_K=9\n")
+    assert box.resolve() == {**UNRESOLVED, "model": model, "top_k": 9}
+
+
+def test_env_file_paths_that_are_directories_are_skipped(box, tmp_path):
+    box.hermes_env.mkdir()
+    box.config.write_text(CONFIG)
+    assert box.resolve({"LOCI_ENV_FILE": str(tmp_path)}) == FROM_CONFIG
+
+
+def test_unusable_numbers_in_the_env_file_fall_back_to_the_defaults(box):
+    box.loci_env.write_text("HOOK_RECALL_TOP_K=abc\nHOOK_RECALL_MIN_SCORE=0.9x\n")
+    assert box.resolve() == UNRESOLVED
+    box.loci_env.write_text("HOOK_RECALL_TOP_K=9\nHOOK_RECALL_MIN_SCORE=0.9\n")
+    assert box.resolve() == {**UNRESOLVED, "top_k": 9, "min_score": 0.9}
+
+
+@pytest.mark.parametrize("raw,default,positive,expected", [
+    ("abc", 3, False, 3), ("", 3, False, 3), ("2.5", 3, False, 3), ("0", 3, False, 0),
+    ("nan", 0.5, False, 0.5), ("inf", 0.5, False, 0.5), ("-1", 0.5, False, -1.0),
+    ("0", 8, True, 8), ("-1", 8, True, 8), ("1", 8, True, 1),
+])
+def test_env_num(hook, raw, default, positive, expected):
+    with mock.patch.dict(os.environ, {"HOOK_X": raw}):
+        got = hook._env_num("HOOK_X", default, positive)
+    assert (got, type(got)) == (expected, type(default))
+
+
+def test_zero_workers_and_half_lives_fall_back_to_the_defaults():
+    h = load_hook({"HOOK_QDRANT_WORKERS": "0", "HOOK_RECENCY_HALFLIFE_DAYS": "0",
+                   "HOOK_PHERO_HALFLIFE_H": "0"})
+    assert (h.WORKERS, h.RECENCY_HALFLIFE_DAYS, h.PHERO_HALFLIFE_H) == (8, 7.0, 24.0)
+
+
+def test_error_while_resolving_backends_keeps_the_exported_endpoints(box):
+    # [ollama] is a string, not a table: backends._cfg raises AttributeError.
+    box.config.write_text('ollama = "http://cfg-ollama:11435"\n')
+    exported = {"OLLAMA_BASE_URL": "http://exported:9", "QDRANT_URL": "http://exported:6333"}
+    assert box.resolve(exported) == {
+        **UNRESOLVED, "ollama": "http://exported:9/v1", "qdrant": "http://exported:6333"}
+
+
+def test_hook_deployed_without_the_repo_keeps_the_exported_endpoints(box, tmp_path):
+    deployed = tmp_path / "claude" / "hooks" / HOOK_PATH.name
+    deployed.parent.mkdir(parents=True)
+    deployed.write_bytes(HOOK_PATH.read_bytes())
+    box.config.write_text(CONFIG)
+    assert box.resolve({"OLLAMA_BASE_URL": "http://exported:9"}, hook_path=deployed) == {
+        **UNRESOLVED, "ollama": "http://exported:9/v1"}
+
+
+# ---------------------------------------------------------------------------
+# prompt-only payloads (Copilot CLI)
+# ---------------------------------------------------------------------------
+
+def _one_match(hook):
+    """Ollama answers and loci_memory holds one hit; the other collections are empty."""
+    hook._load_rules_summary = lambda: ""
+
+    def respond(req):
+        if req.full_url == "http://ollama.invalid:11434/v1/embeddings":
+            return Resp({"data": [{"embedding": [0.1, 0.2, 0.3]}]})
+        if req.full_url == "http://qdrant.invalid:6333/collections/loci_memory/points/search":
+            return Resp({"result": [{"id": "p1", "score": 0.9, "payload": {
+                "text": "the hook reads backends.toml", "numeric_confidence": 0.8}}]})
+        return Resp({"result": []})
+
+    return fake_urlopen(hook, respond)
+
+
+def _match_context(collections):
+    return (f'MEMORY MATCH (1 results from {collections}) for "Fix Loci grounding":\n'
+            "[loci-memory|0.90] the hook reads backends.toml\n"
+            "Use mcp_mnemosyne_mnemosyne_recall for full content if relevant. "
+            "Disclose recalled context to the user if it changes your answer.")
+
+
+@pytest.mark.parametrize("fields", [
+    {},
+    {"session_id": 123},
+    {"session_id": ["s1"]},
+    {"session_id": {"id": "s1"}},
+    {"extra": "a string"},
+    {"extra": ["a", "list"]},
+    {"extra": {"task_id": 7}},
+])
+def test_prompt_only_payload_emits_user_prompt_submit_context(hook, fields):
+    calls = _one_match(hook)
+    try:
+        code, out = run_main(hook, {"prompt": "Fix Loci grounding", **fields})
+    finally:
+        calls.stop()
+    assert code is None
+    assert json.loads(out) == {"hookSpecificOutput": {
+        "hookEventName": "UserPromptSubmit",
+        "additionalContext": _match_context("3 Qdrant collections")}}
+
+
+def test_prompt_only_payload_from_a_subagent_session_searches_loci_memory_only(hook):
+    calls = _one_match(hook)
+    try:
+        code, out = run_main(hook, {"prompt": "Fix Loci grounding", "session_id": "subagent-1"})
+    finally:
+        calls.stop()
+    assert code is None
+    assert json.loads(out) == {"hookSpecificOutput": {
+        "hookEventName": "UserPromptSubmit",
+        "additionalContext": _match_context("1 Qdrant collection")}}
+
+
+@pytest.mark.parametrize("payload", [
+    {"extra": {"user_message": "Fix Loci grounding"}},
+    {"prompt": ""},
+    {"prompt": "Fix Loci grounding", "hook_event_name": "Stop"},
+])
+def test_payload_without_event_and_prompt_or_with_another_event_is_ignored(hook, payload):
+    calls = _one_match(hook)
+    try:
+        code, out = run_main(hook, payload)
+    finally:
+        calls.stop()
+    assert (code, out, list(calls)) == (0, "", [])
 
 
 # ---------------------------------------------------------------------------
