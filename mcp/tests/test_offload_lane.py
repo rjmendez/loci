@@ -14,6 +14,8 @@ _MCP_DIR = Path(__file__).resolve().parent.parent
 if str(_MCP_DIR) not in sys.path:
     sys.path.insert(0, str(_MCP_DIR))
 
+sys.path.insert(0, str(__import__("pathlib").Path(__file__).resolve().parent))
+from _fake_openai import FakeOpenAI, chat_reply  # noqa: E402
 import backends  # noqa: E402
 import llm_local as L  # noqa: E402
 import offload_lane  # noqa: E402
@@ -72,7 +74,7 @@ def env(monkeypatch):
     monkeypatch.setattr(backends, "tmux_offload_expensive_roles", lambda: set())
     monkeypatch.setattr(backends, "tmux_offload_require_mapped_session", lambda: False)
     monkeypatch.setattr(backends, "_config", lambda: {"offload_lane": {"copilot": {"command": CMD}}})
-    monkeypatch.setattr(L, "_gen_env", lambda _v="http://fake-ollama:11434": _v)
+    monkeypatch.setenv("LOCI_OLLAMA_GEN_URL", "http://fake-ollama:11434")
     monkeypatch.setattr(backends, "ollama_gen_model", lambda: "qwen2.5:3b")
     yield runner, clock
     offload_lane.reset_cache()
@@ -95,20 +97,9 @@ def _tmux_recorder(monkeypatch, live):
 
 
 def _fake_ollama(monkeypatch):
-    """The normal fallback path: requests.post is a recording stub answering 'ollama'."""
+    """The normal fallback path: a fake server answering 'ollama'. Returns the URLs it was asked."""
     posts = []
-
-    class _R:
-        def raise_for_status(self):
-            pass
-
-        def json(self):
-            return {"response": "ollama"}
-
-    def post(url, json=None, timeout=None):
-        posts.append(url)
-        return _R()
-    monkeypatch.setitem(sys.modules, "requests", types.SimpleNamespace(post=post, get=lambda *a, **k: _R()))
+    FakeOpenAI(monkeypatch, lambda url, body: (posts.append(url), chat_reply("ollama"))[1])
     return posts
 
 
@@ -581,3 +572,331 @@ def test_real_available_true_for_exit_zero(real):
     lane2 = dict(lane, command=[sys.executable, "-c", "import sys; sys.exit(1)", "x"])
     offload_lane.reset_cache()
     assert offload_lane.available("copilot", lane2) is False
+
+
+# --- JSON replies from a chat-model lane (2026-12-18) -----------------------
+
+# Verbatim stdout of `offload.py ask --prompt - --no-loci` for a "Return strict JSON only" prompt, captured
+# 2026-12-18 (the fallback_reason detail is shortened). The router answers in a Markdown fence: before the fix
+# every such reply failed json.loads and fell back to direct Ollama (2,625 times in one server log).
+_LIVE_FENCED_STDOUT = json.dumps({
+    "answer": "```json\n{\n  \"label\": \"positive\",\n  \"confidence\": 0.0\n}\n```",
+    "model": "simple-tier", "backend": "router", "loci": False,
+    "fallback_reason": "copilot: copilot failed (exit 1); copilot-local: copilot timed out after 45s",
+    "truncated": False, "note": "non-author opinion, not the independent review",
+    "usage": {"prompt_tokens": 298, "completion_tokens": 23, "total_tokens": 321},
+}, indent=2)
+
+
+def test_json_fmt_live_fenced_reply_is_served(env, monkeypatch):
+    runner, _ = env
+    posts = _fake_ollama(monkeypatch)
+    runner.ask_out = _LIVE_FENCED_STDOUT
+    r = L.generate("p", role="triage", fmt="json")
+    assert (r["ok"], r["tier"], r["model"]) == (True, "command-lane", "command-lane:copilot")
+    assert r["text"] == '{\n  "label": "positive",\n  "confidence": 0.0\n}'
+    assert json.loads(r["text"]) == {"label": "positive", "confidence": 0.0}
+    assert posts == []
+    assert len(runner.asks()) == 1
+
+
+def test_json_fmt_malformed_fenced_reply_falls_back(env, monkeypatch):
+    """Negative twin of the live reply: the same fence, cut off mid-object, is not JSON and goes to Ollama."""
+    runner, _ = env
+    posts = []
+    FakeOpenAI(monkeypatch, lambda url, body: (posts.append(url), chat_reply('{"label": "neutral"}'))[1])
+    runner.ask_out = json.dumps({"answer": "```json\n{\n  \"label\": \"positive\",\n```", "model": "simple-tier"})
+    r = L.generate("p", role="triage", fmt="json")
+    assert (r["ok"], r["text"], r["model"]) == (True, '{"label": "neutral"}', "qwen2.5:3b")
+    assert "tier" not in r
+    assert len(posts) == 1
+    assert len(runner.asks()) == 1
+
+
+@pytest.mark.parametrize("text, expected", [
+    ('{"a": 1}', '{"a": 1}'),
+    ('  {"a": [1, 2]}\n', '{"a": [1, 2]}'),
+    ('```json\n{"a": 1}\n```', '{"a": 1}'),
+    ('\n  ```\n{"b": 2}\n```  \n', '{"b": 2}'),
+    ('```JSON\r\n{"a": 1}\r\n```\r\n', '{"a": 1}'),
+])
+def test_json_reply_extracts_the_document(text, expected):
+    assert offload_lane.json_reply(text) == expected
+
+
+@pytest.mark.parametrize("text", ["", "   ", "not json", '```json\n{"a": 1,\n```', '{"a": 1', "```json\n```"])
+def test_json_reply_none_without_a_document(text):
+    assert offload_lane.json_reply(text) is None
+
+
+# A JSON object somewhere in prose is not the answer: the first object in the text wins, and that is an example, a
+# refusal's empty object or the first of two fences as often as it is the answer. Only a whole-reply document counts.
+_EXAMPLE_THEN_ANSWER = ('The format is {"label": "example", "confidence": 1.0}. My answer:\n'
+                        '{"label": "negative", "confidence": 0.4}')
+_REFUSAL_EMPTY_OBJECT = "I cannot answer that. {} "
+_TWO_FENCES = '```json\n{"label": "draft"}\n```\nCorrected:\n```json\n{"label": "final"}\n```'
+
+
+@pytest.mark.parametrize("text", [_EXAMPLE_THEN_ANSWER, _REFUSAL_EMPTY_OBJECT, _TWO_FENCES,
+                                  'Here you go:\n{"a": {"b": 2}}\nHope that helps.'])
+def test_json_reply_refuses_an_object_embedded_in_prose(text):
+    assert offload_lane.json_reply(text) is None
+
+
+def test_json_reply_single_fence_is_the_positive_twin_of_two_fences():
+    """Same fence as the first of _TWO_FENCES, alone in the reply: accepted."""
+    assert offload_lane.json_reply('```json\n{"label": "draft"}\n```') == '{"label": "draft"}'
+
+
+@pytest.mark.parametrize("text", ["42", '"text"', "[1, 2]", "null", "true", '```json\n[{"a": 1}]\n```'])
+def test_json_reply_requires_an_object(text):
+    assert offload_lane.json_reply(text) is None
+
+
+def test_json_fmt_refusal_with_empty_object_falls_back(env, monkeypatch):
+    """End to end: the refusal + {} reply is not served as an ok JSON answer; the call goes to Ollama."""
+    runner, _ = env
+    posts = []
+    FakeOpenAI(monkeypatch, lambda url, body: (posts.append(url), chat_reply('{"label": "neutral"}'))[1])
+    runner.ask_out = json.dumps({"answer": _REFUSAL_EMPTY_OBJECT, "model": "simple-tier"})
+    r = L.generate("p", role="triage", fmt="json")
+    assert (r["ok"], r["text"], r["model"]) == (True, '{"label": "neutral"}', "qwen2.5:3b")
+    assert "tier" not in r
+    assert len(posts) == 1
+
+
+def test_down_lane_is_cached_and_skipped_until_ttl(env, monkeypatch):
+    """A lane that cannot answer (non-zero exit) is marked down: the next call inside the TTL neither probes nor
+    asks, it goes straight to Ollama; after the TTL the lane is probed and used again."""
+    runner, clock = env
+    posts = _fake_ollama(monkeypatch)
+    runner.ask_rc = 1
+    L.generate("p", role="triage")
+    assert (len(runner.healths()), len(runner.asks()), len(posts)) == (1, 1, 1)
+    clock.t += 59
+    r = L.generate("p", role="triage")
+    assert (len(runner.healths()), len(runner.asks()), len(posts)) == (1, 1, 2)
+    assert r["model"] == "qwen2.5:3b"
+    clock.t += 2   # 61 s after the failure
+    runner.ask_rc = 0
+    r = L.generate("p", role="triage")
+    assert (len(runner.healths()), len(runner.asks()), len(posts)) == (2, 2, 2)
+    assert (r["text"], r["tier"]) == ("hello", "command-lane")
+
+
+@pytest.mark.parametrize("what", ["timeout", "spawn"])
+def test_ask_with_name_marks_lane_down_on_transport_failure(env, what):
+    runner, _ = env
+    lane = backends.offload_lane("copilot")
+    assert offload_lane.available("copilot", lane) is True
+    runner.ask_exc = subprocess.TimeoutExpired(CMD, 180) if what == "timeout" else FileNotFoundError("tool-bin")
+    assert offload_lane.ask(lane, "p", name="copilot")["ok"] is False
+    assert offload_lane.available("copilot", lane) is False
+    assert len(runner.healths()) == 1
+
+
+def test_content_failure_does_not_mark_lane_down(env):
+    """Positive twin: a reply with no text is a bad answer, not a down lane; the lane stays available."""
+    runner, _ = env
+    lane = backends.offload_lane("copilot")
+    assert offload_lane.available("copilot", lane) is True
+    runner.ask_out = "  \n"
+    assert offload_lane.ask(lane, "p", name="copilot")["why"] == "command lane returned no text"
+    assert offload_lane.available("copilot", lane) is True
+    assert len(runner.healths()) == 1
+
+
+def test_ask_without_name_caches_nothing(env):
+    runner, _ = env
+    lane = backends.offload_lane("copilot")
+    assert offload_lane.available("copilot", lane) is True
+    runner.ask_rc = 1
+    assert offload_lane.ask(lane, "p")["why"] == "command lane exited 1"
+    assert offload_lane.available("copilot", lane) is True
+
+
+def test_successful_ask_clears_a_down_mark(env):
+    """One caller's timeout marks the lane down; a concurrent caller's ask that then succeeds marks it up again,
+    so the lane is not withheld from everyone for a TTL because of one slow request."""
+    runner, _ = env
+    lane = backends.offload_lane("copilot")
+    assert offload_lane.available("copilot", lane) is True
+    runner.ask_exc = subprocess.TimeoutExpired(CMD, 180)
+    assert offload_lane.ask(lane, "p", name="copilot")["ok"] is False
+    assert offload_lane.available("copilot", lane) is False
+    runner.ask_exc = None
+    assert offload_lane.ask(lane, "p", name="copilot") == {"ok": True, "text": "hello", "why": ""}
+    assert offload_lane.available("copilot", lane) is True
+    assert len(runner.healths()) == 1
+
+
+def test_content_failure_does_not_clear_a_down_mark(env):
+    """Twin: after the same timeout, a reply with no text is not proof the lane is up; it stays down."""
+    runner, _ = env
+    lane = backends.offload_lane("copilot")
+    assert offload_lane.available("copilot", lane) is True
+    runner.ask_exc = subprocess.TimeoutExpired(CMD, 180)
+    offload_lane.ask(lane, "p", name="copilot")
+    runner.ask_exc = None
+    runner.ask_out = "  \n"
+    assert offload_lane.ask(lane, "p", name="copilot")["why"] == "command lane returned no text"
+    assert offload_lane.available("copilot", lane) is False
+    assert len(runner.healths()) == 1
+
+
+def test_mark_up_does_not_wait_for_an_in_flight_probe(env):
+    """available() holds the lane's lock while it probes; a reply arriving meanwhile records the lane up at once
+    instead of blocking the asking thread behind the probe."""
+    import threading
+
+    runner, _ = env
+    lane = backends.offload_lane("copilot")
+    probing = offload_lane._lock_for("copilot")
+    probing.acquire()                       # a health probe is in flight
+    try:
+        out = {}
+        t = threading.Thread(target=lambda: out.update(r=offload_lane.ask(lane, "p", name="copilot")))
+        t.start()
+        t.join(5.0)
+        assert t.is_alive() is False
+        assert out["r"] == {"ok": True, "text": "hello", "why": ""}
+        assert offload_lane._CACHE["copilot"][1] is True
+    finally:
+        probing.release()
+    assert offload_lane.available("copilot", lane) is True
+    assert runner.healths() == []
+
+
+def test_mark_down_does_not_wait_for_an_in_flight_probe(env):
+    """Twin: a timeout during the same in-flight probe records the lane down at once."""
+    import threading
+
+    runner, _ = env
+    lane = backends.offload_lane("copilot")
+    runner.ask_exc = subprocess.TimeoutExpired(CMD, 180)
+    probing = offload_lane._lock_for("copilot")
+    probing.acquire()
+    try:
+        t = threading.Thread(target=lambda: offload_lane.ask(lane, "p", name="copilot"))
+        t.start()
+        t.join(5.0)
+        assert t.is_alive() is False
+        assert offload_lane._CACHE["copilot"][1] is False
+    finally:
+        probing.release()
+    assert offload_lane.available("copilot", lane) is False
+    assert runner.healths() == []
+
+
+def _blocked_probe(monkeypatch, rc, clock=None, advance=0.0):
+    """A health probe that starts, waits until released, then exits ``rc``; ask calls are unused here.
+
+    With ``advance`` the fake clock moves forward as a real one would: once after the probe starts (before it
+    signals ``started``, so a mark made meanwhile is stamped later than the probe's start) and once more before it
+    returns (so a stamp taken after the probe is later than the mark)."""
+    import threading
+
+    started, release = threading.Event(), threading.Event()
+
+    def run(cmd, input, timeout, env):
+        if clock is not None:
+            clock.t += advance
+        started.set()
+        release.wait(5.0)
+        if clock is not None:
+            clock.t += advance
+        return rc, ""
+
+    monkeypatch.setattr(offload_lane, "_run", run)
+    return started, release
+
+
+@pytest.mark.parametrize("advance", [1.0, 0.0], ids=["clock-advances", "frozen-tie"])
+@pytest.mark.parametrize("mark, probe_rc, expected", [
+    ("up", 1, True),      # a reply arrived while a probe that will fail was in flight
+    ("down", 0, False),   # twin: a timeout arrived while a probe that will pass was in flight
+])
+def test_a_mark_made_during_a_probe_wins_over_the_probe(env, monkeypatch, mark, probe_rc, expected, advance):
+    """The probe started before the mark, so its result is older news: it must not overwrite the mark.
+
+    clock-advances: probe starts at 1000, mark at 1001, probe returns at 1002 -- only a start stamp taken before
+    the probe tells the mark is newer. frozen-tie: every stamp is 1000 (a coarse clock); the mark still wins."""
+    import threading
+
+    _, clock = env
+    lane = backends.offload_lane("copilot")
+    started, release = _blocked_probe(monkeypatch, probe_rc, clock, advance)
+    out = {}
+    t = threading.Thread(target=lambda: out.update(ok=offload_lane.available("copilot", lane)))
+    t.start()
+    assert started.wait(5.0)
+    (offload_lane.mark_up if mark == "up" else offload_lane.mark_down)("copilot")
+    assert offload_lane._CACHE["copilot"] == (1000.0 + advance, expected)
+    release.set()
+    t.join(5.0)
+    assert out["ok"] is expected
+    assert offload_lane._CACHE["copilot"] == (1000.0 + advance, expected)
+    assert offload_lane.available("copilot", lane) is expected
+
+
+def test_a_mark_in_the_check_then_store_window_is_not_overwritten(env, monkeypatch):
+    """After the probe, available() checks for a newer mark and then stores its own result. A mark_up that lands
+    between the check and the store (here: from the store's own _clock() call) must survive. The fake clock fires
+    the mark from another thread on that call; with the cache lock it waits for the store and then lands."""
+    import threading
+
+    runner, _ = env
+    runner.health = 1                                       # the probe says down
+    lane = backends.offload_lane("copilot")
+    times = iter([1000.0, 1002.0, 1003.0])                 # t0, the probe's store stamp, the mark's stamp
+    marker = {}
+
+    def clock():
+        now = next(times)
+        if now == 1002.0:                                  # available() is between its check and its store
+            marker["t"] = threading.Thread(target=offload_lane.mark_up, args=("copilot",))
+            marker["t"].start()
+            marker["t"].join(0.5)                          # unlocked: the mark lands now, inside the window
+        return now
+
+    monkeypatch.setattr(offload_lane, "_clock", clock)
+    assert offload_lane.available("copilot", lane) is False
+    marker["t"].join(5.0)
+    assert marker["t"].is_alive() is False
+    assert offload_lane._CACHE["copilot"] == (1003.0, True)
+
+
+def test_marks_do_not_wait_on_the_cache_lock_during_a_probe(env, monkeypatch):
+    """Twin of the window test: while a probe runs (no cache lock held), a mark lands at once."""
+    import threading
+
+    _, clock = env
+    lane = backends.offload_lane("copilot")
+    started, release = _blocked_probe(monkeypatch, 1, clock, 1.0)
+    t = threading.Thread(target=lambda: offload_lane.available("copilot", lane))
+    t.start()
+    assert started.wait(5.0)
+    m = threading.Thread(target=offload_lane.mark_up, args=("copilot",))
+    m.start()
+    m.join(5.0)
+    assert m.is_alive() is False
+    assert offload_lane._CACHE["copilot"] == (1001.0, True)
+    release.set()
+    t.join(5.0)
+
+
+@pytest.mark.parametrize("probe_rc, expected", [(1, False), (0, True)])
+def test_a_probe_with_no_mark_during_it_is_stored(env, monkeypatch, probe_rc, expected):
+    """Twin: same blocked probe, nobody marks the lane meanwhile -> the probe's own result is cached."""
+    import threading
+
+    lane = backends.offload_lane("copilot")
+    started, release = _blocked_probe(monkeypatch, probe_rc)
+    out = {}
+    t = threading.Thread(target=lambda: out.update(ok=offload_lane.available("copilot", lane)))
+    t.start()
+    assert started.wait(5.0)
+    release.set()
+    t.join(5.0)
+    assert out["ok"] is expected
+    assert offload_lane._CACHE["copilot"][1] is expected

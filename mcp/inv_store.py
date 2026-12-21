@@ -15,6 +15,7 @@ from __future__ import annotations
 import fcntl
 import json
 import logging
+import math
 import os
 import re
 import tempfile
@@ -49,6 +50,110 @@ def _escape_splitlines(s: str) -> str:
     return s
 
 
+# Stdlib fallback with orjson's accept/reject set: json.loads accepts NaN,
+# Infinity, -Infinity, floats or integer literals past DBL_MAX, and lone
+# surrogates; orjson rejects them all. Without this a row was a record on an
+# install without orjson (CI, which installs `.[test]` and not the `perf`
+# extra) and corrupt on one with it. scripts/hooks/session_end_sync.py carries
+# the same parser (it runs standalone); mcp/tests/test_wiring_obligation_parity.py
+# pins the two together.
+_SURROGATE = re.compile("[\ud800-\udfff]")
+_ESCAPED_SURROGATE = re.compile(r"\\u[dD][89a-fA-F]")
+_SAFE_INT_DIGITS = 308  # every integer of up to 308 digits is below DBL_MAX
+
+
+def _reject_constant(name):
+    raise ValueError(f"non-finite number {name}")
+
+
+def _finite_float(text):
+    value = float(text)
+    if math.isinf(value):
+        raise ValueError(f"non-finite number {text}")
+    return value
+
+
+def _finite_int(text):
+    value = int(text)
+    if len(text) > _SAFE_INT_DIGITS:
+        try:
+            float(value)
+        except OverflowError:
+            raise ValueError(f"non-finite number {text[:20]}...") from None
+    return value
+
+
+def _may_hold_surrogate(text: str) -> bool:
+    if _ESCAPED_SURROGATE.search(text):
+        return True
+    if text.isascii():
+        return False
+    try:
+        text.encode("utf-8")
+    except UnicodeEncodeError:
+        return True
+    return False
+
+
+def _has_lone_surrogate(obj) -> bool:
+    stack = [obj]
+    while stack:
+        item = stack.pop()
+        if isinstance(item, str):
+            if _SURROGATE.search(item):
+                return True
+        elif isinstance(item, dict):
+            stack.extend(item.keys())
+            stack.extend(item.values())
+        elif isinstance(item, list):
+            stack.extend(item)
+    return False
+
+
+_STRICT_DECODER = json.JSONDecoder(parse_constant=_reject_constant, parse_float=_finite_float,
+                                   parse_int=_finite_int)
+
+
+def _finite_or_none(obj):
+    """A copy of *obj* with every NaN/Infinity float replaced by None, as orjson
+    writes them (null). Dicts, lists and tuples are walked; the input is untouched."""
+    if isinstance(obj, float):
+        return None if math.isinf(obj) or math.isnan(obj) else obj
+    if isinstance(obj, dict):
+        return {k: _finite_or_none(v) for k, v in obj.items()}
+    if isinstance(obj, (list, tuple)):
+        return [_finite_or_none(v) for v in obj]
+    return obj
+
+
+def _dumps_finite(obj, **kw) -> str:
+    """json.dumps that writes non-finite floats as null, as orjson does. The
+    plain dump runs first; only one that hits a non-finite float pays for the
+    _finite_or_none copy. Any other error (a circular reference, say) raises."""
+    try:
+        return json.dumps(obj, allow_nan=False, **kw)
+    except ValueError as e:
+        if "Out of range float values" not in str(e):
+            raise
+    return json.dumps(_finite_or_none(obj), allow_nan=False, **kw)
+
+
+def _strict_json_loads(text):
+    """Stdlib parse with orjson's accept/reject set, used when orjson is absent.
+
+    One known difference stays: an integer literal past 64 bits is kept exact
+    here, where orjson returns a float (e.g. 18446744073709551616 ->
+    1.8446744073709552e19). Only past DBL_MAX do both reject it. No count or
+    filter in this store depends on the type of such a value.
+    """
+    if isinstance(text, (bytes, bytearray, memoryview)):
+        text = bytes(text).decode("utf-8")
+    obj = _STRICT_DECODER.decode(text)
+    if _may_hold_surrogate(text) and _has_lone_surrogate(obj):
+        raise ValueError("lone surrogate in string")
+    return obj
+
+
 try:
     import orjson as _orjson
 
@@ -59,11 +164,12 @@ try:
         return _escape_splitlines(_orjson.dumps(obj).decode("utf-8"))
 
 except ImportError:
-    def _json_loads(b):  # type: ignore[misc]
-        return json.loads(b)
+    _json_loads = _strict_json_loads  # type: ignore[assignment]
 
     def _json_dumps(obj) -> str:  # type: ignore[misc]
-        return _escape_splitlines(json.dumps(obj, ensure_ascii=False))
+        # orjson writes non-finite floats as null; json.dumps would write NaN,
+        # which _strict_json_loads (and orjson) then reject as a corrupt row.
+        return _escape_splitlines(_dumps_finite(obj, ensure_ascii=False))
 
 import caller_identity
 
@@ -237,6 +343,18 @@ def _manifest_cache_key(investigation_id: str) -> str:
     return str(_root() / investigation_id / "manifest.json")
 
 
+def _manifest_loads(raw: str) -> dict:
+    """Parse a manifest. A legacy manifest written by the stdlib fallback before
+    it nulled non-finite floats can hold NaN/Infinity, which the strict parser
+    (and orjson) reject; parse that one leniently and null those values rather
+    than fail every read of the investigation. Broken JSON still raises.
+    Finding rows keep the strict parse (parity with the session-end hook)."""
+    try:
+        return _json_loads(raw)
+    except ValueError:
+        return _finite_or_none(json.loads(raw))
+
+
 def _load_manifest(investigation_id: str) -> dict | None:
     investigation_id = _validated_investigation_id(investigation_id)
     key = _manifest_cache_key(investigation_id)
@@ -249,7 +367,7 @@ def _load_manifest(investigation_id: str) -> dict | None:
         if len(_manifest_cache) >= _MANIFEST_CACHE_MAXSIZE:
             _manifest_cache.pop(next(iter(_manifest_cache)))
         _manifest_cache[key] = raw
-    manifest = _json_loads(raw)
+    manifest = _manifest_loads(raw)
     # Backward compat: initialize ACL fields if missing (old investigations)
     if "owner" not in manifest:
         manifest["owner"] = ""
@@ -265,7 +383,7 @@ def _load_manifest_fresh(investigation_id: str) -> dict | None:
     if not p.exists():
         return None
     raw = p.read_text(encoding="utf-8")
-    manifest = _json_loads(raw)
+    manifest = _manifest_loads(raw)
     if "owner" not in manifest:
         manifest["owner"] = ""
     if "acl" not in manifest:
@@ -296,7 +414,9 @@ def _atomic_write_text(path: Path, data: str) -> None:
 def _save_manifest(manifest: dict) -> None:
     manifest["updated_at"] = _now()
     p = _inv_dir(manifest["id"]) / "manifest.json"
-    data = json.dumps(manifest, indent=2)
+    # Not _json_dumps (the file is indented), but the same rule on both installs:
+    # a non-finite float is written as null, never NaN, so it reads back.
+    data = _dumps_finite(manifest, indent=2)
     _atomic_write_text(p, data)
     if len(_manifest_cache) >= _MANIFEST_CACHE_MAXSIZE:
         _manifest_cache.pop(next(iter(_manifest_cache)))

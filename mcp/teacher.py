@@ -24,6 +24,7 @@ from pathlib import Path
 from typing import Any, Callable, Dict, Iterator, List, Optional, Union
 
 import backends
+import llm_gateway  # noqa: F401  -- Loci-internal: its import turns off the cwd-derived x-loci-session
 
 ROLES = ("judge", "label_a", "label_b", "propose", "adjudicate", "verify")
 DEFAULT_LEDGER = "~/.loci/litellm_cost_ledger.jsonl"

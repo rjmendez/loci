@@ -853,6 +853,7 @@ class TestToolsSmokeReturnValidJSON(unittest.TestCase):
 class TestPromptInjectionFraming(unittest.TestCase):
     """Flattened prompt-ready memory text must be framed as untrusted data."""
 
+    @mock.patch.object(server, "QDRANT_COLLECTION_PREFIX", "loci_memory")
     def test_context_assemble_wraps_stored_findings(self):
         out = server.context_assemble(
             [{
@@ -3574,6 +3575,7 @@ class TestInvestigationPreAnswerCheck(unittest.TestCase):
         stale_audit = {
             "ts": "2026-06-20T02:31:23Z",
             "created_at_ts": 1750386683,
+            "receipt_id": "rcpt-20260620-aaaaaaaaaaaa",
             "tool": "Read",
             "investigation_id": inv_id,
             "inputs": '{"file_path":"evidence.txt"}',

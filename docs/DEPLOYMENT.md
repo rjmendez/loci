@@ -316,6 +316,7 @@ it. `LOCI_MCP_TOKEN` is the opposite: a non-loopback bind without it is a hard
 | `LOCI_A2A_PORT` | `8201` | hermes-a2a | Bind port |
 | `LOCI_MCP_HOST` | `127.0.0.1` | hermes-mcp | Bind address for the HTTP transports. Non-loopback requires `LOCI_MCP_TOKEN` |
 | `LOCI_MCP_PORT` | `8000` | hermes-mcp | Bind port for the HTTP transports |
+| `LOCI_MCP_TOOL_ALLOWLIST` | (unset: all tools) | hermes-mcp | Comma-separated tool names to serve, on every transport. Other tools are neither listed nor callable, and the `memory://hints/` resource answers only if `memory_hints` is listed. Startup refuses a value that names no tool or an unknown one. It applies at import, so launchers other than `server.py` are limited too; `offload_tool_loop`, if listed, can call only listed tools; an exported value beats `mcp/.env`. It limits which tools run, not what a listed tool can read |
 | `LOCI_MCP_TRANSPORT` | `stdio` | hermes-mcp | `stdio`, `sse`, or `streamable-http` |
 
 ### Authentication variables

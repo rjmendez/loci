@@ -64,6 +64,11 @@ _ = conflict_list
 
 # ── spreading activation public interface
 
+# ── Module flags read outside the scanned tree
+# mcp/server.py sets loci.litellm_client.SESSION_FROM_CWD = False; the flag is read in
+# loci/litellm_client.py (send_headers), which this vulture run does not scan.
+_.SESSION_FROM_CWD
+
 # ── Signal handler parameters (received by OS convention, not read in body)
 _ = signum   # signal number param in _sigterm(signum, frame)
 _ = frame    # stack frame param in _sigterm(signum, frame)
@@ -87,6 +92,7 @@ _ = get_task
 # reporting them (another name reference satisfies it), as did audit_log and
 # memory_promote once server.py itself began calling them.
 
+_ = audit_receipt_lookup
 _ = docs_ingest_indexer
 _ = docs_recall
 _ = finding_resolve
@@ -175,3 +181,7 @@ _ = cleanup_target_async
 # scripts/tests/test_issue_proposer.py: fails any test that writes the
 # operator's real queue/dashboard/ledger files instead of its tmp paths.
 _ = _production_files_untouched
+
+# scripts/tests/test_audit_retention.py: requested by name as a test argument;
+# it only shortens the findings-lock wait, so the tests never read its value.
+_ = fast_lock

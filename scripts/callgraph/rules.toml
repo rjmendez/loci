@@ -35,6 +35,8 @@ wrapping = [
     "functools.cache",
     "contextmanager",
     "contextlib.contextmanager",
+    "asynccontextmanager",
+    "contextlib.asynccontextmanager",
     "wraps",
     "functools.wraps",
     "staticmethod",
@@ -45,6 +47,7 @@ wrapping = [
     "dataclasses.dataclass",
     "property",
     "_writes",
+    "_quarantine_filtered",   # mcp/server.py: functools.wraps filter around retrieval tools
 ]
 
 # extract/registry.py's REG-FN rule: a module-level function whose NAME

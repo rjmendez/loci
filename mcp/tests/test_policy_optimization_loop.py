@@ -57,7 +57,7 @@ class TestPolicyOptimizationLoop(unittest.TestCase):
                 }),
             },
         ]
-        server._collect_recent_global_audit = lambda limit=200, days=7: entries  # noqa: ARG005
+        server._collect_recent_global_audit = lambda limit=200, days=7, predicate=None: entries  # noqa: ARG005
 
         payload = json.loads(server.memory_route_policy_optimize(limit=10, min_decisions=3))
         self.assertTrue(payload["optimized"])
@@ -71,7 +71,7 @@ class TestPolicyOptimizationLoop(unittest.TestCase):
         entries = [
             _route_audit_entry(ts="2026-09-22T16:00:00Z", top_k=2, baseline_ids=["f-1"]),
         ]
-        server._collect_recent_global_audit = lambda limit=200, days=7: entries  # noqa: ARG005
+        server._collect_recent_global_audit = lambda limit=200, days=7, predicate=None: entries  # noqa: ARG005
 
         payload = json.loads(server.memory_route_policy_optimize(limit=10, min_decisions=3))
         self.assertFalse(payload["optimized"])
@@ -84,7 +84,7 @@ class TestPolicyOptimizationLoop(unittest.TestCase):
             _route_audit_entry(ts="2026-09-22T16:01:00Z", top_k=2, baseline_ids=["f-1"]),
             _route_audit_entry(ts="2026-09-22T16:02:00Z", top_k=2, baseline_ids=["f-1"]),
         ]
-        server._collect_recent_global_audit = lambda limit=200, days=7: entries  # noqa: ARG005
+        server._collect_recent_global_audit = lambda limit=200, days=7, predicate=None: entries  # noqa: ARG005
 
         payload = json.loads(server.memory_route_policy_optimize(limit=10, min_decisions=3, persist=True))
         self.assertTrue(payload.get("persisted"))
@@ -100,7 +100,7 @@ class TestPolicyOptimizationLoop(unittest.TestCase):
     def test_policy_optimization_fails_closed_on_invariant_violation(self):
         bad = _route_audit_entry(ts="2026-09-22T16:00:00Z", top_k=2, baseline_ids=["f-missing"])
         entries = [bad, dict(bad, ts="2026-09-22T16:01:00Z"), dict(bad, ts="2026-09-22T16:02:00Z")]
-        server._collect_recent_global_audit = lambda limit=200, days=7: entries  # noqa: ARG005
+        server._collect_recent_global_audit = lambda limit=200, days=7, predicate=None: entries  # noqa: ARG005
 
         payload = json.loads(server.memory_route_policy_optimize(limit=10, min_decisions=3))
         self.assertFalse(payload["optimized"])

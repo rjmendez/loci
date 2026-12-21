@@ -13,14 +13,17 @@ from __future__ import annotations
 import collections
 import logging
 import os
+import re
 import socket
 import threading
 import time
 from typing import Optional
 from urllib.parse import urlparse
 
+import llm_gateway
 from inv_store import _CONFIDENCE_RANK
 from retry_latch import RetryLatch
+from quarantine import names_quarantine
 
 logger = logging.getLogger("loci-mcp")
 
@@ -56,6 +59,9 @@ def _float_env(name: str, default: float) -> float:
 
 # Transport hardening (retry + bounded backoff + brownout circuit breaker).
 _EMBED_RETRY_ATTEMPTS = max(1, _int_env("LOCI_EMBED_RETRY_ATTEMPTS", 2))
+# Per-request embed timeout. 10 s was shorter than a cold nomic-embed-text load (~12 s on this host),
+# so each cold call timed out and tripped the brownout breaker. 60 s covers a cold load; warm calls are ~25 ms.
+_EMBED_TIMEOUT_S = max(1.0, _float_env("LOCI_EMBED_TIMEOUT_S", 60.0))
 _QDRANT_QUERY_RETRY_ATTEMPTS = max(1, _int_env("LOCI_QDRANT_QUERY_RETRY_ATTEMPTS", 3))
 _TRANSPORT_BACKOFF_BASE_S = max(0.01, _float_env("LOCI_TRANSPORT_BACKOFF_BASE_S", 0.2))
 _TRANSPORT_BACKOFF_CAP_S = max(_TRANSPORT_BACKOFF_BASE_S, _float_env("LOCI_TRANSPORT_BACKOFF_CAP_S", 1.5))
@@ -605,7 +611,7 @@ if not os.environ.get("QDRANT_URL"):
         "QDRANT_URL is not set — Qdrant semantic search disabled. "
         "Set QDRANT_URL in your .env to enable vector search."
     )
-if not _OLLAMA_BASE and not _EMBED_API_KEY:
+if not _OLLAMA_BASE and not _EMBED_API_KEY and not llm_gateway.proxy_url():
     logger.warning(
         "OLLAMA_BASE_URL and EMBED_API_KEY are both unset — embedding disabled. "
         "Set OLLAMA_BASE_URL for local Ollama or EMBED_API_KEY for a cloud provider."
@@ -623,41 +629,33 @@ def _embed_auth_headers() -> dict:
 
 
 def _embed(text: str, use_cache: bool = True) -> list[float] | None:
-    """Single-text embed via OpenAI-compat /v1/embeddings.
-    Works with Ollama (EMBED_API_KEY unset) and cloud providers (set EMBED_API_KEY).
+    """Single-text embed through llm_gateway: the proxy, else OLLAMA_BASE_URL's /v1
+    (Ollama with EMBED_API_KEY unset, or a cloud provider with it set).
 
     ``use_cache=False`` neither reads nor fills the in-process cache, so the result
     reflects the embedder right now (health probes; see ``_embed_uncached``)."""
     cached = _embed_cache.get(text) if use_cache else None
     if cached is not None:
         return cached
-    if not _OLLAMA_BASE:
+    target = llm_gateway.embed_target(_OLLAMA_BASE, _EMBED_MODEL, _embed_auth_headers())
+    if not target.base:
         return None
     open_now, remaining = _breaker_is_open("embed")
     if open_now:
         logger.warning("embed brownout active; skipping request for %.2fs", remaining)
         _health_note("embed", False)
         return None
-    if not _endpoint_ready(_OLLAMA_BASE):
-        logger.warning("embed readiness gate blocked request: endpoint unreachable (%s)", _OLLAMA_BASE)
+    if not _endpoint_ready(target.base):
+        alt = llm_gateway.fallback_target(target, "readiness probe failed")
+        if alt is not None and _endpoint_ready(alt.base):
+            target = alt
+    if not _endpoint_ready(target.base):
+        logger.warning("embed readiness gate blocked request: endpoint unreachable (%s)", target.base)
         _health_note("embed", False)
-        return None
-    try:
-        import requests as _req
-    except Exception as exc:
-        logger.warning("embed failed: requests unavailable (%s)", exc)
         return None
 
     def _one_attempt():
-        r = _req.post(
-            f"{_OLLAMA_BASE.rstrip('/')}/v1/embeddings",
-            json={"model": _EMBED_MODEL, "input": [text]},
-            headers=_embed_auth_headers(),
-            timeout=10,
-        )
-        r.raise_for_status()
-        data = r.json().get("data", [])
-        return list(data[0]["embedding"]) if data else None
+        return llm_gateway.embed(target, [text], timeout=_EMBED_TIMEOUT_S)[0]
 
     try:
         result = _query_points_with_retry(_one_attempt, attempts=_EMBED_RETRY_ATTEMPTS, op="embed")
@@ -681,12 +679,40 @@ def _embed_uncached(text: str) -> list[float] | None:
     return _embed(text, use_cache=False)
 
 
+# 32 hex digits, or 8-4-4-4-12 bare, braced or as a urn. `uuid.UUID` is looser: it
+# drops every hyphen (and "urn:"/"uuid:" anywhere) before parsing, so it takes
+# "12345678-1234-1234-1234-1234-56789abc", which Qdrant rejects.
+_UUID_HYPHENATED = r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}"
+_POINT_ID_UUID_RE = re.compile(
+    rf"[0-9a-fA-F]{{32}}|{_UUID_HYPHENATED}|\{{{_UUID_HYPHENATED}\}}|urn:uuid:{_UUID_HYPHENATED}")
+
+
+def _valid_point_id(point_id) -> bool:
+    """True if Qdrant takes ``point_id`` as a point id: an int in [0, 2**64) or a UUID.
+
+    A str must be a UUID in a form Qdrant parses (simple, hyphenated 8-4-4-4-12,
+    braced or urn): ``_qdrant_upsert`` sends str ids, and Qdrant rejects a digit
+    string such as "123" as a point id. Anything else is rejected on upsert, so a
+    finding carrying such an id can never be indexed under it.
+    """
+    if isinstance(point_id, bool):
+        return False
+    if isinstance(point_id, int):
+        return 0 <= point_id < 2**64
+    if not isinstance(point_id, str):
+        return False
+    return _POINT_ID_UUID_RE.fullmatch(point_id) is not None
+
+
 def _qdrant_upsert(point_id: str, text: str, payload: dict) -> bool:
     """Store a point with dense + sparse vectors. Fails silently.
 
     Returns True only once the upsert call succeeded, so a caller that counts
-    indexed points can tell a written point from a swallowed failure.
+    indexed points can tell a written point from a swallowed failure. A payload
+    naming a quarantine investigation is never indexed, whichever tool sends it.
     """
+    if names_quarantine(payload):
+        return False
     client, col = _get_qdrant()
     if client is None:
         return False
@@ -807,8 +833,13 @@ def _qdrant_similarity_search(
     rerank: bool = True,
     min_confidence: Optional[str] = None,
     rerank_top_k: Optional[int] = None,
+    conn: Optional[tuple] = None,
 ) -> dict:
     """Hybrid dense + sparse retrieval with optional cross-encoder reranking.
+
+    ``conn`` is a ``(client, collection)`` pair to search through instead of
+    ``_get_qdrant()``; a read-only caller passes ``_qdrant_client_readonly()``
+    so searching never reconfigures the collection or runs the startup purge.
 
     Two-stage pipeline (per arXiv production recommendations):
     Stage 1 — bi-encoder: retrieve ``limit * 5`` candidates fast via RRF fusion.
@@ -820,7 +851,7 @@ def _qdrant_similarity_search(
     instead of as independent vectors. Falls back to bi-encoder scores if the
     cross-encoder is unavailable.
     """
-    client, col = _get_qdrant()
+    client, col = conn if conn is not None else _get_qdrant()
     if client is None:
         return {"ok": False, "reason": "qdrant_unavailable", "results": []}
     qdrant_url = os.environ.get("QDRANT_URL", "")
@@ -1012,7 +1043,7 @@ def probe_collection(query_vec, client, name: str, limit: int = 3) -> dict:
     if our_dim is None:
         out["status"] = "error"
         out["detail"] = "no embedder — dense vector unavailable"
-        if _OLLAMA_BASE or _EMBED_API_KEY:
+        if _OLLAMA_BASE or _EMBED_API_KEY or llm_gateway.proxy_url():
             out["remediation"] = (
                 "The embedder (OLLAMA_BASE_URL / EMBED_API_KEY) is configured but returned "
                 "no vector: it is down, timing out, or the embed brownout breaker is open. "

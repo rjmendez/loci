@@ -6,10 +6,14 @@ A fake clock advances by each request's timeout, so no test sleeps.
 """
 from __future__ import annotations
 
+import sys
+
 from unittest import mock
 
 import pytest
 
+sys.path.insert(0, str(__import__("pathlib").Path(__file__).resolve().parent))
+from _fake_openai import FakeOpenAI, chat_reply  # noqa: E402
 import llm_local
 
 
@@ -21,89 +25,66 @@ class _Clock:
         return self.now
 
 
-class _TimeoutPost:
-    """requests.post stand-in: every call 'times out' after its full timeout."""
-
-    def __init__(self, clock: _Clock) -> None:
-        self.clock = clock
-        self.timeouts: list[float] = []
-        self.models: list[str] = []
-
-    def __call__(self, url, json=None, timeout=None):  # noqa: A002
-        self.timeouts.append(timeout)
-        self.models.append((json or {}).get("model", ""))
-        self.clock.now += timeout
-        raise TimeoutError(f"read timed out ({timeout})")
-
-
-def _tags_response(names):
-    resp = mock.Mock()
-    resp.raise_for_status = mock.Mock()
-    resp.json = mock.Mock(return_value={"models": [{"name": n, "size": 2 * 10**9} for n in names]})
-    return resp
+def _timing_out(clock):
+    """A server on which every request "times out" after its full timeout."""
+    def reply(url, body):
+        clock.now += fake.calls[-1]["timeout"]
+        return TimeoutError("read timed out")
+    fake = FakeOpenAI(clock.monkeypatch, reply)
+    return fake
 
 
 @pytest.fixture
 def clock(monkeypatch):
     c = _Clock()
+    c.monkeypatch = monkeypatch
     monkeypatch.setattr(llm_local.time, "monotonic", c.monotonic)
-    monkeypatch.setattr(llm_local, "_gen_env", lambda: "http://ollama")
+    monkeypatch.setenv("LOCI_OLLAMA_GEN_URL", "http://ollama")
     monkeypatch.setattr(llm_local, "_TIMEOUT", 120.0)
     monkeypatch.delenv("LOCI_LLM_DEADLINE_S", raising=False)
     return c
 
 
-def test_retry_gets_only_the_remaining_budget_then_stops(clock):
-    post = _TimeoutPost(clock)
-    get_calls: list[float] = []
+def test_the_supervisor_gets_only_the_remaining_budget(clock):
+    fake = _timing_out(clock)
+    seen: dict = {}
 
-    def fake_get(url, timeout=None):
-        get_calls.append(timeout)
-        return _tags_response(["other-model:latest"])
+    def supervisor(prompt, *, fmt, max_tokens, timeout=None):
+        seen["supervisor_timeout"] = timeout
+        clock.now += timeout
+        return None
 
-    calls: list[str] = []
+    with mock.patch.object(llm_local, "_supervisor_route", supervisor), \
+         mock.patch.object(llm_local, "_try_cloud_tier", return_value={"ok": True}) as cloud:
+        out = llm_local.generate("hello", max_tokens=8)
 
-    def record(name):
-        def _f(*a, **k):
-            calls.append(name)
-            return None
-        return _f
-
-    with mock.patch("requests.post", post), mock.patch("requests.get", fake_get), \
-         mock.patch.object(llm_local, "_supervisor_route", record("supervisor")), \
-         mock.patch.object(llm_local, "_try_cloud_tier", record("cloud")):
-        out = llm_local.generate("hello", model="qwen3.8:latest", max_tokens=8)
-
-    assert post.timeouts == [120.0, 30.0]
-    assert post.models == ["qwen3.8:latest", "other-model:latest"]
-    assert get_calls == [30.0]
-    assert calls == []
+    assert [c["timeout"] for c in fake.calls] == [120.0]
+    assert seen["supervisor_timeout"] == 30.0
+    assert cloud.call_count == 0
     assert out["ok"] is False
     assert out["deadline_exceeded"] is True
     assert out["why"].startswith("LLM deadline 150s exhausted after 150.0s")
 
 
-def test_budget_smaller_than_one_attempt_skips_discovery_and_fallbacks(clock, monkeypatch):
+def test_budget_smaller_than_one_attempt_skips_fallbacks(clock, monkeypatch):
     monkeypatch.setenv("LOCI_LLM_DEADLINE_S", "60")
-    post = _TimeoutPost(clock)
-    get = mock.Mock()
+    fake = _timing_out(clock)
     calls: list[str] = []
-    with mock.patch("requests.post", post), mock.patch("requests.get", get), \
-         mock.patch.object(llm_local, "_supervisor_route", lambda *a, **k: calls.append("supervisor")), \
+    with mock.patch.object(llm_local, "_supervisor_route", lambda *a, **k: calls.append("supervisor")), \
          mock.patch.object(llm_local, "_try_cloud_tier", lambda *a, **k: calls.append("cloud")):
         out = llm_local.generate("hello", model="m", max_tokens=8)
 
-    assert post.timeouts == [60.0]
-    assert get.call_count == 0
+    assert [c["timeout"] for c in fake.calls] == [60.0]
     assert calls == []
     assert out["deadline_exceeded"] is True
 
 
 def test_fast_failure_still_reaches_fallbacks_with_bounded_supervisor(clock):
-    def refused(url, json=None, timeout=None):  # noqa: A002
+    def refused(url, body):
         clock.now += 1.0
-        raise ConnectionError("refused")
+        return ConnectionError("refused")
 
+    FakeOpenAI(clock.monkeypatch, refused)
     seen: dict = {}
 
     def supervisor(prompt, *, fmt, max_tokens, timeout=None):
@@ -111,9 +92,7 @@ def test_fast_failure_still_reaches_fallbacks_with_bounded_supervisor(clock):
         return {"role": "triage", "provider": "openrouter"}
 
     cloud_result = {"text": "ok", "ok": True, "model": "v", "tier": "cloud"}
-    with mock.patch("requests.post", refused), \
-         mock.patch("requests.get", side_effect=OSError("no tags")), \
-         mock.patch.object(llm_local, "_supervisor_route", supervisor), \
+    with mock.patch.object(llm_local, "_supervisor_route", supervisor), \
          mock.patch.object(llm_local, "_try_cloud_tier", return_value=cloud_result):
         out = llm_local.generate("hello", max_tokens=8)
 
@@ -122,15 +101,11 @@ def test_fast_failure_still_reaches_fallbacks_with_bounded_supervisor(clock):
 
 
 def test_success_path_uses_the_per_request_timeout_and_is_not_marked(clock):
-    resp = mock.Mock()
-    resp.raise_for_status = mock.Mock()
-    resp.json = mock.Mock(return_value={"response": "hi"})
-    post = mock.Mock(return_value=resp)
-    with mock.patch("requests.post", post):
-        out = llm_local.generate("hello", model="m", max_tokens=8)
+    fake = FakeOpenAI(clock.monkeypatch, chat_reply("hi"))
+    out = llm_local.generate("hello", model="m", max_tokens=8)
 
     assert out == {"text": "hi", "ok": True, "model": "m"}
-    assert post.call_args.kwargs["timeout"] == 120.0
+    assert [c["timeout"] for c in fake.calls] == [120.0]
 
 
 @pytest.mark.parametrize("raw, expected", [("", 150.0), ("30", 30.0), ("0", 150.0),

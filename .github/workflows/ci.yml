@@ -94,6 +94,9 @@ jobs:
           # a2a_context_bridge sys.exit()s at import without aiohttp, which aborts
           # collection for the whole directory rather than failing one test.
           pip install aiohttp
+          # scripts/tests/test_groom_readonly_and_backlog.py drives the real qdrant_ops
+          # (qdrant_client.models types) against a recording client; pin as mcp/requirements.txt.
+          pip install "qdrant-client>=1.17.0,<1.19.0"
 
       - name: Run tests
         run: pytest tests/ hooks/tests/ -v --tb=short --timeout=30
@@ -123,6 +126,9 @@ jobs:
           # scikit-learn and joblib were arriving transitively via sentence-transformers
           # and are named now because they are imported at module scope.
           pip install numpy scikit-learn joblib transformers datasets sentence-transformers
+          # The mcp SDK for mlops/artex_distill/tests/test_loci_write.py::test_installed_sdk_exposes_a_transport,
+          # which is skipped (importorskip) when it is absent. Same range as mcp/requirements.txt.
+          pip install "mcp>=1.2,<2"
 
       - name: Run tests
         # 120s, not the 30s used elsewhere: the first import of

@@ -12,10 +12,19 @@ finding, and the verify groom pass refused to run (correctly) rather than write
 uncertain/0.0 records. The cause sat in a swallowed exception.
 """
 import os
+import json
 import unittest
 from unittest import mock
 
 import llm_local
+import llm_gateway  # noqa: E402
+
+
+def _reply(content):
+    """A urlopen result carrying one chat completion."""
+    resp = mock.MagicMock()
+    resp.__enter__.return_value.read.return_value = json.dumps({"choices": [{"message": {"content": content}}]}).encode()
+    return resp
 
 
 class FailuresAreExplainedTest(unittest.TestCase):
@@ -26,26 +35,23 @@ class FailuresAreExplainedTest(unittest.TestCase):
         self.assertIn("empty prompt", r["why"])
 
     def test_no_endpoint_says_so(self):
-        with mock.patch.object(llm_local, "_gen_env", lambda: ""), \
-             mock.patch.object(llm_local, "_resolve_ollama", return_value=""):
+        with mock.patch("backends.ollama_gen_url", return_value=""):
             r = llm_local.generate("hello")
         self.assertFalse(r["ok"])
-        self.assertIn("no Ollama endpoint", r["why"])
+        self.assertIn("no LLM endpoint", r["why"])
 
     def test_a_transport_failure_carries_the_exception(self):
         """The regression: this used to return ok=False with no reason at all."""
-        with mock.patch.object(llm_local, "_gen_env", lambda: "http://x"), \
-             mock.patch("requests.post", side_effect=OSError("connection refused")):
+        with mock.patch("backends.ollama_gen_url", return_value="http://x"), \
+             mock.patch("urllib.request.urlopen", side_effect=OSError("connection refused")):
             r = llm_local.generate("hello")
         self.assertFalse(r["ok"])
         self.assertIn("OSError", r["why"])
         self.assertIn("connection refused", r["why"])
 
     def test_unparseable_json_says_so_rather_than_just_failing(self):
-        resp = mock.MagicMock()
-        resp.json.return_value = {"response": "not json at all"}
-        with mock.patch.object(llm_local, "_gen_env", lambda: "http://x"), \
-             mock.patch("requests.post", return_value=resp):
+        with mock.patch("backends.ollama_gen_url", return_value="http://x"), \
+             mock.patch("urllib.request.urlopen", return_value=_reply("not json at all")):
             r = llm_local.generate("hello", fmt="json")
         self.assertFalse(r["ok"])
         self.assertIn("not valid JSON", r["why"])
@@ -92,21 +98,19 @@ class GenerationEndpointResolutionTest(unittest.TestCase):
 
     def test_generate_uses_the_configured_model_not_a_hardcoded_tag(self):
         import backends
-        resp = mock.MagicMock()
-        resp.json.return_value = {"response": "hi"}
         with mock.patch.object(backends, "ollama_gen_model", return_value="some-model:7b"), \
-             mock.patch.object(llm_local, "_gen_env", lambda: "http://x"), \
-             mock.patch("requests.post", return_value=resp) as post:
+             mock.patch("backends.ollama_gen_url", return_value="http://x"), \
+             mock.patch("urllib.request.urlopen", return_value=_reply("hi")) as post:
             r = llm_local.generate("hello")
         self.assertEqual(r["model"], "some-model:7b")
-        self.assertEqual(post.call_args.kwargs["json"]["model"], "some-model:7b")
+        self.assertEqual(json.loads(post.call_args.args[0].data)["model"], "some-model:7b")
 
 
 class CloudTierFallbackTest(unittest.TestCase):
     def test_cloud_tier_openrouter_fallback_returns_success(self):
         with mock.patch.dict("os.environ", {"LOCI_CLOUD_TIER_ALLOW_PROMPT_EXPORT": "1"}), \
-             mock.patch.object(llm_local, "_gen_env", lambda: "http://x"), \
-             mock.patch("requests.post", side_effect=OSError("refused")), \
+             mock.patch("backends.ollama_gen_url", return_value="http://x"), \
+             mock.patch("urllib.request.urlopen", side_effect=OSError("refused")), \
              mock.patch.object(llm_local, "_supervisor_route",
                                return_value={"provider": "openrouter", "role": "triage"}), \
              mock.patch("backends.cloud_tier_enabled", return_value=True), \
@@ -120,8 +124,8 @@ class CloudTierFallbackTest(unittest.TestCase):
 
     def test_cloud_tier_prefers_abliteration_for_redteam_route(self):
         with mock.patch.dict("os.environ", {"LOCI_CLOUD_TIER_ALLOW_PROMPT_EXPORT": "1"}), \
-             mock.patch.object(llm_local, "_gen_env", lambda: "http://x"), \
-             mock.patch("requests.post", side_effect=OSError("refused")), \
+             mock.patch("backends.ollama_gen_url", return_value="http://x"), \
+             mock.patch("urllib.request.urlopen", side_effect=OSError("refused")), \
              mock.patch.object(llm_local, "_supervisor_route",
                                return_value={"provider": "abliteration", "role": "redteam"}), \
              mock.patch("backends.cloud_tier_enabled", return_value=True), \
@@ -135,8 +139,8 @@ class CloudTierFallbackTest(unittest.TestCase):
 
     def test_cloud_tier_requires_explicit_prompt_export_opt_in(self):
         with mock.patch.dict("os.environ", {}, clear=False), \
-             mock.patch.object(llm_local, "_gen_env", lambda: "http://x"), \
-             mock.patch("requests.post", side_effect=OSError("refused")), \
+             mock.patch("backends.ollama_gen_url", return_value="http://x"), \
+             mock.patch("urllib.request.urlopen", side_effect=OSError("refused")), \
              mock.patch.object(llm_local, "_supervisor_route",
                                return_value={"provider": "openrouter", "role": "triage"}), \
              mock.patch("backends.cloud_tier_enabled", return_value=True), \
@@ -152,8 +156,8 @@ class CloudTierFallbackTest(unittest.TestCase):
             "LOCI_CLOUD_TIER_ALLOW_PROMPT_EXPORT": "1",
             "LOCI_CLOUD_TIER_MAX_TOKENS_PER_CALL": "16",
         }), \
-             mock.patch.object(llm_local, "_gen_env", lambda: "http://x"), \
-             mock.patch("requests.post", side_effect=OSError("refused")), \
+             mock.patch("backends.ollama_gen_url", return_value="http://x"), \
+             mock.patch("urllib.request.urlopen", side_effect=OSError("refused")), \
              mock.patch.object(llm_local, "_supervisor_route",
                                return_value={"provider": "openrouter", "role": "triage"}), \
              mock.patch("backends.cloud_tier_enabled", return_value=True), \
@@ -171,8 +175,8 @@ class CloudTierFallbackTest(unittest.TestCase):
             "LOCI_CLOUD_TIER_ALLOW_PROMPT_EXPORT": "1",
             "LOCI_CLOUD_TIER_DENY_PROVIDERS": "abliteration",
         }), \
-             mock.patch.object(llm_local, "_gen_env", lambda: "http://x"), \
-             mock.patch("requests.post", side_effect=OSError("refused")), \
+             mock.patch("backends.ollama_gen_url", return_value="http://x"), \
+             mock.patch("urllib.request.urlopen", side_effect=OSError("refused")), \
              mock.patch.object(llm_local, "_supervisor_route",
                                return_value={"provider": "abliteration", "role": "redteam"}), \
              mock.patch("backends.cloud_tier_enabled", return_value=True), \
@@ -197,8 +201,8 @@ class CloudTierFallbackTest(unittest.TestCase):
                 "LOCI_CLOUD_TIER_DAILY_CALL_BUDGET": "1",
                 "LOCI_CLOUD_TIER_BUDGET_STATE_PATH": budget_state,
             }), \
-                 mock.patch.object(llm_local, "_gen_env", lambda: "http://x"), \
-                 mock.patch("requests.post", side_effect=OSError("refused")), \
+                 mock.patch("backends.ollama_gen_url", return_value="http://x"), \
+                 mock.patch("urllib.request.urlopen", side_effect=OSError("refused")), \
                  mock.patch.object(llm_local, "_supervisor_route",
                                    return_value={"provider": "openrouter", "role": "triage"}), \
                  mock.patch("backends.cloud_tier_enabled", return_value=True), \
@@ -219,44 +223,22 @@ class CloudTierFallbackTest(unittest.TestCase):
 
 
 class GenerationEnvPrecedenceTest(unittest.TestCase):
-    """OLLAMA_BASE_URL is the EMBEDDING endpoint and must not outrank generation.
+    """OLLAMA_BASE_URL is the EMBEDDING endpoint and must not outrank a generation-specific setting.
 
-    #222 taught the RESOLVER to separate the two, then left the embedding variable
-    as the highest-precedence generation override. scripts/loci_groom.load_env(),
-    which every groom pass calls, sets OLLAMA_BASE_URL to the in-cluster host that
-    serves only nomic-embed-text — so under cron, 100% of generation went to a
-    host with no generation model (a fallback tier that has since been removed had been
-    silently rescuing it; without it the groom pass went from 9/100 to 100/100 degraded).
-
-    Read at CALL time so load_env() — which runs after import — is respected, and
-    so these tests need no importlib.reload (which made the first version of them
-    order-dependent inside the full suite).
+    scripts/loci_groom.load_env() sets OLLAMA_BASE_URL to the in-cluster host that serves only nomic-embed-text.
+    Read at CALL time so load_env(), which runs after import, is respected.
     """
 
-    def test_the_embedding_var_does_not_capture_generation(self):
-        with mock.patch.dict("os.environ", {"OLLAMA_BASE_URL": "http://embeddings-only:11434"}):
-            self.assertEqual(llm_local._gen_env(), "",
-                             "OLLAMA_BASE_URL must not become the generation endpoint")
-
-    def test_a_generation_specific_var_still_wins(self):
+    def test_a_generation_specific_var_beats_the_embedding_var(self):
         for var in ("LOCI_OLLAMA_GEN_URL", "OLLAMA_GEN_URL"):
             with self.subTest(var=var):
                 env = {k: v for k, v in os.environ.items()
                        if k not in ("LOCI_OLLAMA_GEN_URL", "OLLAMA_GEN_URL")}
-                env[var] = "http://gen:1"
+                env.update({var: "http://gen:1", "OLLAMA_BASE_URL": "http://embeddings-only:11434"})
                 with mock.patch.dict("os.environ", env, clear=True):
-                    self.assertEqual(llm_local._gen_env(), "http://gen:1")
+                    self.assertEqual(llm_gateway.ollama_gen_base(), "http://gen:1")
 
     def test_env_is_read_at_call_time_not_import_time(self):
-        """load_env() runs AFTER this module is imported; an import-time capture
-        would reflect the environment before the process configured itself."""
         with mock.patch.dict("os.environ", {"LOCI_OLLAMA_GEN_URL": "http://late:2"}):
-            self.assertEqual(llm_local._gen_env(), "http://late:2")
-        self.assertNotEqual(llm_local._gen_env(), "http://late:2")
-
-    def test_a_single_capable_ollama_still_resolves_via_backends(self):
-        """No regression for a host that only sets OLLAMA_BASE_URL: the resolver
-        falls through ollama_gen_url() -> ollama_url()."""
-        import backends
-        with mock.patch.object(backends, "ollama_gen_url", return_value="http://only:11434"):
-            self.assertEqual(llm_local._resolve_ollama(), "http://only:11434")
+            self.assertEqual(llm_gateway.chat_target("m:1").base, "http://late:2")
+        self.assertNotEqual(llm_gateway.chat_target("m:1").base, "http://late:2")

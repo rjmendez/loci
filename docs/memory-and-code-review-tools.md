@@ -282,6 +282,7 @@ For a source-checked signature/reference view of the memory-facing subset, see
 | Tool | Purpose |
 |------|---------|
 | `audit_log(tool_name, inputs_json, output, investigation_id?, embedding_text?)` | Record a tool call and full output. Writes to global daily JSONL (`../audit/YYYY-MM-DD.jsonl`), investigation-scoped JSONL, Mnemosyne, and Qdrant. Use `embedding_text` to store a crafted semantic summary instead of raw output for better recall. |
+| `audit_receipt_lookup(receipt_ids, investigation_id?)` | Read-only: for up to 100 receipt ids, whether audit_log recorded each (`recorded`) and whether a tool_verified finding may cite it (`evidence`, the investigation_store gate). Returns tool, ts and investigation_id; never any of the audited output. |
 
 #### RAG and Broader Search
 

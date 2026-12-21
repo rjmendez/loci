@@ -37,7 +37,7 @@ class StoreProvenanceGateTest(unittest.TestCase):
         self.root = base / "inv"
         self.root.mkdir()
         (base / "audit").mkdir()
-        (base / "audit" / "20261031.jsonl").write_text(
+        (base / "audit" / "2026-10-31.jsonl").write_text(  # audit_log's real daily file name
             json.dumps({"receipt_id": GLOBAL_RECEIPT, "tool": "redis-cli"}) + "\n", encoding="utf-8")
         (self.root / "audit.jsonl").write_text(
             json.dumps({"receipt_id": INV_RECEIPT, "tool": "nmap"}) + "\n", encoding="utf-8")
