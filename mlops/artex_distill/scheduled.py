@@ -8,7 +8,8 @@ someone edits. Steps, each run even when an earlier one failed:
   ingest --write      slate-stamped goals -> investigation bma360-firmware-coverage
   coverage-export     live coverage -> <data-dir>/inputs/coverage.jsonl
   scorecard --write   finished tasks -> <data-dir>/scorecard/ and one finding per measure over its threshold
-  next-slate          open and weakly proven goals -> a draft in <data-dir>/next_slate/; submits nothing
+  next-slate          open and weakly proven goals -> a draft in <data-dir>/next_slate/; submits nothing.
+                      Skipped when a draft of today (local date) is there. Drafts are never deleted.
 The step limits add up to 52 minutes: the scheduled task ends a pass after an hour. A step writes to files, not
 pipes, because a wsl.exe left behind by a killed step would keep a pipe open and the pass waiting.
 A second pass started while one runs exits 0 and does nothing. State: ~/.loci/artex_ingest_health.json. After
@@ -67,13 +68,29 @@ def _lock(path: Path):
 def _result(out: dict):
     """What the health file keeps of a step's output: counts only."""
     if "dispositions" in out:                                   # next-slate
-        return {k: out.get(k) for k in ("written", "dir", "removed", "dispositions")}
+        return {k: out.get(k) for k in ("written", "dir", "dispositions")}
     if isinstance(out.get("loci"), dict):                       # scorecard
         return {"write": out["loci"].get("write"), "warnings": out.get("warnings")}
     return out.get("write") or out.get("counts")
 
 
+def _today() -> dt.date:
+    return dt.date.today()
+
+
+def drafted_today(data_dir: Path) -> bool:
+    """next-slate finished a draft today: it writes the manifest last. Any other folder is no draft."""
+    return any(m.is_file() for m in (data_dir / "next_slate").glob(f"{_today():%Y%m%d}_*/manifest.json"))
+
+
 def run_step(cmd: list[str], timeout: float) -> dict:
+    try:
+        return _run_step(cmd, timeout)
+    except OSError as e:                                        # no temporary file, or no process
+        return {"exit": -1, "error": f"{type(e).__name__}: {e}"[-400:]}
+
+
+def _run_step(cmd: list[str], timeout: float) -> dict:
     with tempfile.TemporaryFile() as out, tempfile.TemporaryFile() as err:
         try:
             code = subprocess.run(cmd, cwd=ROOT, stdout=out, stderr=err, timeout=timeout, stdin=subprocess.DEVNULL,
@@ -124,7 +141,9 @@ def _save(health: Path, state: dict) -> None:
             time.sleep(REPLACE_WAIT)
 
 
-def run_pass(steps: Steps, state_dir: Path, alert: Callable[[str], bool] = warn) -> int:
+def run_pass(steps: Steps, state_dir: Path, alert: Callable[[str], bool] = warn,
+             skip: Callable[[str], str | None] = lambda name: None) -> int:
+    """``skip`` is asked just before each step; its answer is the reason not to run it."""
     lock = _lock(state_dir / "artex_ingest.lock")
     if lock is None:
         print("another pass is running")
@@ -133,7 +152,10 @@ def run_pass(steps: Steps, state_dir: Path, alert: Callable[[str], bool] = warn)
         health = state_dir / "artex_ingest_health.json"
         fails, last_ok, alerted = _previous(health)
         started = dt.datetime.now().isoformat(timespec="seconds")
-        done = {name: run_step(cmd, timeout) for name, cmd, timeout in steps}
+        done = {}
+        for name, cmd, timeout in steps:
+            why = skip(name)
+            done[name] = {"exit": 0, "skipped": why} if why else run_step(cmd, timeout)
         bad = [name for name, r in done.items() if r["exit"] != 0]
         fails, last_ok, alerted = (fails + 1, last_ok, alerted) if bad else (0, started, None)
         due = fails >= ALERT_AFTER and alerted != "logged"
@@ -153,7 +175,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     ap.add_argument("--data-dir", default="D:/artex_distill")
     ap.add_argument("--limit", type=int, default=500, help="most recall records one pass stores")
     a = ap.parse_args(argv)
-    return run_pass(default_steps(a.data_dir, a.limit), STATE_DIR)
+
+    def skip(name: str) -> str | None:
+        return "drafted today" if name == "next-slate" and drafted_today(Path(a.data_dir)) else None
+    return run_pass(default_steps(a.data_dir, a.limit), STATE_DIR, skip=skip)
 
 
 if __name__ == "__main__":

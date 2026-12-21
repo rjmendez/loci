@@ -16,10 +16,14 @@ Mutations run by hand; each turned the named test red:
   * run_step: pipes instead of files                         -> test_a_child_left_behind_does_not_hold_the_pass
   * _result: no case for scorecard / next-slate              -> test_the_new_steps_leave_their_counts
   * run_pass: warn before saving / save only once            -> the two tests on an unwritable health file
+  * main / run_pass: never skip, skip every step           -> test_one_draft_a_day
+  * drafted_today: folder without manifest, any day          -> test_a_failed_draft_is_retried, test_one_draft_a_day
+  * run_step: let OSError out                                -> test_a_step_without_a_temporary_file_fails_alone
   * _previous: do not catch OverflowError                    -> test_an_odd_health_file_does_not_stop_the_count
 """
 from __future__ import annotations
 
+import datetime as dt
 import json
 import os
 import subprocess
@@ -28,7 +32,7 @@ import time
 
 import pytest
 
-from mlops.artex_distill import cli
+from mlops.artex_distill import cli, next_slate
 from mlops.artex_distill import scheduled as S
 
 OK = [sys.executable, "-c", "print('{\"write\": {\"stored\": 2}}')"]
@@ -169,8 +173,81 @@ def test_the_new_steps_leave_their_counts():
     assert result({"loci": {"write": {"open": 1}, "plan": 2}, "warnings": ["w"], "all": 3}) == {
         "exit": 0, "result": {"write": {"open": 1}, "warnings": ["w"]}}
     assert result({"loci": "unreachable", "warnings": []}) == {"exit": 0, "result": None}
-    assert result({"dispositions": {"run": 4}, "written": True, "dir": "d", "removed": 1, "counts": 9}) == {
-        "exit": 0, "result": {"written": True, "dir": "d", "removed": 1, "dispositions": {"run": 4}}}
+    assert result({"dispositions": {"run": 4}, "written": True, "dir": "d", "counts": 9}) == {
+        "exit": 0, "result": {"written": True, "dir": "d", "dispositions": {"run": 4}}}
+
+
+@pytest.fixture
+def day(tmp_path, monkeypatch):
+    """day(d, content) runs one pass through main() on that day of December; a real child publishes the draft."""
+    monkeypatch.setattr(S, "STATE_DIR", tmp_path)
+
+    def one_pass(d, content, code=0):
+        monkeypatch.setattr(S, "_today", lambda: dt.date(2026, 12, d))
+        child = ("import json, sys; from datetime import datetime; from pathlib import Path; "
+                 "from mlops.artex_distill.next_slate import publish; "
+                 f"sys.exit({code}) if {code} else print(json.dumps(dict(publish(Path({str(tmp_path / 'next_slate')!r}), "
+                 f"{{'x.txt': {content!r}}}, {{}}, datetime(2026, 12, {d})), dispositions={{}})))")
+        monkeypatch.setattr(S, "default_steps", lambda data_dir, limit: (
+            ("recall", OK, 60), ("next-slate", [sys.executable, "-c", child], 60)))
+        assert S.main(["--data-dir", str(tmp_path)]) == (1 if code else 0)
+        steps = health(tmp_path)["steps"]
+        assert steps["recall"] == {"exit": 0, "result": {"stored": 2}}              # only next-slate is skipped
+        return steps["next-slate"]
+    return one_pass
+
+
+SKIPPED = {"exit": 0, "skipped": "drafted today"}
+
+
+def test_one_draft_a_day(day, tmp_path):
+    first = day(21, b"one")
+    assert (first["exit"], first["result"]["written"]) == (0, True)
+    old = tmp_path / "next_slate" / first["result"]["dir"]
+    (old / "manifest.json").write_text("annotated", encoding="utf-8")
+    assert day(21, b"two") == SKIPPED
+    assert [p.name for p in (tmp_path / "next_slate").iterdir()] == [old.name]
+    second = day(22, b"two")
+    assert (second["result"]["written"], second["result"]["dir"][:9]) == (True, "20261222_")
+    assert day(22, b"three") == SKIPPED
+    assert (old / "manifest.json").read_text(encoding="utf-8") == "annotated"
+    assert sorted(p.name for p in old.iterdir()) == ["manifest.json", "x.txt"]
+
+
+def test_a_failed_draft_is_retried(day, tmp_path):
+    assert day(21, b"one", code=4) == {"exit": 4, "error": ""}
+    name = next_slate.publish(tmp_path / "other", {"x.txt": b"one"}, {}, dt.datetime(2026, 12, 21))["dir"]
+    half = tmp_path / "next_slate" / name                       # the name this very content gets
+    half.mkdir(parents=True)
+    (tmp_path / "next_slate" / ".tmp-abcd1234").mkdir()
+    (tmp_path / "next_slate" / ".tmp-abcd1234" / "manifest.json").write_text("{", encoding="utf-8")
+    again = day(21, b"one")
+    assert (again["result"]["written"], again["result"]["dir"]) == (True, f"{name}-2")
+    assert day(21, b"one") == SKIPPED
+    assert list(half.iterdir()) == []
+
+
+def test_a_step_without_a_temporary_file_fails_alone(tmp_path, monkeypatch):
+    said, asked, real = [], [], S.tempfile.TemporaryFile
+
+    def alert(message):
+        said.append(message)
+        return True
+    for _ in range(2):
+        S.run_pass((("a", BAD, 60),), tmp_path, alert)
+
+    def full_once(*a, **kw):
+        asked.append(1)
+        if len(asked) == 1:
+            raise OSError(28, "No space left on device")
+        return real(*a, **kw)
+    monkeypatch.setattr(S.tempfile, "TemporaryFile", full_once)
+    assert S.run_pass((("a", OK, 60), ("b", OK, 60)), tmp_path, alert) == 1
+    h = health(tmp_path)
+    assert h["steps"] == {"a": {"exit": -1, "error": "OSError: [Errno 28] No space left on device"},
+                          "b": {"exit": 0, "result": {"stored": 2}}}
+    assert (len(asked), h["failures_in_a_row"], h["alert"]) == (3, 3, "logged")
+    assert said == ["ARTEX to Loci ingest failed 3 passes in a row (a); last ok None"]
 
 
 def test_the_limits_fit_into_the_hour():

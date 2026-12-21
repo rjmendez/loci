@@ -27,8 +27,7 @@ marked in the slate, and drops nothing.
 All ARTEX text is model output quoting target data. It is redacted, stripped of control characters, put on
 one line and cut before it reaches a file; stdout carries counts and hashes only.
 
-Unchanged content writes nothing. A new draft removes older ones beyond the newest ``KEEP``: only folders named
-like a draft whose files are exactly what the manifest lists. A draft someone edited or added to is kept.
+Unchanged content writes nothing. A draft folder that exists is never changed or deleted, whatever is in it.
 """
 from __future__ import annotations
 
@@ -54,7 +53,6 @@ from .ingest import _int, serves
 from .rows_common import dumps
 
 SCHEMA = "artex-next-slate/v1"
-KEEP = 20                      # drafts; one is written each time the content changes
 ENDED = ("done", "timeout", "failed")          # task states that need no cancelling
 RECORDED = "recorded_activity"
 QUESTION_CHARS = 1000
@@ -631,44 +629,32 @@ def render(items: list[Item], pairs: list[dict], graph: Graph, pol: Policy) -> t
 
 # ------------------------------------------------------------------ output
 
-def _untouched(d: Path) -> bool:
-    """The folder holds exactly the files its manifest lists, unchanged."""
+def _wrote(manifest: Path, sha: str) -> bool:
+    """The draft holds this content. A manifest someone broke while annotating it does not say so."""
     try:
-        want = {n: f["sha256"] for n, f in json.loads((d / "manifest.json").read_text(encoding="utf-8"))["files"].items()}
-        return {p.name for p in d.iterdir()} == {*want, "manifest.json"} and all(
-            hashlib.sha256((d / n).read_bytes()).hexdigest() == s for n, s in want.items())
-    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return json.loads(manifest.read_text(encoding="utf-8"))["content_sha256"] == sha
+    except (OSError, ValueError, KeyError, TypeError):
         return False
 
 
-def prune(out_root: Path, keep: int) -> int:
-    """Remove untouched drafts beyond the newest ``keep``; how many went. A folder in use stays for the next time."""
-    drafts = [d for d in out_root.iterdir() if re.fullmatch(r"\d{8}_[0-9a-f]{8}", d.name) and not d.is_symlink()
-              and d.is_dir() and _untouched(d)]
-    drafts.sort(key=lambda d: (d.name[:8], (d / "manifest.json").stat().st_mtime_ns), reverse=True)
-    gone = 0
-    for d in drafts[keep:]:
-        trash = Path(tempfile.mkdtemp(prefix=".tmp-", dir=out_root))
-        try:
-            os.replace(d, trash / d.name)                       # whole or not at all
-            gone += 1
-        except OSError:
-            pass
-        shutil.rmtree(trash, ignore_errors=True)
-    return gone
-
-
 def publish(out_root: Path, files: Mapping[str, bytes], body: Mapping, now: datetime) -> dict:
-    """Write ``<date>_<sha8>/`` once. Content an earlier run already wrote leaves the disk untouched."""
+    """Write ``<date>_<sha8>/`` once, or ``<date>_<sha8>-2/`` when that name is taken by something else.
+
+    Content an earlier run already wrote leaves the disk untouched.
+    """
     out_root = Path(out_root)
     shas = {n: hashlib.sha256(b).hexdigest() for n, b in sorted(files.items())}
     sha = hashlib.sha256(dumps(shas).encode("utf-8")).hexdigest()
     man = dict(body, schema=SCHEMA, content_sha256=sha,
                files={n: {"bytes": len(files[n]), "sha256": s} for n, s in shas.items()})
-    for old in sorted(out_root.glob(f"*_{sha[:8]}/manifest.json")):
-        if json.loads(old.read_text(encoding="utf-8")).get("content_sha256") == sha:
-            return dict(man, written=False, dir=old.parent.name, removed=0)
-    name = f"{now.strftime('%Y%m%d')}_{sha[:8]}"
+    for old in sorted(out_root.glob(f"*_{sha[:8]}*/manifest.json")):
+        if _wrote(old, sha):
+            return dict(man, written=False, dir=old.parent.name)
+    base = name = f"{now.strftime('%Y%m%d')}_{sha[:8]}"
+    n_th = 1
+    while (out_root / name).exists():
+        n_th += 1
+        name = f"{base}-{n_th}"
     out_root.mkdir(parents=True, exist_ok=True)
     tmp = Path(tempfile.mkdtemp(prefix=".tmp-", dir=out_root))
     try:
@@ -679,7 +665,7 @@ def publish(out_root: Path, files: Mapping[str, bytes], body: Mapping, now: date
         os.replace(tmp, out_root / name)
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
-    return dict(man, written=True, dir=name, removed=prune(out_root, KEEP))
+    return dict(man, written=True, dir=name)
 
 
 def add_parser(sub) -> None:
@@ -706,4 +692,4 @@ def run(a, runner) -> dict:
     body.update(config_sha256=pol.sha256,
                 tasks_without_lane=sorted({g.task for g in graph.goals.values()} - set(pol.lane_of)),
                 source_slates={"read": len(paths), "no_lane": sum(p.name not in pol.slate_lane for p in paths)})
-    return publish(Path(a.data_dir) / "next_slate", files, body, datetime.now(timezone.utc))
+    return publish(Path(a.data_dir) / "next_slate", files, body, datetime.now())     # local day, as scheduled.py

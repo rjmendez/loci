@@ -48,10 +48,12 @@ Proving mutations (each run on its own, each turned the test above it red, each 
       self check not called.
   test_unchanged_content_writes_nothing
       8 digits are enough; always write.
-  test_only_old_untouched_drafts_are_removed
-      never prune; keep one fewer; oldest kept; any name; edited, added to or incomplete drafts removed.
-  test_unchanged_content_prunes_nothing
-      prune on every run.
+  test_existing_drafts_are_never_touched
+      trust a broken manifest; reuse a taken name.
+  test_a_leftover_of_a_killed_write_is_ignored
+      delete it.
+  test_a_draft_carries_the_local_date
+      UTC date.
   test_a_goal_of_a_task_that_never_started_says_so
       not marked; ended tasks marked; only the newest attempt looked at.
   test_cli_prints_aggregates_and_only_selects
@@ -117,7 +119,6 @@ Proving mutations (each run on its own, each turned the test above it red, each 
       goal numbers with labels not read.
 """
 import json
-import os
 import shutil
 from dataclasses import replace
 from datetime import datetime, timezone
@@ -963,47 +964,70 @@ def test_unchanged_content_writes_nothing(tmp_path):
     assert sorted(p.name for p in out.iterdir()) == sorted([a["dir"], c["dir"]])
 
 
-def _drafts(out, days):
-    """One draft per day of December, each written an hour after the one before."""
-    names = []
-    for n, d in enumerate(days):
-        names.append(S.publish(out, {"x.txt": f"{n}".encode()}, {}, datetime(2026, 12, d, tzinfo=timezone.utc))["dir"])
-        os.utime(out / names[-1] / "manifest.json", (3600 * n, 3600 * n))
-    return names
+def _tree(root):
+    return {p.relative_to(root).as_posix(): p.read_bytes() if p.is_file() else None for p in root.rglob("*")}
 
 
-def test_only_old_untouched_drafts_are_removed(tmp_path, monkeypatch):
-    monkeypatch.setattr(S, "KEEP", 99)
+@pytest.mark.parametrize("manifest", [None, "my note, no JSON", "[1]", '{"note": "mine"}'])
+def test_existing_drafts_are_never_touched(tmp_path, manifest):
+    """A draft whose manifest is annotated, broken or gone keeps its folder; the content gets a folder of its own."""
+    out, day = tmp_path / "next_slate", datetime(2026, 12, 21)
+    first = S.publish(out, {"x.txt": b"one"}, {}, day)["dir"]
+    (out / first / "manifest.json").unlink()
+    if manifest is not None:
+        (out / first / "manifest.json").write_text(manifest, encoding="utf-8")
+    for d in range(1, 26):
+        (out / f"202611{d:02d}_0123abcd").mkdir()
+    before = _tree(out)
+    got = S.publish(out, {"x.txt": b"one"}, {}, day)
+    assert (got["written"], got["dir"]) == (True, f"{first}-2")
+    again = S.publish(out, {"x.txt": b"one"}, {}, day)
+    assert (again["written"], again["dir"]) == (False, f"{first}-2")
+    after = _tree(out)
+    assert {k: after[k] for k in before} == before
+    assert sorted(set(after) - set(before)) == [f"{first}-2", f"{first}-2/manifest.json", f"{first}-2/x.txt"]
+
+
+def test_an_annotated_manifest_still_names_its_content(tmp_path):
+    out, day = tmp_path / "next_slate", datetime(2026, 12, 21)
+    man = out / S.publish(out, {"x.txt": b"one"}, {}, day)["dir"] / "manifest.json"
+    man.write_text(json.dumps(dict(json.loads(man.read_text(encoding="utf-8")), note="mine")), encoding="utf-8")
+    before = _tree(out)
+    assert S.publish(out, {"x.txt": b"one"}, {}, datetime(2026, 12, 22))["written"] is False
+    assert _tree(out) == before
+
+
+def test_a_leftover_of_a_killed_write_is_ignored(tmp_path):
     out = tmp_path / "next_slate"
-    names = _drafts(out, [1, 1, 1, 1, 2, 2, 2])
-    (out / names[0] / "x.txt").write_text("my anchors", encoding="utf-8")       # edited, same length or not
-    (out / names[1] / "notes.txt").write_text("mine", encoding="utf-8")
-    (out / names[2] / "x.txt").unlink()
-    for other in ("20261201_mine", "20261201_0123456", "keep"):
-        shutil.copytree(out / names[3], out / other)
-    (out / "20261201_01234567").write_text("a file", encoding="utf-8")
-    others = {"20261201_mine", "20261201_0123456", "keep", "20261201_01234567", *names[:3]}
-    monkeypatch.setattr(S, "KEEP", 3)
-    got = S.publish(out, {"x.txt": b"new"}, {}, datetime(2026, 12, 3, tzinfo=timezone.utc))
-    assert (got["written"], got["removed"]) == (True, 2)        # of the five untouched ones
-    assert {p.name for p in out.iterdir()} == {*others, *names[5:7], got["dir"]}
-    assert (out / names[0] / "x.txt").read_text(encoding="utf-8") == "my anchors"
+    (out / ".tmp-abcd1234").mkdir(parents=True)
+    (out / ".tmp-abcd1234" / "x.txt").write_bytes(b"on")
+    (out / ".tmp-abcd1234" / "manifest.json").write_text("{", encoding="utf-8")
+    before = _tree(out)
+    got = S.publish(out, {"x.txt": b"one"}, {}, datetime(2026, 12, 21))
+    assert got["written"] is True
+    assert {k: v for k, v in _tree(out).items() if k.startswith(".tmp-")} == before
 
 
-def test_unchanged_content_prunes_nothing(tmp_path, monkeypatch):
-    out = tmp_path / "next_slate"
-    names = _drafts(out, [1, 2, 3])
-    monkeypatch.setattr(S, "KEEP", 1)
-    got = S.publish(out, {"x.txt": b"0"}, {}, datetime(2026, 12, 4, tzinfo=timezone.utc))
-    assert (got["written"], got["dir"], got["removed"]) == (False, names[0], 0)
-    assert sorted(p.name for p in out.iterdir()) == sorted(names)
-    assert S.KEEP == 1
+def test_a_draft_carries_the_local_date(tmp_path, monkeypatch):
+    class Any(type):
+        def __instancecheck__(cls, x):
+            return isinstance(x, datetime)
 
+    class Clock(datetime, metaclass=Any):
+        @classmethod
+        def now(cls, tz=None):                                  # 23:30 at UTC-6
+            return datetime(2026, 12, 22, 5, 30, tzinfo=tz) if tz else datetime(2026, 12, 21, 23, 30)
+    tb = Artex().goal(10, 1, "Is the zebra crossing lit?").tables()
 
-def test_twenty_drafts_are_kept(tmp_path):
-    out = tmp_path / "next_slate"
-    names = _drafts(out, range(1, 23))
-    assert sorted(p.name for p in out.iterdir()) == names[2:]
+    def runner(argv, stdin, timeout_s):
+        name = stdin.decode("utf-8").split("\n", 1)[0].removeprefix("-- extract: ")
+        return RunResult(0, "".join(json.dumps(r) + "\n" for r in tb[name]).encode("utf-8"), b"")
+    policy(tmp_path)
+    monkeypatch.setattr(cli, "subprocess_runner", runner)
+    monkeypatch.setattr(S, "datetime", Clock)
+    assert cli.main(["next-slate", "--data-dir", str(tmp_path), "--config", str(tmp_path / "next_slate.toml")]) == 0
+    (draft,) = (tmp_path / "next_slate").iterdir()
+    assert draft.name[:9] == "20261221_"
 
 
 def test_a_goal_of_a_task_that_never_started_says_so(tmp_path):
