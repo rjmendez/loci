@@ -370,7 +370,8 @@ steer the helpers. Key env vars:
 
 > `mcp/server.py` uses `OLLAMA_BASE_URL` and `EMBED_MODEL` for embedding.
 > `a2a_server/server.py` uses `MNEMOSYNE_EMBEDDING_API_URL` and `MNEMOSYNE_EMBEDDING_MODEL`.
-> `session_end_sync.py` uses `OLLAMA_BASE_URL` and `MNEMOSYNE_EMBEDDING_MODEL`.
+> `session_end_sync.py` and `pre_llm_grounding.py` use `MNEMOSYNE_EMBEDDING_API_URL`, else
+> `OLLAMA_BASE_URL`, and `MNEMOSYNE_EMBEDDING_MODEL`.
 > These are three distinct env var names for the embedding base URL. Set all
 > relevant variables in your `.env` when running multiple components together.
 
