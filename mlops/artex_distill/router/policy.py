@@ -12,7 +12,8 @@ all of
     p95 latency <= 2 x incumbent p95  -  the OPE support rule (ope.support)
 
 is chosen; otherwise the incumbent is kept and the first failed condition is the reason. ``"*"`` maps
-to the overall incumbent.
+to the overall incumbent. A cell with fewer than MIN_ARM_N training calls is left out of the mapping, so
+it falls back to ``"*"`` (a cell mean of a handful of calls is not an incumbent worth freezing).
 
 ``freeze`` reproduces ``loci_litellm.colony_router.freeze_snapshot`` byte for byte and
 ``verify_snapshot`` mirrors ``IncumbentSnapshot.load``'s checks (that source is read-only to us).
@@ -102,11 +103,12 @@ class CellResult:
     reason: str                          # chosen | kept_incumbent:<first failed condition>
     arms: dict[str, dict] = field(default_factory=dict)
     support: dict[str, dict] = field(default_factory=dict)   # arm -> {reason, diag} for arms that reached it
+    n_train: int = 0                     # training calls of the cell (all arms)
     unsupported: str | None = None       # first support failure of an arm that passed the training conditions
 
     def as_dict(self) -> dict:
         return {"cell": self.cell, "has_tools": self.has_tools, "incumbent": self.incumbent, "chosen": self.chosen,
-                "reason": self.reason, "arms": self.arms, "support": self.support, "unsupported": self.unsupported}
+                "reason": self.reason, "n_train": self.n_train, "arms": self.arms, "support": self.support, "unsupported": self.unsupported}
 
 
 @dataclass
@@ -145,7 +147,7 @@ def fit(train: Sequence[Mapping], ev: Sequence[Mapping], universe: set[str]) -> 
         for r in rows:
             by_a[r["arm"]].append(r)
         inc = modal_arm(rows)
-        res = CellResult(key[0], key[1], inc, inc, "kept_incumbent:no_cheaper_arm")
+        res = CellResult(key[0], key[1], inc, inc, "kept_incumbent:no_cheaper_arm", n_train=len(rows))
         stats = {a: arm_stats(rs) for a, rs in by_a.items()}
         for a in cands:
             stats.setdefault(a, ArmStats(0, None, wilson(0, 0), None, None, None))
@@ -188,7 +190,7 @@ def fit(train: Sequence[Mapping], ev: Sequence[Mapping], universe: set[str]) -> 
             why, diag = ope.support(inc, erows, rows, beh)
             res.support[inc] = {"reason": why, "diag": diag}
         cells[key] = res
-    mapping = {c.cell: c.chosen for (cell, tools), c in sorted(cells.items()) if not tools and c.chosen}
+    mapping = {c.cell: c.chosen for (cell, tools), c in sorted(cells.items()) if not tools and c.chosen and c.n_train >= MIN_ARM_N}
     overall = modal_arm(train)
     if overall is not None:
         mapping["*"] = overall

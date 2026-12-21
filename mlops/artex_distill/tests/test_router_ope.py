@@ -97,3 +97,65 @@ def test_second_cheapest_arm_chosen_when_cheapest_lacks_support():
     rep = report.evaluate(pol, train, ev, seed=7, n_boot=0)
     assert ([cl["cell"] for cl in rep["claims"]], rep["unsupported"]) == (["artex-planner|-"], [])
     assert rep["claims"][0]["pi"]["snips"] == {"success": 1.0, "cost_usd": 0.005, "latency_s": 2.0}
+
+
+# ------------------------------------------------------------------ hard support gates, one pair each
+
+def _support_case(train_spec, eval_spec):
+    """train_spec / eval_spec: [(arm, level, ctx, count)] for cell planner. Returns ope.support(ALT, ...)."""
+    uid, train, ev = [0], [], []
+    for dst, spec, base in ((train, train_spec, 0), (ev, eval_spec, 10_000)):
+        for arm, level, ctx, count in spec:
+            for _ in range(count):
+                uid[0] += 1
+                dst.append(synth_row(uid[0], base + uid[0], "planner", arm, level=level, ctx=ctx))
+    return ope.support(ALT, ev, train, ope.Behaviour(train))
+
+
+def test_support_rejects_low_propensity_stratum():
+    # pi_b(ALT|s) = 1/40 = 0.025 < CLIP; 30 eval calls and equal weights, so n, ESS and SMD all pass
+    why, diag = _support_case([(INC, 0, 1000, 39), (ALT, 0, 1000, 1)],
+                              [(ALT, 0, 1000, 30), (INC, 0, 1000, 10)])
+    assert why == "pi_b<0.05"
+    assert (diag["n_eval"], diag["min_pi_b"], diag["ess"], diag["smd"]) == (30, 0.025, 30.0, 0.0)
+
+
+def test_support_twin_propensity_at_clip_passes():
+    why, diag = _support_case([(INC, 0, 1000, 38), (ALT, 0, 1000, 2)],
+                              [(ALT, 0, 1000, 30), (INC, 0, 1000, 10)])
+    assert why is None
+    assert (diag["min_pi_b"], diag["ess"], diag["smd"]) == (0.05, 30.0, 0.0)
+
+
+def test_support_rejects_low_effective_sample_size():
+    # strata level 0 (pi_b 0.5, weight 2) and level 1 (pi_b 0.05, weight 20): ESS = 240^2/4080 = 14.117647
+    why, diag = _support_case([(INC, 0, 1000, 20), (ALT, 0, 1000, 20), (INC, 1, 1000, 38), (ALT, 1, 1000, 2)],
+                              [(ALT, 0, 1000, 20), (ALT, 1, 1000, 10)])
+    assert why == "ess<30"
+    assert (diag["n_eval"], diag["min_pi_b"], diag["ess"]) == (30, 0.05, 14.118)
+
+
+def test_support_twin_equal_weights_give_full_ess():
+    why, diag = _support_case([(INC, 0, 1000, 20), (ALT, 0, 1000, 20), (INC, 1, 1000, 20), (ALT, 1, 1000, 20)],
+                              [(ALT, 0, 1000, 20), (ALT, 1, 1000, 10)])
+    assert why is None
+    assert (diag["n_eval"], diag["min_pi_b"], diag["ess"]) == (30, 0.5, 30.0)
+
+
+def _smd_case(inc_ctx):
+    """ALT eval ctx 1000/1200 (mean 1100, sd 100); INC eval ctx pair ``inc_ctx``. One stratum, pi_b 0.5."""
+    return _support_case([(INC, 0, 1000, 20), (ALT, 0, 1000, 20)],
+                         [(ALT, 0, 1000, 15), (ALT, 0, 1200, 15), (INC, 0, inc_ctx[0], 5), (INC, 0, inc_ctx[1], 5)])
+
+
+def test_support_rejects_covariate_imbalance():
+    why, diag = _smd_case((1100, 1300))          # INC mean 1200: SMD = (1100 - 1200) / 100 = -1.0
+    assert why == "smd>0.25"
+    assert (diag["ess"], diag["smd"]) == (30.0, -1.0)
+
+
+def test_support_twin_smd_at_limit_passes():
+    why, diag = _smd_case((1025, 1225))          # INC mean 1125: SMD = -0.25, the limit itself
+    assert why is None
+    assert (diag["ess"], diag["smd"]) == (30.0, -0.25)
+

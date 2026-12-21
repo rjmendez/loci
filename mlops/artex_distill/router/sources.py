@@ -22,6 +22,8 @@ from ..errors import ArtexDistillError
 from ..extract_artex import ROUTER_TABLES, Runner, extract, read_extract
 from ..extract_loci import JsonlSource, read_jsonl_counted
 
+# llm_context only enriches features; a bad line is counted (context_bad_json), every other table is fail-loud.
+TOLERATE_BAD = ("llm_context",)
 ARTEX_TABLES = ("tasks", "activity", "exploration_nodes", "exploration_edges") + ROUTER_TABLES
 
 
@@ -57,7 +59,7 @@ def load_sources(raw: Path, runner: Runner, psql: Sequence[str] | None, timeout_
     raw = Path(raw)
     raw.mkdir(parents=True, exist_ok=True)
     out = RouterSources()
-    out.artex_meta = extract(raw, runner, psql, timeout_s, tables=ARTEX_TABLES)
+    out.artex_meta = extract(raw, runner, psql, timeout_s, tables=ARTEX_TABLES, tolerate_bad=TOLERATE_BAD)
     out.artex = {t: read_extract(raw, t) for t in ARTEX_TABLES}
     if not Path(ledger).is_file():
         raise ArtexDistillError("ledger: file not found")

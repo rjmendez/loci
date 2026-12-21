@@ -3,8 +3,9 @@
 source ``artex:llm_usage``) keeps candidates == emitted_train + sum(excluded).
 
 Exclusion order (the first that applies): empty_worker, no_ledger_match, ambiguous_ledger_match,
-no_deployment, governor_reject. Bad JSON lines of the ledger / llm_context are counted at load as
-their own sources (``loci:cost_ledger`` / ``artex:llm_context``).
+no_deployment, governor_reject. Bad JSON lines of the ledger are counted at load as their own source
+(``loci:cost_ledger``); bad llm_context lines are counted in ``context_bad_json`` (that table is
+enrichment, so a bad line is skipped, not fatal); a bad llm_usage line stays fatal.
 """
 from __future__ import annotations
 
@@ -114,7 +115,7 @@ def build(src: RouterSources, cfg: Config, pinned: Path | None, key_alias: str =
     report = {
         "candidates": len(rows),
         "context": dict(sorted(ctx_stats.items())),
-        "context_bad_json": 0,
+        "context_bad_json": src.artex_meta.get("llm_context", {}).get("bad_json", 0),
         "ledger": dict(led_stats, pool=pool_stats.get("pool", 0), out_of_group=pool_stats.get("out_of_group", 0),
                        malformed=pool_stats.get("malformed", 0)),
         "ledger_bad_json": src.ledger.bad_lines if src.ledger else 0,

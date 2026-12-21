@@ -1,6 +1,9 @@
 """Router joins and labels on the synthetic fixture (router/fixtures.py): exact counts, hand-computed."""
 import json
 
+import pytest
+
+from mlops.artex_distill.errors import ArtexDistillError
 from mlops.artex_distill.router import fixtures as RF
 from mlops.artex_distill.router import pipeline as P
 from mlops.artex_distill.router.policy import arm_stats
@@ -130,3 +133,57 @@ def test_malformed_ledger_row_is_counted_not_fatal(tmp_path):
 def test_malformed_twin_clean_ledger_counts_zero(tmp_path):
     _, _, _, rep = _run(tmp_path)
     assert (rep["ledger"]["malformed"], rep["ledger"]["pool"]) == (0, 13)
+
+
+class BadLineRunner:
+    """Delegates to the recording fake psql, then appends a non-JSON line to the named tables' output."""
+    def __init__(self, inner, tables):
+        self.inner, self.tables = inner, set(tables)
+
+    def __call__(self, argv, stdin, timeout_s):
+        res = self.inner(argv, stdin, timeout_s)
+        table = stdin.decode("utf-8").splitlines()[0].removeprefix("-- extract: ").strip()
+        if table in self.tables:
+            return type(res)(res.returncode, res.stdout + b"{not json\n", res.stderr)
+        return res
+
+
+def _run_with_bad(tmp_path, tables):
+    fx = RF.build(tmp_path / "fx")
+    runner = BadLineRunner(fx.runner, tables)
+    return P.run_router(fx.data_dir, "r1", fx.inputs, runner, config_dir=fx.config_dir, n_boot=0)
+
+
+def test_bad_llm_context_line_is_counted_not_fatal(tmp_path):
+    m, out = _run_with_bad(tmp_path, ["llm_context"])
+    rep = json.loads((out / "join_report.json").read_text(encoding="utf-8"))
+    assert rep["context_bad_json"] == 1
+    assert rep["context"] == {"exact": 11, "none": 1}            # the join is unchanged by the skipped line
+    assert m["sources"]["artex"]["llm_context"]["bad_json"] == 1
+    assert m["sources"]["artex"]["llm_context"]["rows"] == 12
+
+
+def test_clean_llm_context_counts_zero(tmp_path):
+    m, _, _, rep = _run(tmp_path)
+    assert rep["context_bad_json"] == 0
+    assert m["sources"]["artex"]["llm_context"]["bad_json"] == 0
+
+
+def test_bad_llm_usage_line_stays_fatal(tmp_path):
+    with pytest.raises(ArtexDistillError, match=r"^extract llm_usage_router: line 13 is not a JSON object$"):
+        _run_with_bad(tmp_path, ["llm_usage_router"])
+
+
+def test_deploy_note_states_snapshot_role_and_rollback_restart_rules(tmp_path):
+    _, out, _, _ = _run(tmp_path)
+    note = (out / "deploy_note.md").read_text(encoding="utf-8").split("\n")
+    assert ("- What the snapshot does: it supplies the canary's incumbent per cell (`_incumbent_of` / `arm_for`). "
+            "It does not choose the served arm: the greedy choice among the safe arms still comes from the learned "
+            "cells. Per non-tool cell (n_train, incumbent success):") in note
+    assert "  - `artex-compactor|-`: n_train 1, incumbent `fx-hosted-alpha`, incumbent success 1.0, in mapping: False" in note
+    assert "  - `artex-planner|-`: n_train 2, incumbent `fx-hosted-alpha`, incumbent success 1.0, in mapping: False" in note
+    assert ("- Create the file named by `LOCI_ROUTER_PAUSE_FILE`: the canary stops acting at once, no restart "
+            "needed.") in note
+    assert ("- Unsetting `LOCI_ROUTER_SNAPSHOT` (or setting `LOCI_ROUTER_CANARY_SHARE=0`) needs a proxy restart "
+            "(owner-only), unlike the PAUSE file.") in note
+    assert not any("no restart needed for PAUSE" in ln for ln in note)

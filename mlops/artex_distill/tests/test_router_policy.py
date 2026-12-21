@@ -10,7 +10,7 @@ INC, ALT, PRICEY = "m-incumbent", "z-cheap", "a-pricey"
 UNIVERSE = {INC, ALT, PRICEY, "cli-free"}
 
 
-def _cell(worker, n_alt_train, *, tools=False, start=0):
+def _cell(worker, n_alt_train, *, tools=False, start=0, alt_ok=None, alt_latency=2.0):
     """Train: 40 incumbent calls (36 ok, $0.01), 5 pricier calls ($0.05), n_alt_train cheaper calls (all ok,
     $0). Eval (ts >= 10_000): 30 incumbent + 30 cheaper calls. One stratum, equal ctx sizes."""
     uid, train, ev = [start], [], []
@@ -23,7 +23,7 @@ def _cell(worker, n_alt_train, *, tools=False, start=0):
     for i in range(5):
         add(train, 50 + i, PRICEY, cost=0.05, latency=2.0)
     for i in range(n_alt_train):
-        add(train, 100 + i, ALT, cost=0.0, latency=2.0)
+        add(train, 100 + i, ALT, success=1 if alt_ok is None or i < alt_ok else 0, cost=0.0, latency=alt_latency)
     for i in range(30):
         add(ev, 10_000 + i, INC, success=1 if i < 27 else 0, cost=0.01, latency=2.0)
         add(ev, 20_000 + i, ALT, success=1 if i < 29 else 0, cost=0.0, latency=2.0)
@@ -81,6 +81,55 @@ def test_governor_downgraded_arm_is_flagged_and_not_chosen():
                                                    "unsupported:confounded:governor")
     rep = report.evaluate(pol, train, ev, seed=7, n_boot=0)
     assert rep["cells"][0]["flags"] == {ALT: "confounded:governor"}
+
+
+def test_policy_rejects_arm_with_lower_wilson_bound():
+    # incumbent 36/40 = 0.9; ALT 20/30 ok: Wilson lower 0.487801 < 0.9 - 0.02
+    train, ev = _cell("planner", 30, alt_ok=20)
+    c = policy.fit(train, ev, UNIVERSE).cells[("artex-planner|-", False)]
+    assert (c.chosen, c.reason) == (INC, "kept_incumbent:wilson_lo<incumbent-0.02")
+    assert c.arms[ALT]["wilson"] == [0.487801, 0.807695]
+    assert ALT not in c.support                    # stopped before the support rule
+
+
+def test_policy_twin_arm_with_all_ok_passes_wilson_bound():
+    train, ev = _cell("planner", 30, alt_ok=30)
+    c = policy.fit(train, ev, UNIVERSE).cells[("artex-planner|-", False)]
+    assert (c.chosen, c.reason) == (ALT, "chosen")
+    assert c.arms[ALT]["wilson"][0] == 0.886487
+
+
+def test_policy_rejects_arm_with_p95_latency_over_twice_incumbent():
+    train, ev = _cell("planner", 30, alt_latency=4.5)      # incumbent p95 2.0, limit 4.0
+    c = policy.fit(train, ev, UNIVERSE).cells[("artex-planner|-", False)]
+    assert (c.chosen, c.reason) == (INC, "kept_incumbent:p95_latency>2x_incumbent")
+    assert c.arms[ALT]["p95_latency_s"] == 4.5
+    assert ALT not in c.support
+
+
+def test_policy_twin_p95_latency_exactly_twice_incumbent_passes():
+    train, ev = _cell("planner", 30, alt_latency=4.0)
+    c = policy.fit(train, ev, UNIVERSE).cells[("artex-planner|-", False)]
+    assert (c.chosen, c.reason) == (ALT, "chosen")
+    assert c.arms[ALT]["p95_latency_s"] == 4.0
+
+
+def _inc_only(n, worker="planner"):
+    return [synth_row(i + 1, i, worker, INC, cost=0.01) for i in range(n)], []
+
+
+def test_cell_below_min_arm_n_is_left_out_of_mapping():
+    train, ev = _inc_only(29)
+    pol = policy.fit(train, ev, UNIVERSE)
+    c = pol.cells[("artex-planner|-", False)]
+    assert (c.n_train, c.chosen) == (29, INC)                   # the cell is fitted and reported ...
+    assert pol.mapping == {"*": INC}                            # ... but not frozen: it falls back to '*'
+
+
+def test_cell_twin_at_min_arm_n_is_in_mapping():
+    train, ev = _inc_only(30)
+    pol = policy.fit(train, ev, UNIVERSE)
+    assert (pol.cells[("artex-planner|-", False)].n_train, pol.mapping) == (30, {"artex-planner|-": INC, "*": INC})
 
 
 GOLDEN_MAPPING = {"artex-planner|-": "fx-local-beta", "artex-worker|-": "fx-hosted-alpha", "*": "fx-hosted-alpha"}

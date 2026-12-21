@@ -27,7 +27,9 @@ def evaluate(pol: PolicyResult, train: Sequence[Mapping], ev: Sequence[Mapping],
         erows, trows = eval_by.get(key, []), train_by.get(key, [])
         down = Counter(r["arm"] for r in trows if r["governor_action"] == "downgrade")
         entry = {"cell": c.cell, "has_tools": c.has_tools, "incumbent": c.incumbent, "pi_arm": c.chosen,
-                 "trainer_reason": c.reason, "n_train": len(trows), "n_eval": len(erows),
+                 "trainer_reason": c.reason, "n_train": len(trows),
+                 "incumbent_success": (c.arms.get(c.incumbent) or {}).get("success") if c.incumbent else None,
+                 "n_eval": len(erows),
                  "arms_eval": _counts(Counter(r["arm"] for r in erows)),
                  "arms_train": _counts(Counter(r["arm"] for r in trows)),
                  "support": c.support, "flags": {a: "confounded:governor" for a in sorted(down)}}
@@ -129,6 +131,9 @@ def deploy_note(snapshot_file: str, snapshot: Mapping, report: Mapping, ds_repor
     tool_calls = sum(e["n_train"] + e["n_eval"] for e in report["no_deploy_path"])
     all_calls = sum(e["n_train"] + e["n_eval"] for e in report["cells"])
     nt = all_calls - tool_calls
+    cell_lines = [f"  - `{e['cell']}`: n_train {e['n_train']}, incumbent `{e['incumbent']}`, incumbent success "
+                  f"{e['incumbent_success']}, in mapping: {e['cell'] in snapshot['mapping']}"
+                  for e in report["cells"] if not e["has_tools"]] or ["  - none"]
     lines = [
         "# ARTEX router snapshot: deploy note (generated; nothing has been deployed)",
         "",
@@ -137,7 +142,12 @@ def deploy_note(snapshot_file: str, snapshot: Mapping, report: Mapping, ds_repor
         "from the proxy's pinned envelope (prod `LOCI_ROUTER_DAILY_CAP_USD`). Check that value first; if it is not "
         "the frozen `daily_hard_cap_usd`, re-run with `--caps-json` (re-freezing is deterministic).",
         f"- Mapping cells: {len(snapshot['mapping'])} (including `*`). `*` maps every cell without an entry, for "
-        "every client whose session falls in the learned slice, not only ARTEX.",
+        "every client whose session falls in the learned slice, not only ARTEX. Non-tool cells with fewer than "
+        f"{MIN_ARM_N} training calls are left out of the mapping on purpose, so they fall back to `*`.",
+        "- What the snapshot does: it supplies the canary's incumbent per cell (`_incumbent_of` / `arm_for`). It "
+        "does not choose the served arm: the greedy choice among the safe arms still comes from the learned "
+        "cells. Per non-tool cell (n_train, incumbent success):",
+        *cell_lines,
         "- Out of scope: retuning `auto-router` (complexity_router). ARTEX calls `medium-tier` directly and never "
         "reaches it.",
         "",
@@ -163,8 +173,9 @@ def deploy_note(snapshot_file: str, snapshot: Mapping, report: Mapping, ds_repor
         "",
         "## Rollback",
         "",
-        "- Unset `LOCI_ROUTER_SNAPSHOT` (or set `LOCI_ROUTER_CANARY_SHARE=0`), or create the file named by "
-        "`LOCI_ROUTER_PAUSE_FILE`: the canary stops acting at once, no restart needed for PAUSE.",
+        "- Create the file named by `LOCI_ROUTER_PAUSE_FILE`: the canary stops acting at once, no restart needed.",
+        "- Unsetting `LOCI_ROUTER_SNAPSHOT` (or setting `LOCI_ROUTER_CANARY_SHARE=0`) needs a proxy restart "
+        "(owner-only), unlike the PAUSE file.",
         "- A watchdog DEGENERATE verdict rolls the router back and writes `<LOCI_ROUTER_LEARN_DIR>/ROLLED_BACK`. "
         "The router never resumes by itself; while the marker exists it stays rolled back across restarts. "
         "Delete the marker only after the cause is understood.",

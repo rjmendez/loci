@@ -67,11 +67,16 @@ def load_sql(table: str) -> bytes:
 
 
 def extract(raw_dir: Path, runner: Runner, argv: Sequence[str] | None = None,
-            timeout_s: float = 120.0, tables: Sequence[str] = TABLES) -> dict[str, dict]:
+            timeout_s: float = 120.0, tables: Sequence[str] = TABLES,
+            tolerate_bad: Sequence[str] = ()) -> dict[str, dict]:
     """Run every extract; write ``raw/artex_<table>.jsonl``. Returns {table: {rows, extract_sha256}}.
 
-    Raises on a non-zero exit, or on a line that is not a JSON object. The error names the table and
-    the exit code only -- psql's stderr can quote values, so it is never included.
+    Raises on a non-zero exit, or on a line that is not a JSON object (fail-loud: a dropped row would
+    change the candidate set). The one decision otherwise: a table named in ``tolerate_bad`` is
+    enrichment only (a missing row just leaves a join at ``none``), so its non-object lines are left out
+    of the raw file and counted in the returned ``bad_json``; the key is present only for those tables.
+    The error names the table and the exit code only -- psql's stderr can quote values, so it is never
+    included.
     """
     raw_dir = Path(raw_dir)
     raw_dir.mkdir(parents=True, exist_ok=True)
@@ -84,16 +89,23 @@ def extract(raw_dir: Path, runner: Runner, argv: Sequence[str] | None = None,
                                     f"({len(res.stderr)} bytes on stderr, not shown)")
         body = res.stdout.replace(b"\r\n", b"\n")
         lines = [ln for ln in body.split(b"\n") if ln.strip()]
+        good, bad = [], 0
         for n, ln in enumerate(lines, start=1):
             try:
                 ok = isinstance(json.loads(ln), dict)
             except ValueError:
                 ok = False
-            if not ok:
+            if ok:
+                good.append(ln)
+            elif table in tolerate_bad:
+                bad += 1
+            else:
                 raise ArtexDistillError(f"extract {table}: line {n} is not a JSON object")
-        data = b"".join(ln + b"\n" for ln in lines)
+        data = b"".join(ln + b"\n" for ln in good)
         (raw_dir / f"artex_{table}.jsonl").write_bytes(data)
-        out[table] = {"rows": len(lines), "extract_sha256": hashlib.sha256(data).hexdigest()}
+        out[table] = {"rows": len(good), "extract_sha256": hashlib.sha256(data).hexdigest()}
+        if table in tolerate_bad:
+            out[table]["bad_json"] = bad
     return out
 
 
