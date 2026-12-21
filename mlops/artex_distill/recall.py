@@ -41,6 +41,7 @@ KEY_SCHEMA = "artex-recall/v1"
 # Tasks last: a task created between two extracts is then an extra task, not a node without one.
 TABLES = ("recall_nodes", "exploration_edges", "recall_tasks")
 DISMISSED_NOTE = "artex-dismissed"
+REVERTED_NOTE = "artex-reverted"
 STRONG = ("verified", "negative")
 TEXT_CHARS = 1800
 MAX_CONSECUTIVE_FAILURES = 5
@@ -55,12 +56,12 @@ REDACTIONS = (
     ("basic_auth", re.compile(r"(?i)\bbasic (?=[a-z+/]*[\d=])[a-z0-9+/]{12,}={0,2}(?![\w-])")),
     ("api_key", re.compile(r"\b(?:xox[abeprs]-[\w-]{10,}|AIza[\w-]{30,})")),
     # NAME = value, where NAME ends in a password or secret word: PGPASSWORD, client_secret, psk
-    ("credential", re.compile(r"(?i)\b[\w-]*(?:password|passwd|passphrase|secret|psk)[\"']?\s*(?:=|:(?!:))\s*"
+    ("credential", re.compile(r"(?i)(?<![\w-])[\w-]*(?:password|passwd|passphrase|secret|psk)[\"']?\s*(?:=|:(?!:))\s*"
                               r"(?:\"[^\"\n]{4,}\"|'[^'\n]{4,}'|(?!none\b|null\b|true\b|false\b|str\b|\[REDACTED)"
                               r"[^\s\"',;]{6,})")),
     ("credential", re.compile(r"(?i)\b(?:password|passphrase) is [\"']?(?=\S*\d)[^\s\"',;]{6,}")),
     # NAME = value, where NAME ends in key or token: only a long opaque value holding a digit
-    ("credential", re.compile(r"(?i)\b[\w-]*(?:key|token)[\"']?\s*(?:=|:(?!:))\s*[\"']?"
+    ("credential", re.compile(r"(?i)(?<![\w-])[\w-]*(?:key|token)[\"']?\s*(?:=|:(?!:))\s*[\"']?"
                               r"(?=[\w+/.~-]*\d)(?!0x)[\w+/.~-]{16,}=*[\"']?")),
 )
 
@@ -208,12 +209,12 @@ def summary(records: list[dict]) -> dict:
 
 def _replaced(bundle: Mapping) -> set[str]:
     """Superseded findings this pipeline itself replaced or closed: the last resolution's note names a
-    recall finding of the same slot, or is DISMISSED_NOTE. One superseded by a person is not in here."""
+    recall finding of the same slot, or is DISMISSED_NOTE or REVERTED_NOTE. One superseded by a person is not in here."""
     slots = {str(f.get("id")): slot(_meta(f)) for f in bundle.get("findings") or [] if TAG in (f.get("tags") or [])}
     last = {str(u.get("finding_id")): u for u in bundle.get("finding_updates") or []
             if isinstance(u, dict) and u.get("record_type") == "resolution"}
     return {fid for fid, u in last.items() if fid in slots and str(u.get("resolution")).lower() == "superseded"
-            and (u.get("note") == DISMISSED_NOTE or slots.get(str(u.get("note"))) == slots[fid])}
+            and (u.get("note") in (DISMISSED_NOTE, REVERTED_NOTE) or slots.get(str(u.get("note"))) == slots[fid])}
 
 
 def plan(records: list[dict], bundle: Mapping) -> tuple[list[tuple[str, dict, list[str]]], list[tuple[str, str]]]:
@@ -233,7 +234,10 @@ def plan(records: list[dict], bundle: Mapping) -> tuple[list[tuple[str, dict, li
         if r.get("dismissed"):
             acts.append(("close" if old else "skip", r, old))
         elif m["ingest_key"] in held:
-            acts.append(("skip", r, []))
+            # held by a finding a person closed, while another version is live: ARTEX went back to what the
+            # person removed, so the live version is no longer what ARTEX says
+            stale = old and _meta(folded.findings[old[0]]).get("ingest_key") != m["ingest_key"]
+            acts.append(("close", r, old) if stale else ("skip", r, []))
         else:
             acts.append(("supersede" if old else "store", r, old))
     return acts, unfinished
@@ -251,9 +255,9 @@ def write(client: LociClient, records: list[dict], inv: str = INVESTIGATION, lim
     acts, unfinished = plan(records, client.export(inv))
     for old, new in unfinished:
         client.resolve(inv, old, "superseded", new)
-    for kind, _, old in acts:
+    for kind, r, old in acts:
         if kind == "close":
-            client.resolve(inv, old[0], "superseded", DISMISSED_NOTE)
+            client.resolve(inv, old[0], "superseded", DISMISSED_NOTE if r.get("dismissed") else REVERTED_NOTE)
     todo = [a for a in acts if a[0] in ("store", "supersede")]
     stored = failed = streak = 0
     for _, r, old in todo[:limit]:

@@ -14,6 +14,8 @@ Proving mutations (each run, each turned the named test red, each reverted):
   * write: tier "warm" / confidence "high" for all               -> test_store_arguments_by_kind
   * write: task records sent as deterministic_derived            -> test_store_arguments_by_kind
   * write: do not close dismissed records                        -> test_a_dismissed_fact_is_closed_and_comes_back
+  * REDACTIONS: leading \\b instead of (?<![\\w-])                 -> test_redaction_time_does_not_grow_with_the_square
+  * plan: skip a held key even when another version is live      -> test_going_back_to_a_removed_version_closes_the_live_one
   * write: never reset the failure streak                        -> test_one_rejected_record_does_not_block_the_rest
   * plan: unfinished = []                                        -> test_cut_short_supersede_is_finished
   * write: drop the resolve after a superseding store            -> test_rerun_is_noop_and_a_change_supersedes
@@ -24,6 +26,7 @@ Proving mutations (each run, each turned the named test red, each reverted):
 """
 import copy
 import json
+import time
 
 import pytest
 
@@ -166,6 +169,36 @@ def test_redaction_patterns(text, want, name):
     "std::token::kind", "the password is stored", "secret: null"])
 def test_ordinary_text_is_not_redacted(text):
     assert R.redact(text) == (text, {})
+
+
+def test_redaction_time_does_not_grow_with_the_square():
+    def cost(n):
+        text = "a-" * n
+        t = time.process_time()
+        for _ in range(3):
+            assert R.redact(text) == (text, {})
+        return time.process_time() - t
+    small, big = "a-" * 50 + "password=hunter22", cost(20000)
+    assert R.redact(small) == ("[REDACTED:credential]", {"credential": 1})
+    # linear: about 0.02 s here. Quadratic: more than 100 s for one call of this size
+    assert big < 5
+
+
+def test_going_back_to_a_removed_version_closes_the_live_one():
+    fake, tb = Loci(), tables()
+    first = R.compute(tb)
+    R.write(fake, first, INV)
+    a = next(f["id"] for f in fake.findings if f["metadata"]["node"] == 3)
+    fake.updates.append({"record_type": "resolution", "finding_id": a, "resolution": "wontfix", "note": "no"})
+    tb["recall_nodes"][2]["title"] = "changed"
+    changed = R.compute(tb)
+    assert R.write(fake, changed, INV)["planned"]["store"] == 1         # new content is a new record
+    fake.reset_calls()
+    assert R.write(fake, first, INV)["planned"] == {"store": 0, "supersede": 0, "close": 1, "skip": 8, "reconcile": 0}
+    assert (fake.resolves, fake.stores) == ([("fid-010", "superseded", "artex-reverted")], [])
+    fake.reset_calls()
+    assert R.write(fake, first, INV)["planned"]["skip"] == 9
+    assert R.write(fake, changed, INV)["planned"]["store"] == 1         # and it can come back again
 
 
 def test_redaction_runs_before_the_cut():
