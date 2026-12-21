@@ -2,6 +2,7 @@
 
 Proving mutations (each run, each turned the named test red, each reverted):
   * compute: weak = False                                        -> test_goal_records_follow_the_proves_edges
+  * cli: <data-dir>/inputs/staging not read                       -> test_cli_links_a_rewrite_only_when_its_file_is_staged
   * compute: tier always "warm"                                  -> test_fact_tier_and_confidence_follow_provenance
   * compute: drop the settled check                              -> test_task_summary_only_when_settled
   * _record: cut before redacting                                -> test_redaction_runs_before_the_cut
@@ -414,3 +415,26 @@ def test_cli_exit_code_reports_failed_stores(monkeypatch, capsys):
     assert _cli(monkeypatch, fake, "--write") == 0
     assert _cli(monkeypatch, fake, "--limit", "0") == 2
     assert "--limit must be at least 1" in capsys.readouterr().err
+
+
+def test_cli_links_a_rewrite_only_when_its_file_is_staged(monkeypatch, tmp_path, capsys):
+    """Goal 2 asks the rewrite of goal 1 (same task, later). Recall reads <data-dir>/inputs/staging like next-slate."""
+    from mlops.artex_distill import scorecard
+    inputs = tmp_path / "inputs"
+    (inputs / "rewrites").mkdir(parents=True)
+    (inputs / "rewrites" / "a.jsonl").write_text(json.dumps({
+        "original": 1, "question": "is the clock right", "path": "src/clock.c:T",
+        "acceptance": "Quote the line of T. Negative: T is not defined."}) + "\n", encoding="utf-8")
+
+    def lineage():
+        fake = Loci()
+        assert _cli(monkeypatch, fake, "--write", "--rewrites", str(inputs / "rewrites")) == 0
+        capsys.readouterr()
+        return {s["metadata"]["node"]: s["metadata"].get("rewrite_of") for s in fake.stores
+                if s["metadata"]["kind"] == "goal"}
+    assert lineage() == {1: None, 2: 1, 3: None, 10: None}
+    (inputs / "staging").mkdir()
+    lane = scorecard._task_lanes().get(7, "task-7")
+    (inputs / "staging" / f"{lane}.jsonl").write_text(json.dumps(
+        {"path": "src/other.c", "sha256": "0" * 64, "size": 1, "source": "x"}) + "\n", encoding="utf-8")
+    assert lineage() == {1: None, 2: None, 3: None, 10: None}            # src/clock.c is not staged: returned

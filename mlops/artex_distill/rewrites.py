@@ -18,7 +18,6 @@ from collections import Counter
 from dataclasses import dataclass
 from pathlib import Path
 
-from .anchors import CK_MARKER
 from .gate import load_gate
 
 # the goal numbers the slates used; any other "XYZ3:" is a subject ("DSP3: ...") and stays in the question
@@ -90,37 +89,72 @@ def problems(row: Rewrite, staged=None) -> list[tuple[str, str]]:
     return out
 
 
+CONFLICT = "\0several places"
+# a claim marker counts only where a slate line puts it: before or right after the goal label, never in the prose
+STRUCTURAL_CK = re.compile(r"^(?:\[ck:([0-9a-fA-F]{6,})\]\s*)?(?:[GFMBCV]\d{1,3}[a-z]?(?::\s+|\s*\|\s*))?"
+                           r"(?:\[ck:([0-9a-fA-F]{6,})\])?")
+
+
 def stated_place(text: str) -> str:
-    """The place the ``Path:`` (or ``Source:``) of a goal text names, or ''."""
+    """The one place the ``Path:`` and ``Source:`` fields of a goal text name; '' when none, CONFLICT when they
+    name more than one."""
     parts = MARK.split(" ".join(text.split()))
-    for name, value in zip(parts[1::2], parts[2::2]):
-        if name in ("Path", "Source"):
-            return value.strip().rstrip(" .")
-    return ""
+    places = {value.strip().rstrip(" .") for name, value in zip(parts[1::2], parts[2::2]) if name in ("Path", "Source")}
+    places.discard("")
+    return "" if not places else places.pop() if len(places) == 1 else CONFLICT
+
+
+def structural_key(text: str) -> str | None:
+    m = STRUCTURAL_CK.match(" ".join(text.split()))
+    k = m.group(1) or m.group(2)
+    return k.lower() if k else None
+
+
+def load_staged(folder: Path | None) -> dict[str, frozenset]:
+    """lane -> the files its staging manifest lists, from ``<folder>/<lane>.jsonl``. next-slate, recall and the
+    scorecard all read ``<data-dir>/inputs/staging``, so a rewrite is taken or returned alike in all three."""
+    from . import staging
+    if not folder or not Path(folder).is_dir():
+        return {}
+    return {p.stem: frozenset(staging.load(p)) for p in sorted(Path(folder).glob("*.jsonl"))}
 
 
 class Links:
-    """ARTEX goal -> the rewrite it is. Only a rewrite that can be taken (``problems``) links, and only to a goal
-    created after its original, in the same lane, that names no other place. Anything else is no link: next-slate then
-    compares the goals as it compares any two, and lists a likely match for a person."""
+    """ARTEX goal -> the rewrite it is. A goal links only when every one of these holds; anything else is no link,
+    and next-slate lists a goal with the same question for a person (CHECK FIRST):
 
-    def __init__(self, rows: list[Rewrite], lane_of=None):
-        """``lane_of``: node id -> lane, or None when it is not known."""
-        self.by_key = {r.claim_key: r for r in rows if not problems(r)}
+    - the rewrite can be taken (``problems``, with its lane's staging manifest);
+    - the original and the goal are both known, in the same lane, and the goal was created after the original;
+    - the goal's claim marker sits where a slate line puts it, or its question is the rewrite's;
+    - the goal names no place but the rewrite's (its ``Path:``, its ``Source:`` and any authored anchor)."""
+
+    def __init__(self, rows: list[Rewrite], lane_of=None, staged: dict | None = None):
+        """``lane_of``: node id -> lane, or None when the node is not known. ``staged``: lane -> staged files."""
+        self.by_key = {r.claim_key: r for r in rows if not r.duplicate}
         self.lane_of = lane_of or (lambda node: None)
+        self.staged = staged or {}
+        self._taken: dict[int, bool] = {}
 
-    def of(self, node: int, text: str | None) -> Rewrite | None:
+    def taken(self, r: Rewrite) -> bool:
+        if id(r) not in self._taken:
+            lane = self.lane_of(r.original)
+            self._taken[id(r)] = lane is not None and self.by_key.get(r.claim_key) is r and \
+                not problems(r, self.staged.get(lane))
+        return self._taken[id(r)]
+
+    def of(self, node: int, text: str | None, place: str = "") -> Rewrite | None:
+        """``place``: where else the goal is said to be asked (next-slate: the authored slate line)."""
         text = " ".join((text or "").split())
-        m = CK_MARKER.search(text)
-        r = self.by_key.get(m.group(1).lower()) if m else None
+        k = structural_key(text)
+        r = self.by_key.get(k) if k else None
         r = r or self.by_key.get(claim_key(MARK.split(LABEL.sub("", text, count=1), 1)[0]))
-        if not r or node <= r.original:
+        if not r or node <= r.original or not self.taken(r):
             return None
-        lanes = self.lane_of(node), self.lane_of(r.original)
-        if None not in lanes and lanes[0] != lanes[1]:
+        lane = self.lane_of(node)
+        if lane is None or lane != self.lane_of(r.original):
             return None
-        named = stated_place(text)
-        return None if named and named != stated_place(f"Path: {r.path}") else r
+        named = {stated_place(text), stated_place(f"Path: {place}")} - {""}
+        return r if named <= {stated_place(f"Path: {r.path}")} else None
 
 
 def lanes_by_node(nodes, tasks, task_lane) -> dict:

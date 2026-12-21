@@ -49,7 +49,7 @@ from .export import ExportInputs, run_export
 from .extract_artex import fetch, psql_argv, subprocess_runner
 from .extract_loci import read_jsonl_counted
 from .next_slate import add_parser as add_next_slate, run as run_next_slate
-from .rewrites import Links, lanes_by_node, load as load_rewrites
+from .rewrites import Links, lanes_by_node, load as load_rewrites, load_staged
 
 make_loci_client = loci_write.McpHttpClient     # tests swap in a recording fake
 
@@ -186,7 +186,9 @@ def run_recall(a: argparse.Namespace) -> int:
     tables = {t: fetch(subprocess_runner, psql, a.timeout, t)[0] for t in recall.TABLES}
     rewrites, bad = load_rewrites(a.rewrites)
     lanes = lanes_by_node(tables["recall_nodes"], tables["recall_tasks"], scorecard._task_lanes())
-    records = recall.compute(tables, Links(rewrites, lanes.get))
+    # the staging manifests next-slate and the scorecard read: <data-dir>/inputs/staging beside the rewrites
+    staged = load_staged(Path(a.rewrites).parent / "staging") if a.rewrites else {}
+    records = recall.compute(tables, Links(rewrites, lanes.get, staged))
     client = make_loci_client()
     out = {"schema": "artex-recall-run/v1", "mode": "write" if a.write else "dry_run",
            "investigation": a.investigation, "extract_rows": {t: len(v) for t, v in tables.items()},

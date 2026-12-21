@@ -23,15 +23,16 @@ A goal is ready when it asks one question about one staged file, at one place in
 
 | Code | Meaning |
 |---|---|
-| no_question | there is no question |
+| no_question | there is no question, also once a `(Quote ...)` clause is taken out as the acceptance |
 | no_staged_file | Path names no file |
 | no_symbol | Path names a file, but no symbol, address or section in it |
-| file_not_staged | the file is not in the lane's staging manifest (`--stage-manifest LANE=FILE`) |
+| file_not_staged | the file is not in the lane's staging manifest (`<data-dir>/inputs/staging/<lane>.jsonl`, or `--stage-manifest LANE=FILE` for next-slate) |
 | several_files | the goal names more than one file |
-| several_questions | two questions, one that asks for a list of things, or a request after the question mark |
+| several_questions | two questions, one that asks for a list of things, or a request after the question mark or in a parenthesis ("Report all callers.") |
 | no_acceptance | no acceptance. A `(Cite ...)` or `(Quote ...)` clause in the question counts as one |
 | acceptance_restates_question | the acceptance names no output, place or value that the question does not |
-| acceptance_no_negative | no clear negative result; `Negative: none`, `Negative: unverified` and the like name none |
+| acceptance_no_evidence | the acceptance names only the negative, not the output that answers the question |
+| acceptance_no_negative | no clear negative result: `Negative: none` names none; "unverified", "not reached" and the like allow an inconclusive one (in capitals or quotes, such as `UNKNOWN`, it is a literal value and counts) |
 | open_ended_verb | assess / analyze / review ... of something with no name, address or numbered name (`K07`) |
 | mechanism_not_constraint | the goal orders a tool ("use systemd-run") where it means a limit ("bounded memory") |
 
@@ -53,16 +54,18 @@ Write them to `<data-dir>/inputs/rewrites/<name>.jsonl`, one line per narrow goa
 
 What happens to a rewrite:
 
-- It must pass the same check (`rewrites.problems`, used by next-slate, recall and the scorecard alike). If it does
-  not, it is listed under `returned` with its reasons and never linked to anything.
+- It must pass the same check (`rewrites.problems`, used by next-slate, recall and the scorecard alike, all with
+  the lane's staging manifest from `<data-dir>/inputs/staging/<lane>.jsonl`). If it does not, it is listed under
+  `returned` with its reasons and a template naming its own original, and is never linked to anything.
 - The original gets disposition `split` and is never proposed again. It counts as answered once every rewrite is
   proven.
-- An ARTEX goal with the rewrite's claim key, or the same question, is linked to the original only when it was
-  created after the original, in the same lane, and names no other place. Recall stores that link as
+- An ARTEX goal with the rewrite's claim key (before or right after its label, never in the prose), or the same
+  question, is linked to the original only when both are known, in the same lane, the goal was created after the
+  original, and every place it names (`Path:`, `Source:`, an authored anchor) is the rewrite's. Recall stores that link as
   `rewrite_of`, next-slate uses it to avoid re-proposing or pairing the pieces, and the scorecard counts what
   became of each rewrite (`rewrites` section; returned rewrites are counted apart).
-- Any other goal that asks the same question (older, or elsewhere) never closes a rewrite: the slate marks it
-  `CHECK FIRST` for a person.
+- Any other proven goal that asks the same question (older, in another lane, at another place) never closes a
+  rewrite: the slate marks it `CHECK FIRST` for a person, and the rewrite counts as `check`.
 
 Known limits of the word rules, found by reading the live candidates:
 
@@ -113,10 +116,19 @@ stage-check exit codes: 0 accepted, 1 refused, 2 bad input. It refuses the folde
 - goal_names_no_file
 - no_goals
 
-The problems are written to `<manifest>.problems.jsonl` (or `--report`, which may not be an input or lie in the
-staged folder); stdout carries counts only. Run it where ARTEX will read the folder: inside WSL for a WSL folder.
+The problems are written to a new file, `<manifest>.problems.N.jsonl` (or `--report`, which must be a new file
+outside the staged folder); stdout carries counts only. Run it where ARTEX will read the folder: inside WSL for a WSL
+folder. Containment is decided by file identity (device and file number), never by path text.
 
-Containment is decided by file identity (device and file number), never by path text. Each file is hashed through
-the handle whose identity was compared with the folder listing, and the folder is listed again at the end. That
-proves the folder was as listed during the check, not afterwards: ARTEX must consume a snapshot (a copy nothing
-else writes after the check), or the check must run again where the folder is consumed.
+Without `--snapshot`, stage-check is an integrity check only: it reports what the folder held while it was read. It
+does not stop a concurrent writer, and a writer that keeps size and time can change a file unseen. To hand ARTEX
+exactly what was checked:
+
+```
+python -m mlops.artex_distill stage-check --staged STAGE_DIR --manifest MANIFEST.jsonl --snapshot NEW_DIR
+```
+
+Each listed file is copied to `NEW_DIR` from the same reads that are hashed, so the snapshot holds the checked bytes.
+`NEW_DIR` must not exist; it is made read-only when accepted and removed when refused. A file system that keeps it
+writable (a Windows drive seen from WSL ignores modes) refuses it: `snapshot_not_read_only`. ARTEX consumes `NEW_DIR`, never
+`STAGE_DIR`. Run stage-check as a user the agents are not, so nothing they run can write the snapshot.

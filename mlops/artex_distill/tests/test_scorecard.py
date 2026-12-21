@@ -4,6 +4,7 @@ Proving mutations: every branch named below was changed, the named test went red
   * compute: strong proof ignores the outcome; a yields edge to an unconfirmed fact counts; restarts not
     counted; tasks_dead ignores the status or the goals       -> test_task_row_counts, test_a_dead_task_is_counted
   * compute: settle check dropped; completed_epoch ignored    -> test_only_finished_quiet_tasks_get_a_row
+  * cli: <data-dir>/inputs/staging not read                   -> test_cli_counts_what_became_of_a_rewrite
   * repeats: any part of the rule dropped                     -> test_repeat_rule
   * task_kind: a stray file name decides                      -> test_task_kind
   * attribute, timeline, inspect_*: each branch               -> the tests under "builds"
@@ -1143,11 +1144,36 @@ def _cli(monkeypatch, tmp_path, fake, *args, panel=True, edit=None):
                      "--investigation", INV, *args])
 
 
+def test_cli_counts_what_became_of_a_rewrite(monkeypatch, tmp_path, capsys):
+    """The rewrite of goal 1 (task 7), asked again later in the same task and proven; and the staging manifests in
+    <data-dir>/inputs/staging, which next-slate and recall read too, decide whether it is taken at all."""
+    written = tmp_path / "d" / "inputs" / "rewrites"
+    written.mkdir(parents=True)
+    (written / "a.jsonl").write_text(json.dumps({
+        "original": 1, "question": "Which N fills the ring?", "path": "src/ring.c:N",
+        "acceptance": "Quote the line of N. Negative: N is not defined."}) + "\n", encoding="utf-8")
+    proof = [_node(1000, "goal", "met", "Which N fills the ring?"), _fact(1500, "verified", "recorded_activity")]
+    edges = [{"src_id": 1500, "dst_id": 1000, "rel": "proves"}]
+
+    def run():
+        assert _cli(monkeypatch, tmp_path, Loci(), edit=lambda tb: (tb["scorecard_nodes"].extend(proof),
+                                                                    tb["exploration_edges"].extend(edges))) == 0
+        got = json.loads(capsys.readouterr().out)["rewrites"]
+        return got["proven"], got["returned"], got["originals_proven"]
+    assert run() == (1, 0, 1)
+    staging = tmp_path / "d" / "inputs" / "staging"
+    staging.mkdir()
+    row = {"path": "src/other.c", "sha256": "0" * 64, "size": 1, "source": "x"}
+    lane = S._task_lanes().get(7, "task-7")                     # the lane the shipped config gives task 7
+    (staging / f"{lane}.jsonl").write_text(json.dumps(row) + "\n", encoding="utf-8")
+    assert run() == (0, 1, 0)                                   # src/ring.c is not staged: returned
+
+
 def test_cli_dry_run_writes_nothing(monkeypatch, tmp_path, capsys):
     fake, folder = Loci(), tmp_path / "d" / "scorecard"
     written = tmp_path / "d" / "inputs" / "rewrites"
     written.mkdir(parents=True)
-    line = json.dumps({"original": 0, "question": tables()["scorecard_nodes"][0]["title"], "path": "src/ring.c:N",
+    line = json.dumps({"original": 1, "question": "Which N fills the ring?", "path": "src/ring.c:N",
                        "acceptance": "Quote the line of N. Negative: N is not defined."})
     (written / "a.jsonl").write_text(line + "\n{\n", encoding="utf-8")
     assert _cli(monkeypatch, tmp_path, fake) == 0
@@ -1162,8 +1188,8 @@ def test_cli_dry_run_writes_nothing(monkeypatch, tmp_path, capsys):
     assert (out["warnings"], out["verdicts"]) == ([], {"rows": 0, "append": 0})
     assert out["all"]["measures"]["prove_goal_refused"] == {"bad": 9, "of": 15, "value": 0.6}
     assert out["refused"] == {"prove_goal": {"evidence_not_quoted": 9}, "report_planning_wait": {"not_a_prerequisite": 3}}
-    assert out["rewrites"] == {"rewrites": 1, "returned": 0, "not_asked": 0, "not_met": 0, "inconclusive": 0, "weak_proof": 0,
-                               "proven": 1, "originals": 1, "originals_proven": 1, "bad_lines": 1}
+    assert out["rewrites"] == {"rewrites": 1, "returned": 0, "not_asked": 1, "not_met": 0, "inconclusive": 0,
+                               "weak_proof": 0, "proven": 0, "originals": 1, "originals_proven": 0, "bad_lines": 1}
     assert out["loci"] == {"plan": {"open": 1, "supersede": 0, "resolve": 0, "reconcile": 0},
                            "measures": {"prove_goal_refused": "open"}}
     assert SECRET not in text

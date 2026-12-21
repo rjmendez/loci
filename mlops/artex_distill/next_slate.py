@@ -59,7 +59,8 @@ from .errors import ArtexDistillError
 from .extract_artex import fetch, psql_argv
 from .gate import load_gate
 from .ingest import _int, serves
-from .rewrites import LABEL, MARK, Links, Rewrite, claim_key, load as load_rewrites, problems as rewrite_problems
+from .rewrites import (LABEL, MARK, Links, Rewrite, claim_key, load as load_rewrites, load_staged,
+                       problems as rewrite_problems)
 from .rows_common import dumps
 
 SCHEMA = "artex-next-slate/v1"
@@ -295,13 +296,13 @@ def from_rewrite(g: Goal, row: Rewrite | None) -> Goal:
 
 
 def read_graph(tables: Mapping[str, list[Mapping]], pol: Policy, sources: Mapping,
-               rewrites: Iterable[Rewrite] = ()) -> Graph:
+               rewrites: Iterable[Rewrite] = (), staged: Mapping | None = None) -> Graph:
     rewrites = tuple(rewrites)
     task_of = {_int(t["exploration_id"]): t for t in tables["recall_tasks"] if t.get("exploration_id") is not None}
     lane = {_int(n["id"]): pol.lane_of.get(_int(task_of[_int(n["exploration_id"])]["id"]),
                                            f"task-{_int(task_of[_int(n['exploration_id'])]['id'])}")
             for n in tables["recall_nodes"] if _int(n["exploration_id"]) in task_of}
-    links = Links(list(rewrites), lane.get)
+    links = Links(list(rewrites), lane.get, dict(staged or {}))
     nodes = {_int(n["id"]): n for n in tables["recall_nodes"]
              if not (n["kind"] == "fact" and n["state"] == "dismissed")}
     met = {r["metadata"]["node"]: r["metadata"] for r in recall.compute(tables)      # recall's own weak_proof
@@ -316,9 +317,10 @@ def read_graph(tables: Mapping[str, list[Mapping]], pol: Policy, sources: Mappin
         if n["kind"] != "goal":
             continue
         task, m = _int(task_of[_int(n["exploration_id"])]["id"]), met.get(i, {})
-        goals[i] = from_rewrite(from_source(Goal(i, task, pol.lane_of.get(task, f"task-{task}"), _int(n["created_epoch"]), n["state"],
+        g = from_source(Goal(i, task, pol.lane_of.get(task, f"task-{task}"), _int(n["created_epoch"]), n["state"],
                         said=pol.verdicts.get(i, ""), weak=m.get("weak_proof", False), proof=tuple(m.get("proof_facts", ())),
-                        ending=recall.ending(n), **split_goal(n.get("title"))), sources), links.of(i, n.get("title")))
+                        ending=recall.ending(n), **split_goal(n.get("title"))), sources)
+        goals[i] = from_rewrite(g, links.of(i, n.get("title"), g.place))
         ids = set(goals[i].proof)
         for j, src in intents:
             if src["exploration_id"] == n["exploration_id"] and serves(_GOAL_NO.sub(r"\1", src.get("title") or ""), i):
@@ -448,7 +450,7 @@ def part_of(row: Rewrite, original: Goal, graph: Graph, pol: Policy, staged: Map
         return Part(g, "answered" if done else "asked", (done or asked)[-1].id)
     # the same question, not linked to this rewrite (older, or asked elsewhere): a person decides
     like = [o for o in graph.goals.values() if o.id not in (original.id, row.original)
-            and relation(replace(g, id=-1), o, pol)[0] == "same" and answered(o)]
+            and claim_key(o.question) == row.claim_key and answered(o)]
     return Part(g, "check", like[-1].id) if like else Part(g, "new")
 
 
@@ -680,6 +682,9 @@ def reasons_row(reasons: Iterable[tuple]) -> list[dict]:
 def rewrite_row(it: Item, reasons: list, graph: Graph, lane: Mapping, limit: int, staged: Iterable[str] | None) -> dict:
     """What a person or a Claude session needs to write narrow goals. No narrower question is suggested."""
     g = it.goal
+    returned = [p.goal for p in it.parts if p.state == "returned"]
+    # rewrites sent back are written again for the goal they came from, not for the goal it merged into
+    origins = sorted({r.origin for r in returned})
     return {"original": g.id, "artex_task": g.task, "lane": g.lane, "claim_key": claim_key(g.question),
             "attempts": it.attempts, "reason_unproven": it.cls, **side(g, QUESTION_CHARS), "not_ready": reasons_row(reasons),
             "candidate_files": candidate_files(it, graph, lane, staged),
@@ -687,7 +692,8 @@ def rewrite_row(it: Item, reasons: list, graph: Graph, lane: Mapping, limit: int
             "returned": [dict(side(p.goal, QUESTION_CHARS), original=p.goal.origin, not_ready=reasons_row(p.reasons))
                          for p in it.parts if p.state == "returned"],
             "write": {"to": "<data-dir>/inputs/rewrites/<name>.jsonl, one line per narrow goal",
-                      "line": {"original": g.id, "question": "", "path": "", "acceptance": ""},
+                      "line": {"original": origins[0] if len(origins) == 1 else g.id, "question": "", "path": "",
+                               "acceptance": ""},
                       "rules": "one question about one staged file; path is file:symbol or file:address and comes from a "
                                "recorded fact; acceptance says which output answers it and which result is a clear negative"}}
 
@@ -721,8 +727,12 @@ def render(items: list[Item], pairs: list[dict], graph: Graph, pol: Policy, stag
             q, ck = clean(g.question, QUESTION_CHARS), claim_key(g.question)
             anchor, acc = clean(g.anchor, ANCHOR_CHARS), clean(g.acceptance, ACCEPTANCE_CHARS)
             # judged on exactly what is rendered: the anchor, not the place the goal mentions, and after any cut
-            reasons = readiness.assess(q, anchor, acc, staged.get(lane))
-            cut = [w for w, v in (("question", q), ("Path", anchor), ("acceptance", acc)) if v.endswith(" [cut]")]
+            place = clean(g.place, ANCHOR_CHARS)
+            reasons = readiness.assess(q, anchor or place, acc, staged.get(lane))
+            if not anchor and not {c for c, _ in reasons} & {"no_staged_file", "no_symbol"}:
+                reasons.insert(0, ("no_staged_file", "the slate line would have an empty Path: write Path: file:symbol"))
+            cut = [w for w, v, full in (("question", q, g.question), ("Path", anchor, g.anchor),
+                                        ("acceptance", acc, g.acceptance)) if v != clean(full, 10 ** 6)]
             if cut:
                 reasons.append(("too_long", f"cut to fit: {', '.join(cut)}; shorten it"))
             lookup = readiness.plain_lookup(g.question, g.place, g.acceptance)
@@ -810,7 +820,7 @@ def render(items: list[Item], pairs: list[dict], graph: Graph, pol: Policy, stag
                                         "needs_acceptance", "known_facts", "goals_with_known_facts")},
         "not_ready_by_reason": dict(sorted(why.items())),
         "rewrites": {"read": len(graph.rewrites), **{s: sum(p.state == s for it in items for p in it.parts)
-                                                     for s in ("new", "returned", "asked", "answered")},
+                                                     for s in ("new", "check", "returned", "asked", "answered")},
                      "waiting": len(graph.rewrites) - sum(len(it.parts) for it in items)},
         "verdicts_without_effect": no_effect(items, pol), "anchors": ANCHOR_NOTE,
         "uncertain_pairs": len(pairs), "redactions": dict(sorted(redacted.items()))}
@@ -879,13 +889,13 @@ def run(a, runner) -> dict:
     sources = source_index(paths, pol)
     psql = psql_argv(a.distro, a.container)
     tables = {t: fetch(runner, psql, a.timeout, t)[0] for t in recall.TABLES}
-    staged = {}
+    staged = load_staged(Path(a.data_dir) / "inputs" / "staging")     # the same input recall and the scorecard read
     for lane, _, file in (x.partition("=") for x in a.stage_manifest):
         if lane not in pol.lanes or not file:
             raise ArtexDistillError(f"--stage-manifest {lane}: give a lane of the config, then = and the manifest")
         staged[lane] = frozenset(staging.load(Path(file)))
     rewrites, bad = load_rewrites(a.rewrites or Path(a.data_dir) / "inputs" / "rewrites")
-    graph = read_graph(tables, pol, sources, rewrites)
+    graph = read_graph(tables, pol, sources, rewrites, staged)
     files, body = render(*decide(graph, pol, staged), graph, pol, staged)
     body["rewrites"]["bad_lines"] = bad
     body.update(config_sha256=pol.sha256,

@@ -134,14 +134,21 @@ Proving mutations (each run on its own, each turned the test above it red, each 
   test_plain_lookups_are_marked_and_still_proposed
       plain-lookup mark dropped.
   test_cli_reads_rewrites_and_the_staging_manifest
-      --stage-manifest not read.
+      --stage-manifest not read; <data-dir>/inputs/staging not read.
   test_rewrites_lift_the_repeat_cap_but_not_a_blocker
-      a merged rewrite takes the id of the goal it merged into; returned rewrites lose their original.
+      a merged rewrite takes the id of the goal it merged into; returned rewrites lose their original; the
+      returned template names the merged goal.
   test_a_proof_elsewhere_never_closes_a_rewrite
-      any goal with the same question counts as asked; links blind to lanes; an unlinked match not sent to a
-      person.
+      an unlinked match found by relation() only; "check" not counted.
+  test_a_proof_where_the_rewrite_asks_closes_it
+      any goal with the same question counts as asked; links blind to lanes.
+  test_a_claim_marker_in_the_prose_links_nothing / test_an_authored_anchor_elsewhere_keeps_the_goal_unlinked
+      authored anchor not given to Links.
+  test_a_literal_cut_mark_is_no_cut
+      a text ending in " [cut]" counted as cut.
   test_only_what_is_rendered_is_judged_ready
-      judged on the goal's own place and uncut text; no too_long; no no_question.
+      judged on the goal's own place and uncut text; no too_long; no no_question; Path: without a symbol judged
+      as no file; an empty rendered Path: allowed.
   test_the_self_check_refuses_a_malformed_goal
       malformed goals accepted.
   test_stdout_names_only_the_known_redactions
@@ -945,7 +952,7 @@ def test_rewrites_replace_the_original_for_good(tmp_path):
     assert [(g["artex_goal"], g["rewrite_of"], g["ready"], g["anchor_from"]) for g in rows(files, "goals.jsonl")] == [
         (10, 10, True, "rewrite")] * 2
     assert "not_ready_repo.txt" not in files and rows(files, "rewrite.jsonl") == []
-    assert agg["rewrites"] == {"read": 2, "new": 2, "returned": 0, "asked": 0, "answered": 0, "waiting": 0}
+    assert agg["rewrites"] == {"read": 2, "new": 2, "check": 0, "returned": 0, "asked": 0, "answered": 0, "waiting": 0}
 
     # asked in ARTEX: one proven, one open. The broad goal stays away; the open one is a candidate of its own.
     ax.proven(20, 2, f"G1: [ck:{parts[0].claim_key}] Who sets the lamp?").goal(21, 2, "G2: Who feeds the lamp?")
@@ -1004,34 +1011,66 @@ def test_rewrites_lift_the_repeat_cap_but_not_a_blocker(tmp_path):
     assert [(g["artex_goal"], g["rewrite_of"]) for g in rows(files, "goals.jsonl")] == [(20, 10)]
     returned = rows(with_rewrites(ax, policy(tmp_path), rewrite(10, "Who sets the lamp?", path=""))[1],
                     "rewrite.jsonl")
-    assert [(r["original"], [x["original"] for x in r["returned"]]) for r in returned] == [(20, [10])]
+    assert [(r["original"], [x["original"] for x in r["returned"]], r["write"]["line"]["original"])
+            for r in returned] == [(20, [10], 10)]          # written again for goal 10, not the goal it merged into
     ax.fact(50, 20, "blocked", "connection refused")
     got, files, agg = with_rewrites(ax, policy(tmp_path), part)
     assert (got[20].disposition, "slate_repo.txt" in files, agg["rewrites"]["waiting"]) == ("held", False, 1)
 
 
-def test_a_proof_elsewhere_never_closes_a_rewrite(tmp_path):
+@pytest.mark.parametrize("task, title", [
+    (4, "Who sets the lamp? Path: other.c:foo."),                              # another lane, another place
+    (4, "Who sets the lamp? Path: road.c:lamp."),                              # another lane
+    (2, "Who sets the lamp? Path: other.c:foo."),                              # another place
+    (2, "Who sets the lamp? Source: road.c:lamp. Path: other.c:foo."),         # two places
+    (2, "Who sets the lamp? Path: road.c:lamp. Source: other.c:foo."),
+])
+def test_a_proof_elsewhere_never_closes_a_rewrite(tmp_path, task, title):
+    """A same-question proof that is not linked goes to a person (CHECK FIRST); the original stays open."""
     part = rewrite(10, "Who sets the lamp?")
-    # the same words, proven in another lane at another place: no link, the rewrite is still asked
-    ax = Artex().goal(10, 1, BROAD).proven(40, 4, "Who sets the lamp? Path: other.c:foo.")
-    got, files, _ = with_rewrites(ax, policy(tmp_path), part)
-    assert (got[10].disposition, [(p.state, p.by) for p in got[10].parts]) == ("split", [("new", None)])
-    assert len(goal_lines(files)) == 1
-    # the same words and place, proven in another lane: no link either
-    ax = Artex().goal(10, 1, BROAD).proven(40, 4, "Who sets the lamp? Path: road.c:lamp.")
-    got, files, _ = with_rewrites(ax, policy(tmp_path), part)
-    assert (got[10].disposition, [p.state for p in got[10].parts]) == ("split", ["new"])
-    # the same words, proven before the rewrite was written: a person checks it first, the original stays open
-    ax = Artex().proven(8, 2, "Who sets the lamp? Path: road.c:lamp. Acceptance: Quote the line. Negative: no line "
-                              "sets it.").goal(10, 1, BROAD)
-    got, files, _ = with_rewrites(ax, policy(tmp_path), part)
-    assert (got[10].disposition, [(p.state, p.by) for p in got[10].parts]) == ("split", [("check", 8)])
+    ax = Artex().goal(10, 1, BROAD).proven(40, task, title)
+    got, files, agg = with_rewrites(ax, policy(tmp_path), part)
+    assert (got[10].disposition, [(p.state, p.by) for p in got[10].parts]) == ("split", [("check", 40)])
     text = files["slate_repo.txt"].decode("utf-8").splitlines()
-    assert "# G1 CHECK FIRST: goal 8 (task 2, proven) asks the same question and is not linked to this rewrite" in text
-    # positive twin: asked after the rewrite, in its lane, at its place: linked and credited
+    assert f"# G1 CHECK FIRST: goal 40 (task {task}, proven) asks the same question and is not linked to this " \
+           "rewrite" in text
+    assert (agg["rewrites"]["check"], agg["rewrites"]["answered"]) == (1, 0)
+
+
+def test_a_claim_marker_in_the_prose_links_nothing(tmp_path):
+    part = rewrite(10, "Who sets the lamp?")
+    ax = Artex().goal(10, 1, BROAD).proven(40, 2, f"Who drives another circuit? Acceptance: Compare [ck:{part.claim_key}]")
+    got, _, agg = with_rewrites(ax, policy(tmp_path), part)
+    assert ([(p.state, p.by) for p in got[10].parts], agg["rewrites"]["answered"]) == ([("new", None)], 0)
+    ax = Artex().goal(10, 1, BROAD).proven(40, 2, f"G1 | [ck:{part.claim_key}] Who drives another circuit?")
+    assert with_rewrites(ax, policy(tmp_path), part)[0][10].disposition == "answered"   # where a slate puts it
+
+
+def test_an_authored_anchor_elsewhere_keeps_the_goal_unlinked(tmp_path):
+    slate = tmp_path / "old-rendered.txt"
+    slate.write_text("G1 | Who sets the lamp? | Path: other.c:foo | Acceptance: Quote it.\n", encoding="utf-8")
+    part = rewrite(10, "Who sets the lamp?")
+    ax = Artex().goal(10, 1, BROAD).proven(40, 2, "Who sets the lamp?")
+    pol = policy(tmp_path)
+    graph = S.read_graph(ax.tables(), pol, S.source_index([slate], pol), [part])
+    assert (graph.goals[40].anchor, graph.goals[40].origin) == ("other.c:foo", 0)
+    slate.write_text("G1 | Who sets the lamp? | Path: road.c:lamp | Acceptance: Quote it.\n", encoding="utf-8")
+    graph = S.read_graph(ax.tables(), pol, S.source_index([slate], pol), [part])
+    assert (graph.goals[40].anchor, graph.goals[40].origin) == ("road.c:lamp", 10)
+
+
+def test_a_proof_where_the_rewrite_asks_closes_it(tmp_path):
+    part = rewrite(10, "Who sets the lamp?")
+    # asked after the rewrite, in its lane, at its place: linked and credited
     ax = Artex().goal(10, 1, BROAD).proven(20, 2, "Who sets the lamp? Path: road.c:lamp.")
-    got, _, _ = with_rewrites(ax, policy(tmp_path), part)
-    assert (got[10].disposition, got[10].by) == ("answered", 20)
+    got, _, agg = with_rewrites(ax, policy(tmp_path), part)
+    assert (got[10].disposition, got[10].by, agg["rewrites"]["check"]) == ("answered", 20, 0)
+    # proven before the rewrite was written: a person checks it first
+    for older in ("Who sets the lamp? Path: road.c:lamp.",
+                  "Who sets the lamp? Path: road.c:lamp. Acceptance: Quote the line. Negative: no line sets it."):
+        ax = Artex().proven(8, 2, older).goal(10, 1, BROAD)
+        got, files, _ = with_rewrites(ax, policy(tmp_path), part)
+        assert (got[10].disposition, [(p.state, p.by) for p in got[10].parts]) == ("split", [("check", 8)])
 
 
 @pytest.mark.parametrize("text, codes", [
@@ -1040,6 +1079,8 @@ def test_a_proof_elsewhere_never_closes_a_rewrite(tmp_path):
     ("Who sets the lamp? Path: road.c: lamp. Acceptance: Quote the line. Negative: no line sets it.",
      ["no_staged_file"]),
     ("Path: road.c:lamp. Acceptance: Quote the line. Negative: no line sets it.", ["no_question"]),
+    ("(Quote the assignment. Negative: no assignment.) Path: road.c:lamp.", ["no_question"]),
+    ("Who sets the lamp? Path: road.c. Acceptance: Quote the line. Negative: no line sets it.", ["no_symbol"]),
     ("Who sets the lamp? Path: road.c:lamp. Acceptance: Quote the line. " + "y" * 1100 + " Negative: no line sets it.",
      ["acceptance_no_negative", "too_long"]),
 ])
@@ -1048,6 +1089,13 @@ def test_only_what_is_rendered_is_judged_ready(tmp_path, text, codes):
     assert [ln.split("] ")[1].split(" |")[0] for ln in goal_lines(files)] == ["Who sets the lamp?"]     # goal 11
     assert [x["code"] for x in rows(files, "rewrite.jsonl")[0]["not_ready"]] == codes
     assert agg["slate"]["ready"] == 1
+
+
+def test_a_literal_cut_mark_is_no_cut(tmp_path):
+    ax = Artex().goal(10, 1, "Which value is the lamp set to [cut] Path: road.c:lamp. Acceptance: Quote the "
+                             "line that sets it. Negative: no line sets it.")
+    files, agg = rendered(ax, policy(tmp_path))
+    assert (len(goal_lines(files)), agg["slate"]["ready"]) == (1, 1)
 
 
 def test_the_self_check_refuses_a_malformed_goal(tmp_path):
@@ -1132,6 +1180,12 @@ def test_cli_reads_rewrites_and_the_staging_manifest(tmp_path, monkeypatch, caps
     assert (man["slate"]["ready"], man["rewrites"]["returned"]) == (0, 1)
     assert cli.main([*args, "--stage-manifest", f"nowhere={listed}"]) == 2
     assert "--stage-manifest nowhere: give a lane of the config" in capsys.readouterr().err
+    # <data-dir>/inputs/staging/<lane>.jsonl: the manifest recall and the scorecard read too
+    (tmp_path / "d" / "inputs" / "staging").mkdir()
+    shutil.copy(listed, tmp_path / "d" / "inputs" / "staging" / "repo.jsonl")
+    assert cli.main(args) == 0
+    man = json.loads(capsys.readouterr().out)
+    assert (man["slate"]["ready"], man["rewrites"]["returned"]) == (0, 1)
 
 
 # ------------------------------------------------------------------ known facts

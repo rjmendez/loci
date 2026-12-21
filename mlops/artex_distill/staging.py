@@ -12,23 +12,32 @@ is taken from the source, never from the staged copy, and the folder is refused 
                      hard_link_outside          the file has another name outside the folder
                      hard_links_unknown         the file system does not report link counts
                      not_a_file                 a pipe, socket or device, or a listed path that is no regular file
-                     changed_during_check       a file replaced, added, removed or relinked while it was checked
+                     changed_during_check       a file replaced, added, removed, relinked or hard-linked while it
+                                                was checked
+                     snapshot_not_read_only     --snapshot: the file system kept the copy writable
                      goal_file_not_listed       a goal of the slate names a file the manifest does not
                      goal_names_no_file         a goal of the slate names no file
                      no_goals                   the slate holds no goal line at all
 
-Containment is decided by file identity (device and file number), never by path text. An accepted folder was as
-listed for the whole check, not afterwards: ARTEX must read a snapshot of it (a copy nothing else writes), or the
-check must run again where the folder is consumed.
+Containment is decided by file identity (device and file number), never by path text.
+
+Without ``--snapshot`` the check is about integrity only: it says what the folder held while it was read. It does
+not stop a writer, before or after the check, and a writer that keeps size and time can change a file unseen.
+With ``--snapshot DIR`` the check makes what ARTEX consumes: every listed file is copied to DIR from the same reads
+that are hashed, so the bytes in DIR are the bytes checked. DIR must be new; it is made read-only once accepted and
+removed when refused. Point ARTEX at DIR, never at the staged folder, and run stage-check as a user the agents are
+not, so nothing they run can write DIR.
 
 Run stage-check where ARTEX will read the folder (inside WSL for a folder there): a network view of the folder need
-not show links. stdout carries counts and hashes; the paths are in the report file. Nothing is changed or followed.
+not show links. stdout carries counts and hashes; the paths are in the report file. The staged folder is never
+changed and no link in it is followed out of it.
 """
 from __future__ import annotations
 
 import hashlib
 import json
 import os
+import shutil
 import stat
 from collections import Counter
 from pathlib import Path, PurePosixPath
@@ -67,10 +76,24 @@ def _open(path: Path, follow: bool = False) -> int:
     return os.open(path, os.O_RDONLY | getattr(os, "O_BINARY", 0) | (0 if follow else getattr(os, "O_NOFOLLOW", 0)))
 
 
-def _hash_fd(fd: int) -> str:
+def _read(fd: int) -> bytes:
+    return os.read(fd, CHUNK)
+
+
+def _hash_fd(fd: int, out: Path | None = None) -> str:
+    """sha256 of what the handle reads. With ``out``, the very bytes hashed are also written to that new file:
+    what was checked is what is copied, whatever happens to the source meanwhile."""
     h = hashlib.sha256()
-    while block := os.read(fd, CHUNK):
-        h.update(block)
+    dst = os.open(out, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0) |
+                  getattr(os, "O_NOFOLLOW", 0), 0o600) if out else None
+    try:
+        while block := _read(fd):
+            h.update(block)
+            if dst is not None:
+                os.write(dst, block)
+    finally:
+        if dst is not None:
+            os.close(dst)
     return h.hexdigest()
 
 
@@ -127,7 +150,7 @@ def build(root: Path, source: str, paths: Iterable[str] = ()) -> list[dict]:
     if not source.strip():
         raise ArtexDistillError("stage-manifest: --source must say where the files come from")
     root = _folder(root, "stage-manifest: --from")
-    wanted = sorted({PurePosixPath(p).as_posix() for p in paths}) or [f.relative_to(root).as_posix() for f in walk(root)[0]]
+    wanted = sorted({_canonical(root, p) for p in paths}) or [f.relative_to(root).as_posix() for f in walk(root)[0]]
     rows = []
     for rel in wanted:
         f = root / rel
@@ -138,6 +161,27 @@ def build(root: Path, source: str, paths: Iterable[str] = ()) -> list[dict]:
     if not rows:
         raise ArtexDistillError("stage-manifest: the source folder holds no file")
     return rows
+
+
+def _canonical(root: Path, rel: str) -> str:
+    """The name the folder lists for ``rel``: "./a", "A" on a folder that ignores case and a short 8.3 name all
+    become one row. Each part not listed as written is replaced by the listed entry that is the same file; a hard link
+    is listed under its own name, so it stays a row of its own."""
+    rel = PurePosixPath(rel).as_posix()
+    if not safe_rel(rel):
+        return rel
+    at, out = root, []
+    for part in PurePosixPath(rel).parts:
+        try:
+            names = os.listdir(at)
+            if part not in names:
+                want = os.lstat(at / part)
+                part = next((n for n in names if os.path.samestat(os.lstat(at / n), want)), part)
+        except OSError:
+            return rel                                   # not there: build says so
+        out.append(part)
+        at = at / part
+    return "/".join(out)
 
 
 def dump(rows: Iterable[dict]) -> bytes:
@@ -199,17 +243,21 @@ def _snapshot(root: Path) -> dict[str, tuple]:
 
 
 def _unchanged(a: tuple, b: tuple) -> bool:
-    return a[0] == b[0] and _same(a[1], b[1]) and (a[2] is None) == (b[2] is None) and (a[2] is None or _same(a[2], b[2]))
+    return a[0] == b[0] and _same(a[1], b[1]) and a[1].st_nlink == b[1].st_nlink and (a[2] is None) == (b[2] is None) and (a[2] is None or _same(a[2], b[2]))
 
 
-def check(folder: Path, manifest: dict[str, dict]) -> list[dict]:
+def check(folder: Path, manifest: dict[str, dict], snapshot: Path | None = None) -> list[dict]:
     """Every problem, as {"problem", "path", ...}. Empty: the folder holds exactly what the manifest lists.
 
-    Each file is opened once; its identity, size and time are compared with what the folder listing saw, and its
-    size and hash are read through that handle, so a file swapped in before the open is never read. Then the folder
-    is listed a second time: a file that was replaced, added, removed or relinked during the check is ``changed_during_check``.
-    That proves the folder was as listed for the whole check, not afterwards: ARTEX must read a snapshot (a copy made
-    after this check that nothing else writes), or this check must run again where it consumes the folder."""
+    Each listed file is opened once; its identity, size and time are compared with the folder listing, and its size
+    and hash are read through that handle, so a file swapped in before the open is never read. At the end the folder
+    is listed again: a file replaced, added, removed, relinked or given another hard link meanwhile is
+    ``changed_during_check``.
+
+    That is an integrity check of the folder, not a lock: a writer that keeps size and time can change a file after
+    it was read. ``snapshot`` closes that: the bytes hashed are written, as they are read, to new files below
+    ``snapshot`` (an empty folder this process made), so the snapshot holds exactly what was checked. ARTEX must
+    consume the snapshot, never the staged folder."""
     root = _folder(folder, "stage-check: --staged")
     root_id = _root_id(root)
     before = _snapshot(root)
@@ -250,7 +298,9 @@ def check(folder: Path, manifest: dict[str, dict]) -> list[dict]:
             elif first.st_size != row["size"]:
                 out.append({"problem": "size", "path": n, "want": row["size"], "got": first.st_size})
             else:
-                if _hash_fd(fd) != row["sha256"]:
+                if snapshot is not None:
+                    (snapshot / n).parent.mkdir(parents=True, exist_ok=True)
+                if _hash_fd(fd, snapshot / n if snapshot is not None else None) != row["sha256"]:
                     out.append({"problem": "hash", "path": n})
         finally:
             os.close(fd)
@@ -294,7 +344,9 @@ def add_parser(sub) -> None:
     c.add_argument("--manifest", required=True, type=Path)
     c.add_argument("--slate", action="append", default=[], type=Path, help="every goal's file must be in the manifest")
     c.add_argument("--goal-root", default="", help="folder of the manifest the goals' paths start from")
-    c.add_argument("--report", type=Path, help="problems as JSONL (default <manifest>.problems.jsonl)")
+    c.add_argument("--report", type=Path, help="problems as JSONL, a new file (default <manifest>.problems.N.jsonl)")
+    c.add_argument("--snapshot", type=Path, help="a new folder: the checked bytes are copied there as they are read, "
+                                                 "read-only once accepted. ARTEX consumes it, never --staged")
 
 
 def run_manifest(a) -> dict:
@@ -312,25 +364,79 @@ def run_manifest(a) -> dict:
 def run_check(a) -> tuple[dict, int]:
     """(aggregates, exit code): 0 accepted, 1 refused."""
     manifest, digest = read(a.manifest)
-    report = Path(a.report or Path(a.manifest).with_name(Path(a.manifest).name + ".problems.jsonl"))
-    _not_an_input(report, [Path(a.manifest), *map(Path, a.slate)], Path(a.staged))
-    problems, goals = check(a.staged, manifest), 0
+    staged = Path(a.staged)
+    if a.report and os.path.lexists(a.report):
+        raise ArtexDistillError("stage-check: --report must be a new file")
+    if a.report and staged.is_dir() and inside(Path(a.report).parent, _root_id(staged)):
+        raise ArtexDistillError("stage-check: --report must be outside the staging folder")
+    if a.snapshot and staged.is_dir() and inside(Path(a.snapshot).parent, _root_id(staged)):
+        raise ArtexDistillError("stage-check: --snapshot must be outside the staging folder")
+    snap = _new_folder(Path(a.snapshot)) if a.snapshot else None
+    problems, goals = check(a.staged, manifest, snap), 0
     for s in a.slate:
         n, more = check_goals(s, manifest, a.goal_root)
         goals, problems = goals + n, problems + more
     out = {"schema": "artex-stage-check/v1", "accepted": not problems, "files": len(manifest), "goals": goals,
            "manifest_sha256": digest, "problems": dict(sorted(Counter(p["problem"] for p in problems).items()))}
+    if snap is not None and not problems:
+        _read_only(snap)
+        if not _is_read_only(snap):                # a file system that ignores modes (a Windows drive under WSL)
+            problems.append({"problem": "snapshot_not_read_only", "path": "."})
+            out.update(accepted=False, problems=dict(sorted(Counter(p["problem"] for p in problems).items())))
+    if snap is not None:
+        if problems:
+            _writable(snap)
+            shutil.rmtree(snap)                    # made by this run; a refused folder leaves no snapshot
+        out["snapshot_written"] = not problems
     if problems:
-        report.write_bytes(dump(problems))
-    out["report_written"] = bool(problems)          # the path is the caller's: it stays off stdout
+        _write_new(Path(a.report) if a.report else None, Path(a.manifest), dump(problems))
+    out["report_written"] = bool(problems)          # the paths are the caller's: they stay off stdout
     return out, 1 if problems else 0
 
 
-def _not_an_input(report: Path, inputs: list[Path], staged: Path) -> None:
-    """The report must not overwrite an input or land in the folder being checked."""
-    rid = _identity(os.stat(report)) if report.exists() else None
-    for p in inputs:
-        if rid is not None and p.exists() and _identity(os.stat(p)) == rid:
-            raise ArtexDistillError("stage-check: --report would overwrite an input")
-    if staged.is_dir() and inside(report.parent if not report.exists() else report, _root_id(staged)):
-        raise ArtexDistillError("stage-check: --report must be outside the staging folder")
+def _new_folder(path: Path) -> Path:
+    try:
+        os.mkdir(path, 0o700)
+    except OSError as e:
+        raise ArtexDistillError(f"stage-check: --snapshot must be a new folder ({e.strerror})") from e
+    return Path(os.path.realpath(path))
+
+
+def _read_only(root: Path) -> None:
+    """No write right for anyone on the snapshot: files 0444, folders 0555 (on Windows: read-only files)."""
+    for d, dirs, files in os.walk(root, topdown=False):
+        for f in files:
+            os.chmod(os.path.join(d, f), 0o444)
+        os.chmod(d, 0o555)
+
+
+def _is_read_only(root: Path) -> bool:
+    for d, _, files in os.walk(root):
+        if any(os.stat(os.path.join(d, f)).st_mode & 0o222 for f in files):
+            return False
+        if os.name == "posix" and os.stat(d).st_mode & 0o222:      # Windows has no write bit on a folder
+            return False
+    return True
+
+
+def _writable(root: Path) -> None:
+    for d, _, files in os.walk(root):
+        os.chmod(d, 0o700)
+        for f in files:
+            os.chmod(os.path.join(d, f), 0o600)
+
+
+def _write_new(report: Path | None, manifest: Path, data: bytes) -> None:
+    """Create the report; never open an existing file (exclusive create), so no input can be overwritten, even if a
+    folder on its path is renamed meanwhile."""
+    names = [report] if report else [manifest.with_name(f"{manifest.name}.problems.{k}.jsonl") for k in range(1, 1000)]
+    for p in names:
+        try:
+            with open(p, "xb") as f:
+                f.write(data)
+            return
+        except FileExistsError:
+            continue
+        except OSError as e:
+            raise ArtexDistillError(f"stage-check: cannot write the report ({e.strerror})") from e
+    raise ArtexDistillError("stage-check: --report must be a new file")

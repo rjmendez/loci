@@ -13,6 +13,11 @@ Proving mutations (each run on its own, each turned the named test red, each rev
       parentheses with a question dropped; tail after the question mark not read.
   test_a_narrow_goal_is_ready (round 2)
       an evidence clause after the question read as a request; a file name ends the object of an open verb.
+  test_each_reason_is_reported_alone (round 3)
+      parenthetical requests dropped; report/list not request verbs; no_question before the "(Quote ...)" clause
+      is taken out; acceptance_no_evidence off; inconclusive outcomes off.
+  test_a_narrow_goal_is_ready (round 3)
+      "List the line." read as a request; a literal UNKNOWN or 'unknown' read as inconclusive.
   test_what_counts_as_a_clear_negative
       empty or unverified Negative: clause accepted; unverified words missing; a bare "negative" counts.
   test_a_bare_name_is_the_same_file_as_its_path
@@ -48,6 +53,9 @@ def codes(q=Q, p=P, a=A, staged=None):
     ("Analyze pad.py: which value is assigned?", P, A),                      # a file name bounds it
     (Q + " (See the loader.)", P, A),                                         # an aside asks nothing
     (Q + " Quote the line.", P, A),                                           # an evidence clause after the question
+    (Q + " List the line.", P, A),
+    (Q, P, "Quote the line. Negative: the value is UNKNOWN."),                 # a literal value under test
+    (Q, P, "Quote the line. Negative: it reads 'unknown'."),
 ])
 def test_a_narrow_goal_is_ready(q, p, a):
     assert R.assess(q, p, a) == []
@@ -67,13 +75,21 @@ def test_a_narrow_goal_is_ready(q, p, a):
     ({"q": "Which constant sets the pad; describe its users"}, "several_questions", 'a second request: "; describe"'),
     ({"q": "Report the pad (1) length (2) value"}, "several_questions", "numbered parts"),
     ({"q": Q + " (Who reads it?)"}, "several_questions", "more than one question mark"),
-    ({"q": Q + " List all callers."}, "several_questions", 'a request after the question: "List all"'),
+    ({"q": Q + " List all callers."}, "several_questions", 'a request after the question: "List"'),
+    ({"q": Q + " List callers."}, "several_questions", 'a request after the question: "List"'),
+    ({"q": Q + " Report all callers."}, "several_questions", 'a request after the question: "Report"'),
+    ({"q": Q + " (List all callers.)"}, "several_questions", 'a request after the question: "List"'),
+    ({"q": "(Quote the assignment line of PAD_LEN, or say it is not defined.) ", "a": ""}, "no_question", "the goal asks nothing but its acceptance"),
+    ({"a": "Negative: PAD_LEN is not defined."}, "acceptance_no_evidence",
+     "it names only the negative: say which output answers the question"),
+    ({"a": "Quote the line or report unverified if not reached."}, "acceptance_no_negative",
+     "it allows an inconclusive result (unverified, not reached ...): name a definite negative"),
     ({"q": Q + " Then describe its users."}, "several_questions", 'a request after the question: "describe"'),
     ({"a": A + " Compare flow/vendor/flow/pad.py."}, "several_files", "2 files: flow/pad.py, flow/vendor/flow/pad.py"),
     ({"a": "Quote the line. Negative: none."}, "acceptance_no_negative",
      "the Negative: clause names no result (none, unverified ...)"),
     ({"a": "Quote the line. Negative: unverified."}, "acceptance_no_negative",
-     "the Negative: clause names no result (none, unverified ...)"),
+     "it allows an inconclusive result (unverified, not reached ...): name a definite negative"),
     ({"a": "Quote a negative integer."}, "acceptance_no_negative",
      'say which result is a clear negative ("Negative: ...")'),
     ({"q": "What are the width, length, and ratio of the frame?"}, "several_questions", "asks for a list of things"),

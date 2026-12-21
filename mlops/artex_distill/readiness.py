@@ -4,7 +4,7 @@ A ready goal asks one question about one staged file, at a place in it (``Path: 
 ``file:address``), and its acceptance is a checkable end: which output line or location answers the question, and
 which result is a clear negative. ``assess`` returns every reason a goal falls short, as (code, why):
 
-  no_question                   there is no question at all
+  no_question                   there is no question at all (also once a "(Quote ...)" clause is taken out)
   no_staged_file                Path names no file
   no_symbol                     Path names a file and no symbol, address or section in it
   file_not_staged               the named file is not in the staging manifest (only when one is given)
@@ -12,8 +12,10 @@ which result is a clear negative. ``assess`` returns every reason a goal falls s
   several_questions             two questions, or one question that asks for several things
   no_acceptance                 no Acceptance (a "(Cite ...)" or "(Quote ...)" clause in the question counts as one)
   acceptance_restates_question  it adds no output, place or value to the question
-  acceptance_no_negative        it does not say which result is a clear negative; "Negative: none", "Negative:
-                                unverified" and the like name no result
+  acceptance_no_evidence        it names only the negative, not the output that answers the question
+  acceptance_no_negative        it does not say which result is a clear negative; "Negative: none" names no result,
+                                and "unverified", "not reached" and the like allow an inconclusive one (a literal in
+                                capitals or quotes, such as UNKNOWN, is a value and counts)
   open_ended_verb               assess, analyze, review ... of something that is not a named symbol, address or file
   mechanism_not_constraint      it orders a tool ("use systemd-run") where it means a limit ("bounded memory")
 
@@ -26,7 +28,7 @@ import re
 from typing import Collection
 
 CODES = ("no_question", "no_staged_file", "no_symbol", "file_not_staged", "several_files", "several_questions", "no_acceptance",
-         "acceptance_restates_question", "acceptance_no_negative", "open_ended_verb", "mechanism_not_constraint")
+         "acceptance_restates_question", "acceptance_no_evidence", "acceptance_no_negative", "open_ended_verb", "mechanism_not_constraint")
 
 EXT = (r"(?:cpp|cc|c|h|hpp|py|sv|vhd|v|md|qsf|sdc|sh|toml|json|jsonl|ya?ml|dtsi?|tcl|go|js|ts|txt|csv|ini|conf|cfg|rst|"
        r"ldr|bin|img|elf|tar|fsr|dnt|ko|so|rbf|gz)")
@@ -71,14 +73,19 @@ _NUMBERED_NAME = re.compile(r"\b[A-Z]{1,6}\d+[A-Za-z0-9]*\b")
 _EVIDENCE_CLAUSE = re.compile(r"(?:[.?]\s+|\()((?:quote|cite|show|produce|trace|match|list the|give the)\b[^()]*)", re.I)
 # "Negative: ..." decides by what follows it; without that label, these words state a negative result
 _NEGATIVE_LABEL = re.compile(r"\bnegative\s*:\s*(.*)$", re.I | re.S)
-_NO_RESULT = re.compile(r"^\W*(?:none|n/?a|nothing|tbd|-+)?\W*$|\b(?:unverified|not (?:reached|verified|checked)|"
-                        r"inconclusive|unknown|undetermined|cannot be (?:determined|answered))\b", re.I)
-# a request after the question mark that is no evidence clause
-_TAIL_ASK = re.compile(r"(?:^\s*|[.;:]\s+)(?:(?:then|also|and)\s+)?(describe|identify|determine|explain|enumerate|find|analy[sz]e|list all)\b", re.I)
+_NO_RESULT = re.compile(r"^\W*(?:none|n/?a|nothing|tbd|-+)?\W*$", re.I)
+# an outcome that is no answer; in capitals or quotes it is a literal value under test ("UNKNOWN") and counts
+_INCONCLUSIVE = re.compile(r"\b(?:unverified|not (?:reached|verified|checked)|inconclusive|unknown|undetermined|"
+                           r"cannot be (?:determined|answered))\b", re.I)
+_QUOTED = re.compile(r"'[^']*'|\"[^\"]*\"|`[^`]*`")
+# a request after the question mark, or in a parenthesis, that is no evidence clause ("List the line." is one)
+_TAIL_ASK = re.compile(r"(?:^\s*|[.;:(]\s*)(?:(?:then|also|and)\s+)?(?!(?:list|give) the\b)"
+                       r"(list|identify|describe|report|determine|confirm|verify|extract|enumerate|disassemble|explain|"
+                       r"find|give|analy[sz]e)\b", re.I)
 _NEGATIVE = re.compile(
     r"\bwhether [\w ]{1,40}\b(?:match|agree|differ|equal)\w*|"
     r"\b(?:otherwise|absent|absence|mismatch|missing|differs?|different|disagree\w*|unequal|"
-    r"none|nothing)\b|\bnot (?:stated|found|present|resolved|reached|identified|matched|defined|named)\b|"
+    r"none|nothing)\b|\bnot (?:stated|found|present|resolved|identified|matched|defined|named)\b|"
     r"\bno (?:such|match\w*|[\w-]+ (?:found|names?|closes?|exists?|is|are|has|with))\b|'no[tn]?\b[^']*'", re.I)
 _WORD = re.compile(r"[a-z0-9_]+")
 _FILLER = frozenset("""a an and any are as at be by do does each every for from give given has have how if in is it its of on
@@ -116,7 +123,7 @@ def _several(question: str) -> str:
     if len(_ITEMS.findall(question)) > 1:
         return "numbered parts"
     # a parenthesis is an aside, unless it asks something itself
-    plain = _PAREN.sub(lambda m: m.group(0) if "?" in m.group(0) else " ", question)
+    plain = _PAREN.sub(lambda m: m.group(0) if "?" in m.group(0) or _TAIL_ASK.match(m.group(0)) else " ", question)
     if plain.count("?") > 1:
         return "more than one question mark"
     head, _, tail = plain.partition("?")
@@ -144,8 +151,14 @@ def _restates(question: str, acceptance: str) -> bool:
     return not (places and (has_symbol(acceptance) or _negative(acceptance) == ""))
 
 
+def _inconclusive(text: str) -> bool:
+    return any(not m.group(0).isupper() for m in _INCONCLUSIVE.finditer(_QUOTED.sub(" ", text)))
+
+
 def _negative(acceptance: str) -> str:
     """'' when the acceptance names a clear negative result, else why not."""
+    if _inconclusive(acceptance):
+        return "it allows an inconclusive result (unverified, not reached ...): name a definite negative"
     label = _NEGATIVE_LABEL.search(acceptance)
     if label:
         return "the Negative: clause names no result (none, unverified ...)" if _NO_RESULT.search(label.group(1)) else ""
@@ -164,8 +177,6 @@ def _mechanism(text: str) -> str:
 def assess(question: str, place: str, acceptance: str, staged: Collection[str] | None = None) -> list[tuple[str, str]]:
     """[(code, why)] in the order of CODES; empty when the goal is ready."""
     out: dict[str, str] = {}
-    if not question.strip():
-        out["no_question"] = "the goal asks nothing"
     file = path_file(place)
     if not file:
         said = files_named(place, question, acceptance)
@@ -185,6 +196,8 @@ def assess(question: str, place: str, acceptance: str, staged: Collection[str] |
     if not acceptance.strip() and _PAREN_CLAUSE.search(question):
         acceptance = _PAREN_CLAUSE.search(question).group(1)
         asked = _PAREN_CLAUSE.sub(" ", question)
+    if not re.sub(r"[\W_]+", "", asked):
+        out["no_question"] = "the goal asks nothing" + (" but its acceptance" if asked != question else "")
     if not acceptance.strip():
         inside = _EVIDENCE_CLAUSE.search(question)
         out["no_acceptance"] = "none" + (
@@ -192,6 +205,9 @@ def assess(question: str, place: str, acceptance: str, staged: Collection[str] |
     else:
         if _restates(asked, acceptance):
             out["acceptance_restates_question"] = "it names no output, place or value the question does not"
+        label = _NEGATIVE_LABEL.search(acceptance)
+        if label and not re.sub(r"[\W_]+", "", acceptance[:label.start()]):
+            out["acceptance_no_evidence"] = "it names only the negative: say which output answers the question"
         why = _negative(acceptance)
         if why:
             out["acceptance_no_negative"] = why

@@ -6,12 +6,22 @@ Proving mutations (each run on its own, each turned the named test red, each rev
   test_a_stub_under_the_name_of_the_original_is_refused      size check off; hash check off.
   test_a_file_replaced_while_another_is_hashed_is_refused    no second listing.
   test_a_file_swapped_for_a_link_before_it_is_opened_is_refused
-                                                             handle identity not compared with the listing.
+                                                             (covered with the ordinary-file swap below)
   test_containment_is_decided_by_identity_not_path_text      path-text containment (Windows).
   test_the_manifest_is_read_once_and_its_hash_is_of_what_was_parsed
                                                              manifest hashed from disk again.
   test_the_report_never_overwrites_an_input                  input check off; staged-folder check off.
-  test_a_path_named_twice_is_listed_once                     --path not canonical before dedup.
+  test_a_path_named_twice_is_listed_once                     --path not canonical before dedup; listed name not
+                                                             looked up (case, 8.3).
+  test_a_file_swapped_before_it_is_opened_is_never_hashed    handle identity not compared with the listing.
+  test_a_hard_link_added_during_the_check_is_refused         link count not compared in the second listing.
+  test_the_snapshot_holds_the_bytes_that_were_checked        hashed bytes not written to the snapshot.
+  test_a_file_written_while_it_is_read_leaves_no_snapshot    refused snapshot kept.
+  test_the_snapshot_is_a_new_read_only_folder                not made read-only; an existing folder reused; inside
+                                                             the staged folder allowed.
+  test_a_snapshot_that_stays_writable_is_refused             mode check after chmod off.
+  test_the_report_is_always_a_new_file                       report opened with truncation; existing --report not
+                                                             refused up front.
   test_missing_and_unlisted_files_are_refused                unlisted off; missing off; a folder taken as the file.
   test_a_hard_link_to_a_file_outside_is_refused              st_nlink compared with 1 only inside; check off.
   test_hard_links_inside_the_folder_are_fine                 every st_nlink > 1 refused.
@@ -187,8 +197,10 @@ def test_cli_writes_a_manifest_and_refuses_a_wrong_folder(staged, tmp_path, caps
     assert (json.loads(text)["accepted"], json.loads(text)["problems"], json.loads(text)["report_written"]) == (
         False, {"size": 1}, True)
     assert "app.img" not in text and "problems.jsonl" not in text                       # counts only
-    assert json.loads((tmp_path / "m.jsonl.problems.jsonl").read_text(encoding="utf-8")) == {
+    assert json.loads((tmp_path / "m.jsonl.problems.1.jsonl").read_text(encoding="utf-8")) == {
         "problem": "size", "path": "fw/app.img", "want": 32000, "got": 4}
+    assert cli.main(look) == 1                                   # a second report is a new file too
+    assert json.loads((tmp_path / "m.jsonl.problems.2.jsonl").read_text(encoding="utf-8"))["problem"] == "size"
 
 
 def test_a_file_replaced_while_another_is_hashed_is_refused(staged, monkeypatch):
@@ -196,15 +208,16 @@ def test_a_file_replaced_while_another_is_hashed_is_refused(staged, monkeypatch)
     _, stage, rows = staged
     real = S._hash_fd
 
-    def swap_then_hash(fd):
+    def swap_then_hash(fd, out=None):
         if not swapped:
             (stage / "new.img").write_bytes(b"0RIGINAL" + b"ORIGINAL" * 3999)
             os.replace(stage / "new.img", stage / "fw" / "app.img")
             swapped.append(1)
-        return real(fd)
+        return real(fd, out)
     swapped = []
     assert S.check(stage, rows) == []                           # nothing swapped: accepted
-    monkeypatch.setattr(S, "_hash_fd", lambda fd: swap_then_hash(fd) if os.fstat(fd).st_size == 3 else real(fd))
+    monkeypatch.setattr(S, "_hash_fd", lambda fd, out=None: swap_then_hash(fd) if os.fstat(fd).st_size == 3
+                        else real(fd, out))
     assert S.check(stage, rows) == [{"problem": "changed_during_check", "path": "fw/app.img"}]
 
 
@@ -219,7 +232,8 @@ def test_a_file_swapped_for_a_link_before_it_is_opened_is_refused(staged, tmp_pa
         return real(path, follow)
     hashed, real_hash = [], S._hash_fd
     monkeypatch.setattr(S, "_open", swap_then_open)
-    monkeypatch.setattr(S, "_hash_fd", lambda fd: hashed.append(S._identity(os.fstat(fd))) or real_hash(fd))
+    monkeypatch.setattr(S, "_hash_fd", lambda fd, out=None: hashed.append(S._identity(os.fstat(fd))) or
+                        real_hash(fd, out))
     assert S.check(stage, rows) == [{"problem": "changed_during_check", "path": "notes.md"}]
     # what the link leads to is never read; the file inside is
     assert hashed == [S._identity(os.stat(stage / "fw" / "app.img"))]
@@ -242,9 +256,9 @@ def test_the_manifest_is_read_once_and_its_hash_is_of_what_was_parsed(staged, tm
     m.write_bytes(S.dump(rows.values()))
     first, real = m.read_bytes(), S.check
 
-    def check_then_replace(folder, manifest):
+    def check_then_replace(folder, manifest, snapshot=None):
         m.write_bytes(S.dump([dict(r, size=1) for r in rows.values()]))
-        return real(folder, manifest)
+        return real(folder, manifest, snapshot)
     monkeypatch.setattr(S, "check", check_then_replace)
     assert cli.main(["stage-check", "--staged", str(stage), "--manifest", str(m)]) == 0
     assert json.loads(capsys.readouterr().out)["manifest_sha256"] == sha(first)
@@ -266,4 +280,151 @@ def test_the_report_never_overwrites_an_input(staged, tmp_path, capsys, where):
 
 
 def test_a_path_named_twice_is_listed_once(staged):
-    assert [r["path"] for r in S.build(staged[0], "x", ["notes.md", "./notes.md"])] == ["notes.md"]
+    src = staged[0]
+    names = ["notes.md", "./notes.md"] + (["NOTES.MD"] if (src / "NOTES.MD").exists() else [])   # folds case: Windows
+    assert [r["path"] for r in S.build(src, "x", names)] == ["notes.md"]
+    assert [r["path"] for r in S.build(src, "x", ["fw/app.img", "notes.md"])] == ["fw/app.img", "notes.md"]
+
+
+def test_a_file_swapped_before_it_is_opened_is_never_hashed(staged, monkeypatch):
+    """An ordinary file of another identity takes the name between the listing and the open."""
+    _, stage, rows = staged
+    real_open, real_hash, hashed = S._open, S._hash_fd, []
+
+    def swap_then_open(path, follow=False):
+        if Path(path).name == "notes.md":
+            (stage / "other").write_bytes(b"hi\n")
+            os.replace(stage / "other", stage / "notes.md")
+        return real_open(path, follow)
+    monkeypatch.setattr(S, "_hash_fd", lambda fd, out=None: hashed.append(S._identity(os.fstat(fd))) or
+                        real_hash(fd, out))
+    assert S.check(stage, rows) == [] and len(hashed) == 2                    # positive twin: both hashed
+    hashed.clear()
+    monkeypatch.setattr(S, "_open", swap_then_open)
+    assert S.check(stage, rows) == [{"problem": "changed_during_check", "path": "notes.md"}]
+    assert hashed == [S._identity(os.stat(stage / "fw" / "app.img"))]          # the substitute never was
+
+
+def test_a_hard_link_added_during_the_check_is_refused(staged, monkeypatch):
+    src, stage, rows = staged
+    real = S._hash_fd
+
+    def link_then_hash(fd, out=None):
+        if not os.path.exists(src / "extra"):
+            os.link(stage / "notes.md", src / "extra")
+        return real(fd, out)
+    monkeypatch.setattr(S, "_hash_fd", link_then_hash)
+    assert S.check(stage, rows) == [{"problem": "changed_during_check", "path": "notes.md"}]
+
+
+def _rewrite_in_place(path, data):
+    """Same length, and the old time put back: nothing the folder listing shows changes."""
+    st = os.stat(path)
+    with open(path, "r+b") as f:
+        f.write(data)
+    os.utime(path, ns=(st.st_atime_ns, st.st_mtime_ns))
+
+
+def check_with_snapshot(stage, tmp_path, rows, *more):
+    m = tmp_path / "m.jsonl"
+    m.write_bytes(S.dump(rows.values()))
+    return cli.main(["stage-check", "--staged", str(stage), "--manifest", str(m), *more])
+
+
+def test_the_snapshot_holds_the_bytes_that_were_checked(staged, tmp_path, monkeypatch, capsys):
+    """fw/app.img is rewritten in place once the check has read the folder, keeping size and time. ARTEX gets the
+    snapshot, which holds what was checked."""
+    _, stage, rows = staged
+    real, calls = S._snapshot, []
+
+    def list_then_rewrite(root):
+        got = real(root)
+        calls.append(1)
+        if len(calls) == 2:                       # the final listing is done: the check is over
+            _rewrite_in_place(stage / "fw" / "app.img", b"EVIL")
+        return got
+    monkeypatch.setattr(S, "_snapshot", list_then_rewrite)
+    snap = tmp_path / "snap"
+    assert check_with_snapshot(stage, tmp_path, rows, "--snapshot", str(snap)) == 0
+    out = json.loads(capsys.readouterr().out)
+    assert (out["accepted"], out["snapshot_written"]) == (True, True)
+    assert (stage / "fw" / "app.img").read_bytes()[:4] == b"EVIL"
+    assert {n: sha((snap / n).read_bytes()) for n in rows} == {n: r["sha256"] for n, r in rows.items()}
+    assert sorted(p.relative_to(snap).as_posix() for p in snap.rglob("*") if p.is_file()) == sorted(rows)
+    for d, _, fs in os.walk(snap):                             # let pytest clean up
+        os.chmod(d, 0o755)
+        for f in fs:
+            os.chmod(os.path.join(d, f), 0o644)
+
+
+def test_a_file_written_while_it_is_read_leaves_no_snapshot(staged, tmp_path, monkeypatch, capsys):
+    _, stage, rows = staged
+    rows = dict(rows)
+    big = b"A" * (S.CHUNK + 10)
+    (stage / "fw" / "app.img").write_bytes(big)
+    rows["fw/app.img"] = dict(rows["fw/app.img"], size=len(big), sha256=sha(big))
+    real, reads = S._read, []
+
+    def write_between_reads(fd):
+        if reads:
+            _rewrite_in_place(stage / "fw" / "app.img", b"B" * (S.CHUNK + 10))
+        reads.append(1)
+        return real(fd)
+    assert check_with_snapshot(stage, tmp_path, rows, "--snapshot", str(tmp_path / "ok")) == 0   # positive twin
+    capsys.readouterr()
+    monkeypatch.setattr(S, "_read", write_between_reads)
+    assert check_with_snapshot(stage, tmp_path, rows, "--snapshot", str(tmp_path / "snap")) == 1
+    assert (json.loads(capsys.readouterr().out)["snapshot_written"], (tmp_path / "snap").exists()) == (False, False)
+
+
+def test_the_snapshot_is_a_new_read_only_folder(staged, tmp_path, capsys):
+    _, stage, rows = staged
+    taken = tmp_path / "taken"
+    taken.mkdir()
+    (taken / "keep").write_bytes(b"k")
+    assert check_with_snapshot(stage, tmp_path, rows, "--snapshot", str(taken)) == 2
+    assert capsys.readouterr().err.startswith("artex_distill: stage-check: --snapshot must be a new folder")
+    assert [p.name for p in taken.iterdir()] == ["keep"]
+    assert check_with_snapshot(stage, tmp_path, rows, "--snapshot", str(stage / "snap")) == 2
+    assert "--snapshot must be outside the staging folder" in capsys.readouterr().err
+    snap = tmp_path / "snap"
+    assert check_with_snapshot(stage, tmp_path, rows, "--snapshot", str(snap)) == 0
+    files = [p for p in snap.rglob("*") if p.is_file()]
+    assert len(files) == 2 and all(p.stat().st_mode & 0o222 == 0 for p in files)       # nobody may write a file
+    if getattr(os, "geteuid", lambda: 1)() != 0:              # root writes anyway
+        with pytest.raises(PermissionError):
+            open(files[0], "r+b")
+    if os.name == "posix":                                     # Windows has no write bit on a folder
+        assert all(d.stat().st_mode & 0o222 == 0 for d in [snap, *(p for p in snap.rglob("*") if p.is_dir())])
+    assert S._is_read_only(snap) is True
+    for d, _, fs in os.walk(snap):                             # let pytest clean up
+        os.chmod(d, 0o755)
+        for f in fs:
+            os.chmod(os.path.join(d, f), 0o644)
+
+
+def test_a_snapshot_that_stays_writable_is_refused(staged, tmp_path, monkeypatch, capsys):
+    """A file system that ignores modes (a Windows drive seen from WSL) cannot protect the snapshot."""
+    _, stage, rows = staged
+    monkeypatch.setattr(S, "_read_only", lambda root: None)                  # what such a file system does
+    assert check_with_snapshot(stage, tmp_path, rows, "--snapshot", str(tmp_path / "snap")) == 1
+    out = json.loads(capsys.readouterr().out)
+    assert (out["accepted"], out["problems"], out["snapshot_written"]) == (False, {"snapshot_not_read_only": 1}, False)
+    assert not (tmp_path / "snap").exists()
+
+
+def test_the_report_is_always_a_new_file(staged, tmp_path, capsys):
+    _, stage, rows = staged
+    m = tmp_path / "m.jsonl"
+    m.write_bytes(S.dump(rows.values()))
+    other = tmp_path / "other.jsonl"
+    other.write_bytes(b"keep")
+    args = ["stage-check", "--staged", str(stage), "--manifest", str(m), "--report"]
+    assert cli.main([*args, str(other)]) == 2                    # refused before the check, even for a good folder
+    assert cli.main([*args, str(tmp_path / "new.jsonl")]) == 0   # positive twin
+    (stage / "notes.md").write_bytes(b"no\n")
+    assert cli.main([*args, str(other)]) == 2
+    assert other.read_bytes() == b"keep"
+    with pytest.raises(ArtexDistillError, match="--report must be a new file"):
+        S._write_new(other, m, b"x")                           # exclusive create, even if the name appears late
+    assert other.read_bytes() == b"keep"
