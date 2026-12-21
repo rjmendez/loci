@@ -1,0 +1,17 @@
+# Slate registry -> the ARTEX template task that ran it, for `python -m mlops.artex_distill ingest`.
+# The exploration id is resolved through the ARTEX tasks extract (tasks.id -> exploration_id); an
+# unknown task id is a config error. tree defaults to <data-dir>/inputs/trees/<task_id> (the staged
+# repo the task read, copied once by the operator; see mlops/artex_distill/ingest.py).
+# Must agree with slate_task_map.toml (tests/test_ingest.py checks it).
+schema = "artex-distill/ingest-map/v1"
+
+[[slate]]
+registry = "T-FW-D"
+task_id = 15
+kind = "text"
+
+# T-FW-E stays off until its template task exists in ARTEX.
+# [[slate]]
+# registry = "T-FW-E"
+# task_id = <template task id>
+# kind = "image"
