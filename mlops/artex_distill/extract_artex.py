@@ -22,6 +22,9 @@ from .errors import ArtexDistillError
 SQL_DIR = Path(__file__).resolve().parent / "sql"
 TABLES = ("meta", "tasks", "activity", "llm_usage", "exploration_nodes", "exploration_edges",
           "intercept_pending", "intercept_rules", "target_pins", "provider_text")
+# Extracts of the router dataset (``router/sql``). Kept apart so the export's TABLES are unchanged.
+ROUTER_SQL_DIR = Path(__file__).resolve().parent / "router" / "sql"
+ROUTER_TABLES = ("llm_usage_router", "llm_context")
 FORBIDDEN_SQL = ("select *", "api_key", "custom_headers", "extra_body", "request_body", "response_body",
                  "raw_request", "raw_response", "tool_input", "password")
 
@@ -54,7 +57,8 @@ def subprocess_runner(argv: Sequence[str], stdin: bytes, timeout_s: float) -> Ru
 
 
 def load_sql(table: str) -> bytes:
-    text = (SQL_DIR / f"{table}.sql").read_text(encoding="utf-8")
+    base = ROUTER_SQL_DIR if table in ROUTER_TABLES else SQL_DIR
+    text = (base / f"{table}.sql").read_text(encoding="utf-8")
     low = " ".join(line.split("--", 1)[0] for line in text.lower().splitlines())
     bad = [w for w in FORBIDDEN_SQL if w in low]
     if bad or not text.startswith(f"-- extract: {table}\n"):
@@ -62,11 +66,15 @@ def load_sql(table: str) -> bytes:
     return text.encode("utf-8")
 
 
-def fetch(runner: Runner, argv: Sequence[str], timeout_s: float, table: str) -> tuple[list[dict], bytes]:
-    """Run one extract in memory: (rows, normalized JSONL bytes). Writes nothing.
+def _fetch_counted(runner: Runner, argv: Sequence[str], timeout_s: float, table: str,
+                   tolerate_bad: bool) -> tuple[list[dict], bytes, int]:
+    """Run one extract in memory: (rows, normalized JSONL bytes, non-object lines left out). Writes nothing.
 
-    Raises on a non-zero exit, or on a line that is not a JSON object. The error names the table and
-    the exit code only -- psql's stderr can quote values, so it is never included.
+    Raises on a non-zero exit, or on a line that is not a JSON object (fail-loud: a dropped row would
+    change the candidate set). The one decision otherwise: with ``tolerate_bad`` (enrichment-only tables,
+    where a missing row just leaves a join at ``none``) non-object lines are left out and counted.
+    The error names the table and the exit code only -- psql's stderr can quote values, so it is never
+    included.
     """
     res = runner(list(argv), load_sql(table), timeout_s)
     if res.returncode != 0:
@@ -74,29 +82,45 @@ def fetch(runner: Runner, argv: Sequence[str], timeout_s: float, table: str) -> 
                                 f"({len(res.stderr)} bytes on stderr, not shown)")
     body = res.stdout.replace(b"\r\n", b"\n")
     lines = [ln for ln in body.split(b"\n") if ln.strip()]
-    rows = []
+    rows, good, bad = [], [], 0
     for n, ln in enumerate(lines, start=1):
         try:
             obj = json.loads(ln)
         except ValueError:
             obj = None
-        if not isinstance(obj, dict):
+        if isinstance(obj, dict):
+            rows.append(obj)
+            good.append(ln)
+        elif tolerate_bad:
+            bad += 1
+        else:
             raise ArtexDistillError(f"extract {table}: line {n} is not a JSON object")
-        rows.append(obj)
-    return rows, b"".join(ln + b"\n" for ln in lines)
+    return rows, b"".join(ln + b"\n" for ln in good), bad
+
+
+def fetch(runner: Runner, argv: Sequence[str], timeout_s: float, table: str) -> tuple[list[dict], bytes]:
+    """Strict in-memory extract of one table: (rows, normalized JSONL bytes). Writes nothing."""
+    rows, data, _ = _fetch_counted(runner, argv, timeout_s, table, False)
+    return rows, data
 
 
 def extract(raw_dir: Path, runner: Runner, argv: Sequence[str] | None = None,
-            timeout_s: float = 120.0, tables: Sequence[str] = TABLES) -> dict[str, dict]:
-    """Run every extract; write ``raw/artex_<table>.jsonl``. Returns {table: {rows, extract_sha256}}."""
+            timeout_s: float = 120.0, tables: Sequence[str] = TABLES,
+            tolerate_bad: Sequence[str] = ()) -> dict[str, dict]:
+    """Run every extract; write ``raw/artex_<table>.jsonl``. Returns {table: {rows, extract_sha256}}.
+
+    A table named in ``tolerate_bad`` also reports ``bad_json`` (the key is present only for those tables).
+    """
     raw_dir = Path(raw_dir)
     raw_dir.mkdir(parents=True, exist_ok=True)
     argv = list(argv or psql_argv())
     out: dict[str, dict] = {}
     for table in tables:
-        rows, data = fetch(runner, argv, timeout_s, table)
+        rows, data, bad = _fetch_counted(runner, argv, timeout_s, table, table in tolerate_bad)
         (raw_dir / f"artex_{table}.jsonl").write_bytes(data)
         out[table] = {"rows": len(rows), "extract_sha256": hashlib.sha256(data).hexdigest()}
+        if table in tolerate_bad:
+            out[table]["bad_json"] = bad
     return out
 
 
