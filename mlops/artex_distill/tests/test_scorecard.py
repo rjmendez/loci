@@ -655,6 +655,18 @@ def test_history_takes_newer_counts_and_keeps_the_newest():
     assert S.merge([new], gone, [old]) == ([new], [new])                       # it ran on, then was archived
 
 
+def test_history_with_counts_outlives_a_failed_task_without_activity():
+    live = [{"id": 7, "created_epoch": 90, "removed": False}]
+    old = row(7, finished=50, tasks_dead=(1, 1), tool_errors=(1, 9))
+    for finished in (50, 60):                                   # closed with its last activity, or later
+        gone = dict(row(7, finished=finished, tasks_dead=(1, 1)), status="failed")
+        assert S.merge([gone], live, [old]) == ([old], [])
+        some = dict(row(7, finished=finished, tasks_dead=(1, 1), llm_failed=(4, 4)), status="failed")
+        assert S.merge([some], live, [old]) == ([some], [some])
+    first, later = (dict(row(7, finished=at, tasks_dead=(1, 1)), status="failed") for at in (50, 60))
+    assert S.merge([later], live, [first]) == ([later], [later])              # neither has counts: the database wins
+
+
 def test_tasks_are_pooled_in_the_order_they_finished():
     a, b, c = row(1, finished=30), row(2, finished=10), row(3, finished=20)
     live = [{"id": i, "created_epoch": 90, "removed": False} for i in (1, 3)]
@@ -747,6 +759,12 @@ def test_tokens_with_no_goal_proven_open_a_finding():
     assert value((250, 0), (251, 2)) == 250.5
 
 
+def test_the_cost_finding_stays_open_while_no_goal_is_proven():
+    fake, rows = Loci(), [row(i, tokens_per_proven_goal=(900, 0)) for i in range(1, 8)]
+    assert sync(fake, rows[:3])[1] == {"tokens_per_proven_goal": "open"}
+    assert sync(fake, rows) == (NOTHING, {"tokens_per_proven_goal": "keep"})   # no goal is not "no use"
+
+
 def test_an_outage_does_not_move_the_other_measures():
     rows = repeat_rows(6, 6, 6)
     rows[2]["m"]["llm_failed"] = [30, 100]
@@ -836,6 +854,22 @@ def test_tasks_that_met_no_goal_do_not_close_the_weak_proof_finding():
     closed = {"tasks_dead", "tool_errors", "tool_errors.Read"}
     assert state == {n: "resolve" if n in closed else "keep" for n in names}
     assert got == dict(NOTHING, resolve=3)
+
+
+@pytest.mark.parametrize("tasks, closed", [
+    ("bgbbgb DDgDDDD bb", []), ("bgbbgb DgDDgDD bb", []), ("bgbbgb ggggggg", [11])])
+def test_a_task_without_samples_takes_no_place_in_a_window(tasks, closed):
+    """b: half of its goals unmet, g: all met, D: dead. The shipped config, one pass after every task."""
+    cfg, fake, rows, got = S.load_config(CONFIG_DIR / "scorecard.toml"), Loci(), [], []
+    kinds = {"b": {"goals_not_met": (5, 10)}, "g": {"goals_not_met": (0, 10)}, "D": {"tasks_dead": (1, 1)}}
+    for i, c in enumerate(tasks.replace(" ", ""), start=1):
+        rows.append(row(i, **{"tasks_dead": (0, 1), **kinds[c]}))
+        if sync(fake, rows, cfg)[1].get("goals_not_met") == "resolve":
+            got.append(i)
+    assert got == closed
+    assert [s["metadata"]["tasks"] for s in fake.stores if s["metadata"]["measure"] == "goals_not_met"][0] == [1, 2, 3]
+    assert "goals_not_met" not in sync(fake, rows, cfg)[1] if closed else \
+        sync(fake, rows, cfg)[1]["goals_not_met"] == "keep"
 
 
 def test_a_failing_tool_in_a_dead_task_still_counts():

@@ -27,8 +27,9 @@ doing less work, and many repeats never use such a word. (b) covers intents that
 as work on one binary image. A retry of an intent that produced nothing is not a repeat.
 
 Finished task: a finished status and no activity for ``settle_seconds``. One that failed before any activity
-or LLM call counts too, at the time it was closed; it has no build when that time is missing. ARTEX can delete a task, so each
-finished one is kept in ``<data-dir>/scorecard/history.jsonl`` (counts only; the last line of a task counts,
+or LLM call counts too, at the time it was closed; it has no build when that time is missing. A panel that marks
+old, never-started tasks as failed after its start would therefore credit them to the new build.
+ARTEX can delete a task, so each finished one is kept in ``<data-dir>/scorecard/history.jsonl`` (counts only; the last line of a task counts,
 and a line is added only when its counts changed) and is read from there once the database no longer has it.
 
 Outage: a task with more than ``outage_llm_failed`` of its LLM calls failed. It is listed, and it counts only
@@ -58,8 +59,8 @@ to move, what the looks showed, and what is still over its threshold. An expecta
 no look the answer is ``not_enough_data``, and one registered after the look was filled is not credited.
 
 Loci (``--write``): at most one open finding per measure. The value is pooled over the last ``window_tasks``
-finished tasks. It opens above the threshold, is superseded only when the window holds different tasks and
-the value moved by ``material_change``, and is resolved ``fixed`` once the last ``resolve_after`` windows are
+finished tasks that hold a sample of the measure. It opens above the threshold, is superseded only when the
+window holds different tasks and the value moved by ``material_change``, and is resolved ``fixed`` once the last ``resolve_after`` windows are
 each at or under the threshold. A measure without samples stays open, with one exception: the finding of a
 single tool is closed when nobody calls that tool any more, judged only on tasks that did work (not dead, at
 least one tool result). A measure a person closed
@@ -449,6 +450,11 @@ def _key(row: Mapping) -> tuple:
     return row.get("task"), row.get("created")
 
 
+def _empty(row: Mapping) -> bool:
+    """A failed task without activity: no count at all."""
+    return row["status"] == "failed" and not any(any(p) for m, p in row["m"].items() if m != "tasks_dead")
+
+
 def merge(rows: Sequence[dict], tasks: Sequence[Mapping], history: Sequence[dict]) -> tuple[list[dict], list[dict]]:
     """(every finished task in finish order, rows to append to the history).
 
@@ -464,6 +470,8 @@ def merge(rows: Sequence[dict], tasks: Sequence[Mapping], history: Sequence[dict
             return True
         if k not in now:                                        # purged, or running again
             return live[k].get("removed") is True
+        if _empty(now[k]) and not _empty(h):                    # whatever its close time: its activity is gone
+            return True
         lost = h["finished"] - now[k]["finished"]
         return lost > 0 or (lost == 0 and live[k].get("removed") is True)
     held = {k: h for k, h in old.items() if kept(k, h)}
@@ -643,12 +651,14 @@ def loop(rows: Sequence[Mapping], cfg: Mapping, looks: Sequence[Mapping], change
 # ------------------------------------------------------------------ Loci
 
 def windows(rows: Sequence[Mapping], measure: str, cfg: Mapping, rule: Mapping) -> list[dict]:
-    """The last ``resolve_after`` windows of ``window_tasks`` finished tasks, newest last. A task that did not
-    use a tool still counts as a task if it did work. value None: not enough data. Tokens with no goal proven
-    count as one."""
+    """The last ``resolve_after`` windows of ``window_tasks`` finished tasks, newest last. A task without a sample
+    takes no place, except that one which did work without a tool counts for that tool.
+    value None: not enough data. Tokens with no goal proven count as one."""
     have = usable(rows, measure, cfg)
     if measure.startswith("tool_errors."):
         have = [r for r in have if worked(r) or samples(r, measure)[1]]
+    else:
+        have = [r for r in have if any(samples(r, measure))]
     out = []
     for end in range(max(1, len(have) - cfg["resolve_after"] + 1), len(have) + 1):
         w = have[max(0, end - cfg["window_tasks"]):end]
