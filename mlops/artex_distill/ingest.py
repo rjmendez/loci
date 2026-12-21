@@ -11,6 +11,9 @@ What a record may carry
   * ARTEX text is only matched: the goal prose against the registry question (slate_gate's
     ``normalize_claim``), the intent summary's ``serves goal #<id>``, a fact's ``path:line`` and hex
     tokens. The one ARTEX text that reaches a record is the goal-level fact summary, as ``verdict``.
+  * The join is the registry question vs the goal prose, except goals listed in ``config/goal_map.toml``
+    (hand-verified ARTEX goal node -> registry gid, for goals the decomposer rewrote): those join by gid,
+    claim that row, and never fall back to similarity. Anything unmapped and unmatched stays join_none.
   * The registry's own ``pre_close_eligible`` is ANDed in, never trusted alone: the spans, the anchor
     symbol and the commit are re-verified against the slate's tree here.
 
@@ -41,6 +44,7 @@ from .extract_loci import JsonlSource
 from .rows_common import dumps
 
 MAP_SCHEMA = "artex-distill/ingest-map/v1"
+GOAL_MAP_SCHEMA = "artex-distill/goal-map/v1"
 KEY_SCHEMA = "artex-ingest/v3"
 TABLES = ("tasks", "ingest_nodes", "activity_links")
 KINDS = ("text", "image")
@@ -94,6 +98,85 @@ def load_ingest_map(path: Path, data_dir: Path) -> tuple[list[SlateEntry], str]:
         tree = Path(s["tree"]) if s.get("tree") else Path(data_dir) / "inputs" / "trees" / str(tid)
         out.append(SlateEntry(s["registry"], tid, s["kind"], tree))
     return out, hashlib.sha256(raw).hexdigest()
+
+
+def slate_registries(slate_task_map: Path) -> frozenset[str]:
+    """Every registry slate_task_map.toml names: the universe a goal-map entry may refer to."""
+    try:
+        regs = tomllib.loads(Path(slate_task_map).read_text(encoding="utf-8")).get("registries", {})
+    except (OSError, tomllib.TOMLDecodeError) as e:
+        raise ArtexDistillError(f"slate_task_map: cannot load ({type(e).__name__})") from e
+    return frozenset(regs)
+
+
+def load_goal_map(path: Path, known_registries: set[str] | frozenset[str]) -> tuple[dict[str, dict[int, str]], str]:
+    """({registry: {ARTEX goal node id: registry gid}}, sha256 of the file).
+
+    The hand-verified join for goals whose prose ARTEX's decomposer rewrote (see ``config/goal_map.toml``).
+    Static rules only: a node mapped twice, or two nodes mapped to one gid, is an error; so is a registry
+    slate_task_map.toml does not name. Whether the nodes and gids exist is checked against the extract by
+    :func:`validate_goal_map`.
+    """
+    path = Path(path)
+    try:
+        raw = path.read_bytes()
+        data = tomllib.loads(raw.decode("utf-8"))
+    except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError) as e:
+        raise ArtexDistillError(f"goal map {path.name}: cannot load ({type(e).__name__})") from e
+    if data.get("schema") != GOAL_MAP_SCHEMA:
+        raise ArtexDistillError(f"goal map {path.name}: schema must be {GOAL_MAP_SCHEMA!r}")
+    pairs = data.get("goal", [])
+    if not isinstance(pairs, list):
+        raise ArtexDistillError(f"goal map {path.name}: [[goal]] must be an array of tables")
+    out: dict[str, dict[int, str]] = {}
+    gid_node: dict[tuple[str, str], int] = {}
+    for n, p in enumerate(pairs, start=1):
+        where = f"goal map {path.name} goal {n}"
+        if not isinstance(p, dict) or not isinstance(p.get("registry"), str) or not p["registry"]:
+            raise ArtexDistillError(f"{where}: registry (string) is required")
+        reg = p["registry"]
+        if reg not in known_registries:
+            raise ArtexDistillError(f"{where}: registry {reg!r} is not a known slate registry")
+        node = p.get("node")
+        if not isinstance(node, int) or isinstance(node, bool) or node <= 0:
+            raise ArtexDistillError(f"{where}: node must be a positive integer ARTEX goal node id")
+        gid = p.get("gid")
+        if not isinstance(gid, str) or not re.fullmatch(r"G\d+", gid):
+            raise ArtexDistillError(f"{where}: gid must look like 'G<n>'")
+        if not isinstance(p.get("why"), str) or not p["why"].strip():
+            raise ArtexDistillError(f"{where}: why (the hand-verification justification) is required")
+        if node in out.get(reg, {}):
+            raise ArtexDistillError(f"{where}: node {node} is mapped twice in {reg} "
+                                    f"({out[reg][node]} and {gid})")
+        if (reg, gid) in gid_node:
+            raise ArtexDistillError(f"{where}: gid {gid} of {reg} is mapped from two nodes "
+                                    f"({gid_node[(reg, gid)]} and {node})")
+        out.setdefault(reg, {})[node] = gid
+        gid_node[(reg, gid)] = node
+    return out, hashlib.sha256(raw).hexdigest()
+
+
+def validate_goal_map(goal_map: Mapping[str, Mapping[int, str]], explorations: Mapping[str, int],
+                      registries: Mapping[str, JsonlSource], nodes: list[Mapping]) -> None:
+    """Startup check against the extract: every mapped node is a goal of that registry's task, every gid
+    is exactly one registry row. Raises on the first registry (sorted) that fails, listing all its faults."""
+    goals = {_int(n.get("id")): n for n in nodes if n.get("kind") == "goal"}
+    for reg in sorted(goal_map):
+        if reg not in explorations:
+            continue                                   # registry not part of this run (--registry filter)
+        faults = []
+        gids = Counter(r.get("gid") for r in registries[reg].rows)
+        for node, gid in sorted(goal_map[reg].items()):
+            n = goals.get(node)
+            if n is None:
+                faults.append(f"node {node} is not a goal in the extract")
+            elif _int(n.get("exploration_id")) != explorations[reg]:
+                faults.append(f"node {node} belongs to exploration {_int(n.get('exploration_id'))}, "
+                              f"not task exploration {explorations[reg]}")
+            if gids[gid] != 1:
+                faults.append(f"gid {gid} matches {gids[gid]} registry rows (need exactly 1)")
+        if faults:
+            raise ArtexDistillError(f"goal map {reg}: " + "; ".join(faults))
 
 
 def map_mismatches(slate_task_map: Path, entries: list[SlateEntry]) -> list[str]:
@@ -255,10 +338,29 @@ def _candidates(text: str, rows: list[Mapping], gnorm) -> tuple[list[int], str]:
     return [i for i, r in enumerate(rows) if prose_ok(r)], "prose"
 
 
-def join_goals(goals: list[Mapping], rows: list[Mapping]) -> dict[int, tuple[int | None, str, str]]:
-    """{goal id: (row index | None, join, via)} with bidirectional uniqueness over met-or-open goals."""
+def join_goals(goals: list[Mapping], rows: list[Mapping],
+               mapped: Mapping[int, str] | None = None) -> dict[int, tuple[int | None, str, str]]:
+    """{goal id: (row index | None, join, via)} with bidirectional uniqueness over met-or-open goals.
+
+    ``mapped`` ({goal node id: gid}, already validated) is the hand-verified join: a mapped goal takes its
+    row by gid (via ``map``) without any prose comparison, and that row is claimed: no other goal may join
+    it. An unmapped goal still joins by gid prefix or prose, but never to a claimed row (join none)."""
+    mapped = mapped or {}
     gnorm = G.load_gate().normalize_claim
-    cands = {_int(g["id"]): _candidates(str(g.get("goal_text") or ""), rows, gnorm) for g in goals}
+    claimed = {}
+    for i, r in enumerate(rows):
+        for node, gid in mapped.items():
+            if r.get("gid") == gid:
+                claimed[node] = i
+    claimed_rows = set(claimed.values())
+    cands = {}
+    for g in goals:
+        node = _int(g["id"])
+        if node in mapped:
+            cands[node] = ([claimed[node]] if node in claimed else [], "map")
+        else:
+            c, via = _candidates(str(g.get("goal_text") or ""), rows, gnorm)
+            cands[node] = ([i for i in c if i not in claimed_rows], via)
     hits = Counter(i for c, _ in cands.values() for i in set(c) if i >= 0)
     out = {}
     for gid, (c, via) in cands.items():
@@ -317,7 +419,7 @@ def _image_check(row: Mapping, facts: list[int], ev: Evidence) -> tuple[bool, li
 
 
 def _slate(entry: SlateEntry, exploration: int, rows: list[Mapping], nodes: list[Mapping],
-           links: list[Mapping]) -> SlateResult:
+           links: list[Mapping], mapped: Mapping[int, str] | None = None) -> SlateResult:
     g = G.load_gate()
     tree = Path(entry.tree)
     from .export import tree_digest
@@ -327,7 +429,7 @@ def _slate(entry: SlateEntry, exploration: int, rows: list[Mapping], nodes: list
     res.goals.update(total=len(goals), met=sum(n.get("state") == "met" for n in goals),
                      open=sum(n.get("state") == "open" for n in goals))
     live = [n for n in goals if n.get("state") in ("met", "open")]
-    joins = join_goals(live, rows)
+    joins = join_goals(live, rows, mapped)
     ev = Evidence(exploration, nodes, links, [_int(n["id"]) for n in goals])
     repos = {r.get("repo") for r in rows}
     reg_repo = next(iter(repos)) if len(repos) == 1 else None
@@ -401,11 +503,15 @@ def _slate(entry: SlateEntry, exploration: int, rows: list[Mapping], nodes: list
 
 
 def compute(entries: list[SlateEntry], registries: Mapping[str, JsonlSource],
-            tables: Mapping[str, list[Mapping]]) -> list[SlateResult]:
-    """One SlateResult per ingest-map entry. Raises on a registry or task the inputs do not hold."""
+            tables: Mapping[str, list[Mapping]],
+            goal_map: Mapping[str, Mapping[int, str]] | None = None) -> list[SlateResult]:
+    """One SlateResult per ingest-map entry. Raises on a registry or task the inputs do not hold, or a goal
+    map the extract does not bear out."""
     missing = [e.registry for e in entries if e.registry not in registries]
     if missing:
         raise ArtexDistillError(f"ingest: no registry file for {missing}")
     expl = resolve_explorations(entries, tables["tasks"])
+    goal_map = goal_map or {}
+    validate_goal_map(goal_map, expl, registries, tables["ingest_nodes"])
     return [_slate(e, expl[e.registry], registries[e.registry].rows, tables["ingest_nodes"],
-                   tables["activity_links"]) for e in entries]
+                   tables["activity_links"], goal_map.get(e.registry)) for e in entries]

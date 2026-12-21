@@ -81,17 +81,18 @@ class Scenario:
     regs: dict
     tables: dict
     entries: list = field(default_factory=list)
+    goal_map: dict = field(default_factory=dict)
 
     def nodes(self) -> list:
         return self.tables["ingest_nodes"]
 
     def compute(self) -> list[dict]:
         regs = {n: source(n, rows) for n, rows in self.regs.items()}
-        return [r for res in ingest.compute(self.entries, regs, self.tables) for r in res.records]
+        return [r for res in ingest.compute(self.entries, regs, self.tables, self.goal_map) for r in res.records]
 
     def results(self):
         regs = {n: source(n, rows) for n, rows in self.regs.items()}
-        return ingest.compute(self.entries, regs, self.tables)
+        return ingest.compute(self.entries, regs, self.tables, self.goal_map)
 
 
 def write_tree(d: Path) -> Path:

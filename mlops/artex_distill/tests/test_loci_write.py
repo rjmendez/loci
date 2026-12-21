@@ -24,6 +24,7 @@ import pytest
 from mlops.artex_distill import cli
 from mlops.artex_distill import fixtures as F
 from mlops.artex_distill import loci_write as W
+from mlops.artex_distill.config import CONFIG_DIR
 from mlops.artex_distill.export import tree_digest
 
 from . import _ingest_fx as X
@@ -328,6 +329,7 @@ def test_dry_run_writes_nothing(tmp_path, monkeypatch, capsys):
     assert o == {
         "schema": "artex-ingest-run/v1", "mode": "dry_run", "investigation": INV,
         "map_sha256": hashlib.sha256(m.read_bytes()).hexdigest(), "extract_sha256": ex_sha,
+        "goal_map_sha256": hashlib.sha256((CONFIG_DIR / "goal_map.toml").read_bytes()).hexdigest(),
         "extract_rows": {"tasks": 2, "ingest_nodes": 10, "activity_links": 3},
         "plan": {"store": 3, "skip_noop": 0, "supersede": 0, "reconcile": 0},
         "registries": {"T-FW-D": {
@@ -345,6 +347,24 @@ def test_dry_run_writes_nothing(tmp_path, monkeypatch, capsys):
     assert (rc, o["mode"], o["write"]) == (0, "write", {"store": 3, "skip_noop": 0, "supersede": 0, "reconciled": 0})
     assert len(fake.stores) == 3
     assert len((data / "ingest" / "write_ledger.jsonl").read_text(encoding="utf-8").splitlines()) == 3
+
+
+def test_ingest_cli_refuses_a_goal_map_the_extract_does_not_bear_out(tmp_path, monkeypatch, capsys):
+    sc, data, m = _data_dir(tmp_path)
+    gm = tmp_path / "gm.toml"
+    gm.write_text('schema = "artex-distill/goal-map/v1"\n[[goal]]\nregistry = "T-FW-D"\nnode = 9999\n'
+                  'gid = "G1"\nwhy = "no such node"\n', encoding="utf-8")
+    fake = X.FakeLoci()
+    rc, run = _run(monkeypatch, sc, fake, data, m, "--goal-map", str(gm))
+    assert (rc, capsys.readouterr().err) == (
+        2, "artex_distill: goal map T-FW-D: node 9999 is not a goal in the extract\n")
+    assert (fake.calls, fake.stores) == ([], [])
+    # twin: the same file naming a real goal of task 15 maps cleanly and the run completes
+    gm.write_text(gm.read_text(encoding="utf-8").replace("9999", "1501"), encoding="utf-8")
+    rc, _ = _run(monkeypatch, sc, fake, data, m, "--goal-map", str(gm))
+    o = json.loads(capsys.readouterr().out)
+    assert (rc, o["registries"]["T-FW-D"]["join_via"]) == (0, {"map": 1, "prose": 2})
+    assert o["goal_map_sha256"] == hashlib.sha256(gm.read_bytes()).hexdigest()
 
 
 def test_ingest_cli_refuses_a_map_that_disagrees(tmp_path, monkeypatch, capsys):
