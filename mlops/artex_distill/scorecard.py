@@ -92,7 +92,7 @@ from .errors import ArtexDistillError
 from .extract_artex import fetch, psql_argv
 from .ingest import INCONCLUSIVE, _int
 from .loci_write import LociClient, LociError, _meta, fold
-from .rewrites import Links, Rewrite, load as load_rewrites
+from .rewrites import Links, Rewrite, lanes_by_node, load as load_rewrites
 
 INVESTIGATION = "artex-purple-team-2026-12"
 SOURCE = "artex-scorecard-v1"
@@ -325,24 +325,30 @@ def proven_goals(tables: Mapping[str, list[Mapping]]) -> set[int]:
             and nodes[_int(e["src_id"])].get("outcome") in STRONG}
 
 
-def rewritten(tables: Mapping[str, list[Mapping]], rewrites: Sequence[Rewrite]) -> dict:
+def rewritten(tables: Mapping[str, list[Mapping]], rewrites: Sequence[Rewrite], lane_of=None) -> dict:
     """What became of the narrow goals: per rewrite its best result so far, and the originals whose every rewrite is
-    proven. Counts only."""
-    links, strong = Links(list(rewrites)), proven_goals(tables)
+    proven. A rewrite next-slate would return is counted as returned, never as asked (rewrites.problems). Counts only."""
+    links, strong = Links(list(rewrites), lane_of), proven_goals(tables)
     rank = ("not_asked", "not_met", "inconclusive", "weak_proof", "proven")
-    best = {r.claim_key: "not_asked" for r in rewrites}
+    best = {(r.original, r.claim_key): "not_asked" for r in rewrites if r.claim_key in links.by_key}
     for n in tables["scorecard_nodes"]:
         row = links.of(_int(n["id"]), n.get("title")) if n["kind"] == "goal" else None
         if row:
             got = {"met": "proven" if _int(n["id"]) in strong else "weak_proof",
                    INCONCLUSIVE: "inconclusive"}.get(n["state"], "not_met")
-            best[row.claim_key] = max(best[row.claim_key], got, key=rank.index)
+            best[row.original, row.claim_key] = max(best[row.original, row.claim_key], got, key=rank.index)
     parts: dict[int, list] = {}
     for r in rewrites:
-        parts.setdefault(r.original, []).append(best[r.claim_key])
+        parts.setdefault(r.original, []).append(best.get((r.original, r.claim_key), "returned"))
     c = Counter(best.values())
-    return {"rewrites": len(best), **{k: c[k] for k in rank}, "originals": len(parts),
-            "originals_proven": sum(set(p) == {"proven"} for p in parts.values())}
+    return {"rewrites": len(rewrites), "returned": len(rewrites) - len(best), **{k: c[k] for k in rank},
+            "originals": len(parts), "originals_proven": sum(set(p) == {"proven"} for p in parts.values())}
+
+
+def _task_lanes() -> dict:
+    """task id -> lane, from the shipped next-slate config: rewrites link only within a lane."""
+    from .next_slate import load_policy                      # next_slate imports recall, not this module
+    return dict(load_policy(CONFIG_DIR / "next_slate.toml").lane_of)
 
 
 def compute(tables: Mapping[str, list[Mapping]], cfg: Mapping, starts: Sequence[tuple[float, str | None]],
@@ -931,7 +937,8 @@ def run(a: argparse.Namespace, runner: Callable, make_client: Callable[[], LociC
                       "panel_now": names.get(panel[1], panel[1]) if panel else None, "worker_now": worker,
                       "workers_seen": {b: sorted(w) for b, w in sorted(workers.items())}},
            **report(pool, cfg, starts, names, looks, changes),
-           "rewrites": dict(rewritten(tables, rewrites), bad_lines=bad_rewrites),
+           "rewrites": dict(rewritten(tables, rewrites, lanes_by_node(
+               tables["scorecard_nodes"], tables["scorecard_tasks"], _task_lanes()).get), bad_lines=bad_rewrites),
            "history": {"rows": len(history), "append": len(fresh)},
            "verdicts": {"rows": len(records), "append": len(new_looks)}}
     for w in warnings:

@@ -1147,7 +1147,8 @@ def test_cli_dry_run_writes_nothing(monkeypatch, tmp_path, capsys):
     fake, folder = Loci(), tmp_path / "d" / "scorecard"
     written = tmp_path / "d" / "inputs" / "rewrites"
     written.mkdir(parents=True)
-    line = json.dumps({"original": 0, "question": tables()["scorecard_nodes"][0]["title"]})
+    line = json.dumps({"original": 0, "question": tables()["scorecard_nodes"][0]["title"], "path": "src/ring.c:N",
+                       "acceptance": "Quote the line of N. Negative: N is not defined."})
     (written / "a.jsonl").write_text(line + "\n{\n", encoding="utf-8")
     assert _cli(monkeypatch, tmp_path, fake) == 0
     text = capsys.readouterr().out
@@ -1161,7 +1162,7 @@ def test_cli_dry_run_writes_nothing(monkeypatch, tmp_path, capsys):
     assert (out["warnings"], out["verdicts"]) == ([], {"rows": 0, "append": 0})
     assert out["all"]["measures"]["prove_goal_refused"] == {"bad": 9, "of": 15, "value": 0.6}
     assert out["refused"] == {"prove_goal": {"evidence_not_quoted": 9}, "report_planning_wait": {"not_a_prerequisite": 3}}
-    assert out["rewrites"] == {"rewrites": 1, "not_asked": 0, "not_met": 0, "inconclusive": 0, "weak_proof": 0,
+    assert out["rewrites"] == {"rewrites": 1, "returned": 0, "not_asked": 0, "not_met": 0, "inconclusive": 0, "weak_proof": 0,
                                "proven": 1, "originals": 1, "originals_proven": 1, "bad_lines": 1}
     assert out["loci"] == {"plan": {"open": 1, "supersede": 0, "resolve": 0, "reconcile": 0},
                            "measures": {"prove_goal_refused": "open"}}

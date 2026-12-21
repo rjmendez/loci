@@ -1,12 +1,22 @@
 """staging.py on real files in a temporary folder. Creating a symbolic link needs a right Windows users often lack, so
-those tests skip there and run on Linux (CI).
+those tests skip there and run on Linux (CI). The folder is changed during a check by wrapping staging's own open
+and hash helpers: the wrapper does the change, then calls the real helper.
 
 Proving mutations (each run on its own, each turned the named test red, each reverted):
   test_a_stub_under_the_name_of_the_original_is_refused      size check off; hash check off.
+  test_a_file_replaced_while_another_is_hashed_is_refused    no second listing.
+  test_a_file_swapped_for_a_link_before_it_is_opened_is_refused
+                                                             handle identity not compared with the listing.
+  test_containment_is_decided_by_identity_not_path_text      path-text containment (Windows).
+  test_the_manifest_is_read_once_and_its_hash_is_of_what_was_parsed
+                                                             manifest hashed from disk again.
+  test_the_report_never_overwrites_an_input                  input check off; staged-folder check off.
+  test_a_path_named_twice_is_listed_once                     --path not canonical before dedup.
   test_missing_and_unlisted_files_are_refused                unlisted off; missing off; a folder taken as the file.
   test_a_hard_link_to_a_file_outside_is_refused              st_nlink compared with 1 only inside; check off.
   test_hard_links_inside_the_folder_are_fine                 every st_nlink > 1 refused.
-  test_a_link_that_leaves_the_folder_is_refused_and_not_read link check off; links to folders entered.
+  test_a_link_that_leaves_the_folder_is_refused_and_not_read link check off; links to folders entered; a refused
+                                                             link opened and hashed.
   test_a_link_that_stays_inside_is_checked_like_a_file       every link refused.
   test_a_bad_manifest_line_is_an_error                       each condition of ``load`` dropped.
   test_every_goal_names_a_listed_file                        prefix ignored; a goal without file accepted.
@@ -15,6 +25,8 @@ Proving mutations (each run on its own, each turned the named test red, each rev
 import hashlib
 import json
 import os
+
+from pathlib import Path
 
 import pytest
 
@@ -89,11 +101,20 @@ def test_hard_links_inside_the_folder_are_fine(staged):
     assert S.check(stage, {**rows, "copy.md": dict(rows["notes.md"], path="copy.md")}) == []
 
 
-def test_a_link_that_leaves_the_folder_is_refused_and_not_read(staged):
+def opened(monkeypatch):
+    """Records every file staging.py opens, and opens it."""
+    seen, real = [], S._open
+    monkeypatch.setattr(S, "_open", lambda path, follow=False: seen.append(Path(path).name) or real(path, follow))
+    return seen
+
+
+def test_a_link_that_leaves_the_folder_is_refused_and_not_read(staged, monkeypatch):
     src, stage, rows = staged
     (stage / "notes.md").unlink()
     link(src / "notes.md", stage / "notes.md")
+    seen = opened(monkeypatch)
     assert S.check(stage, rows) == [{"problem": "link_leaves_folder", "path": "notes.md"}]
+    assert seen == ["app.img"]                                  # the file inside is read, the one outside never
     link(src / "fw", stage / "more", folder=True)
     assert S.check(stage, rows) == [
         {"problem": "link_leaves_folder", "path": "more"}, {"problem": "unlisted", "path": "more"},      # not entered
@@ -159,12 +180,93 @@ def test_cli_writes_a_manifest_and_refuses_a_wrong_folder(staged, tmp_path, caps
     assert cli.main(look) == 0
     assert json.loads(capsys.readouterr().out) == {
         "schema": "artex-stage-check/v1", "accepted": True, "files": 2, "goals": 1,
-        "manifest_sha256": sha(m.read_bytes()), "problems": {}}
+        "manifest_sha256": sha(m.read_bytes()), "problems": {}, "report_written": False}
     (stage / "fw" / "app.img").write_bytes(b"stub")
     assert cli.main(look) == 1
     text = capsys.readouterr().out
-    assert (json.loads(text)["accepted"], json.loads(text)["problems"], json.loads(text)["report"]) == (
-        False, {"size": 1}, "m.jsonl.problems.jsonl")
-    assert "app.img" not in text                                                        # counts only
+    assert (json.loads(text)["accepted"], json.loads(text)["problems"], json.loads(text)["report_written"]) == (
+        False, {"size": 1}, True)
+    assert "app.img" not in text and "problems.jsonl" not in text                       # counts only
     assert json.loads((tmp_path / "m.jsonl.problems.jsonl").read_text(encoding="utf-8")) == {
         "problem": "size", "path": "fw/app.img", "want": 32000, "got": 4}
+
+
+def test_a_file_replaced_while_another_is_hashed_is_refused(staged, monkeypatch):
+    """A file already checked is swapped for another of the same size while the next one is hashed."""
+    _, stage, rows = staged
+    real = S._hash_fd
+
+    def swap_then_hash(fd):
+        if not swapped:
+            (stage / "new.img").write_bytes(b"0RIGINAL" + b"ORIGINAL" * 3999)
+            os.replace(stage / "new.img", stage / "fw" / "app.img")
+            swapped.append(1)
+        return real(fd)
+    swapped = []
+    assert S.check(stage, rows) == []                           # nothing swapped: accepted
+    monkeypatch.setattr(S, "_hash_fd", lambda fd: swap_then_hash(fd) if os.fstat(fd).st_size == 3 else real(fd))
+    assert S.check(stage, rows) == [{"problem": "changed_during_check", "path": "fw/app.img"}]
+
+
+def test_a_file_swapped_for_a_link_before_it_is_opened_is_refused(staged, tmp_path, monkeypatch):
+    src, stage, rows = staged
+    real = S._open
+
+    def swap_then_open(path, follow=False):
+        if Path(path).name == "notes.md":
+            (stage / "notes.md").unlink()
+            link(src / "notes.md", stage / "notes.md")
+        return real(path, follow)
+    hashed, real_hash = [], S._hash_fd
+    monkeypatch.setattr(S, "_open", swap_then_open)
+    monkeypatch.setattr(S, "_hash_fd", lambda fd: hashed.append(S._identity(os.fstat(fd))) or real_hash(fd))
+    assert S.check(stage, rows) == [{"problem": "changed_during_check", "path": "notes.md"}]
+    # what the link leads to is never read; the file inside is
+    assert hashed == [S._identity(os.stat(stage / "fw" / "app.img"))]
+
+
+def test_containment_is_decided_by_identity_not_path_text(tmp_path):
+    """Windows compares path text without regard to case: the Kelvin sign folds to K. Two folders, one name to it."""
+    (tmp_path / "K").mkdir()
+    try:
+        (tmp_path / "\u212a").mkdir()
+    except OSError as e:
+        pytest.skip(f"this file system refuses the name: {e.strerror}")
+    (tmp_path / "\u212a" / "f").write_bytes(b"x")
+    (tmp_path / "K" / "f").write_bytes(b"x")
+    root_id = S._identity(os.stat(tmp_path / "K"))
+    assert S.inside(tmp_path / "K" / "f", root_id) is True
+    assert S.inside(tmp_path / "\u212a" / "f", root_id) is False
+
+
+def test_the_manifest_is_read_once_and_its_hash_is_of_what_was_parsed(staged, tmp_path, monkeypatch, capsys):
+    _, stage, rows = staged
+    m = tmp_path / "m.jsonl"
+    m.write_bytes(S.dump(rows.values()))
+    first, real = m.read_bytes(), S.check
+
+    def check_then_replace(folder, manifest):
+        m.write_bytes(S.dump([dict(r, size=1) for r in rows.values()]))
+        return real(folder, manifest)
+    monkeypatch.setattr(S, "check", check_then_replace)
+    assert cli.main(["stage-check", "--staged", str(stage), "--manifest", str(m)]) == 0
+    assert json.loads(capsys.readouterr().out)["manifest_sha256"] == sha(first)
+
+
+@pytest.mark.parametrize("where", ["manifest", "staged"])
+def test_the_report_never_overwrites_an_input(staged, tmp_path, capsys, where):
+    _, stage, rows = staged
+    m = tmp_path / "m.jsonl"
+    m.write_bytes(S.dump(rows.values()))
+    (stage / "notes.md").write_bytes(b"no\n")
+    report = {"manifest": m, "staged": stage / "report.jsonl"}[where]
+    args = ["stage-check", "--staged", str(stage), "--manifest", str(m)]
+    assert cli.main([*args, "--report", str(report)]) == 2
+    assert capsys.readouterr().err.startswith("artex_distill: stage-check: --report ")
+    assert m.read_bytes() == S.dump(rows.values()) and not (stage / "report.jsonl").exists()
+    assert cli.main([*args, "--report", str(tmp_path / "r.jsonl")]) == 1                 # anywhere else: written
+    assert json.loads((tmp_path / "r.jsonl").read_text(encoding="utf-8"))["problem"] == "hash"
+
+
+def test_a_path_named_twice_is_listed_once(staged):
+    assert [r["path"] for r in S.build(staged[0], "x", ["notes.md", "./notes.md"])] == ["notes.md"]

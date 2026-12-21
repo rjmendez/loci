@@ -9,8 +9,14 @@ Proving mutations (each run on its own, each turned the named test red, each rev
       a second verb without ", and" counts; a file without extension is no file; a symbol does not bound an
       open-ended verb; a numbered name ("K07") does not bound it; a "(Cite ...)" clause not read as the
       acceptance; a question about a tool is an order; "line" + negative restates.
+  test_each_reason_is_reported_alone (round 2)
+      parentheses with a question dropped; tail after the question mark not read.
+  test_a_narrow_goal_is_ready (round 2)
+      an evidence clause after the question read as a request; a file name ends the object of an open verb.
   test_what_counts_as_a_clear_negative
-      "negative examples" counts as a negative.
+      empty or unverified Negative: clause accepted; unverified words missing; a bare "negative" counts.
+  test_a_bare_name_is_the_same_file_as_its_path
+      any path folds into a longer one; a bare name folds into one of several paths.
   test_plain_lookup
       a binary counts as text; several questions allowed.
 """
@@ -39,6 +45,9 @@ def codes(q=Q, p=P, a=A, staged=None):
     (Q, P, "Quote the line. Negative: no line sets it."),
     ("Analyze the entry path into the K07 dispatcher: which slot is read?", P, A),   # a numbered name bounds it
     (Q + " (Cite the assignment line of PAD_LEN, or say it is not defined.)", P, ""),  # acceptance in parentheses
+    ("Analyze pad.py: which value is assigned?", P, A),                      # a file name bounds it
+    (Q + " (See the loader.)", P, A),                                         # an aside asks nothing
+    (Q + " Quote the line.", P, A),                                           # an evidence clause after the question
 ])
 def test_a_narrow_goal_is_ready(q, p, a):
     assert R.assess(q, p, a) == []
@@ -57,6 +66,16 @@ def test_a_narrow_goal_is_ready(q, p, a):
      'a second request: ", and does"'),
     ({"q": "Which constant sets the pad; describe its users"}, "several_questions", 'a second request: "; describe"'),
     ({"q": "Report the pad (1) length (2) value"}, "several_questions", "numbered parts"),
+    ({"q": Q + " (Who reads it?)"}, "several_questions", "more than one question mark"),
+    ({"q": Q + " List all callers."}, "several_questions", 'a request after the question: "List all"'),
+    ({"q": Q + " Then describe its users."}, "several_questions", 'a request after the question: "describe"'),
+    ({"a": A + " Compare flow/vendor/flow/pad.py."}, "several_files", "2 files: flow/pad.py, flow/vendor/flow/pad.py"),
+    ({"a": "Quote the line. Negative: none."}, "acceptance_no_negative",
+     "the Negative: clause names no result (none, unverified ...)"),
+    ({"a": "Quote the line. Negative: unverified."}, "acceptance_no_negative",
+     "the Negative: clause names no result (none, unverified ...)"),
+    ({"a": "Quote a negative integer."}, "acceptance_no_negative",
+     'say which result is a clear negative ("Negative: ...")'),
     ({"q": "What are the width, length, and ratio of the frame?"}, "several_questions", "asks for a list of things"),
     ({"q": "Report the pad, including its length and value"}, "several_questions",
      'asks for several parts: "including ... and"'),
@@ -98,7 +117,10 @@ def test_a_broad_goal_gets_every_reason_in_order():
 @pytest.mark.parametrize("acceptance, ok", [
     ("Quote it. Otherwise state that it is absent.", True), ("The line, or 'not stated'.", True),
     ("Quote both and say whether they match.", True), ("Quote the line; no such line is the other answer.", True),
-    ("Quote the line and the negative examples in the test.", False), ("Quote the declaration line.", False)])
+    ("Quote the line and the negative examples in the test.", False), ("Quote the declaration line.", False),
+    ("Quote it. Negative: PAD_LEN is not defined.", True), ("Quote it. Negative: n/a", False),
+    ("Quote it. Negative: -", False), ("Quote it. Negative: inconclusive", False),
+    ("Quote it. Negative: not reached.", False), ("Quote a negative offset.", False)])
 def test_what_counts_as_a_clear_negative(acceptance, ok):
     assert ("acceptance_no_negative" not in codes(a=acceptance)) is ok
 
@@ -107,12 +129,14 @@ def test_a_bare_name_is_the_same_file_as_its_path():
     assert R.files_named("flow/pad.py and pad.py", "/flow/pad.py:4, app.bin.v5 a.b.c x.pyc") == [
         "flow/pad.py", "app.bin.v5", "a.b.c"]
     assert R.files_named("a/pad.py b/pad.py") == ["a/pad.py", "b/pad.py"]
+    assert R.files_named("src/pad.py vendor/src/pad.py") == ["src/pad.py", "vendor/src/pad.py"]   # two paths
+    assert R.files_named("pad.py a/pad.py b/pad.py") == ["pad.py", "a/pad.py", "b/pad.py"]       # which one?
 
 
 @pytest.mark.parametrize("q, p, a, why", [
-    (Q, P, "PAD_LEN is 8 (flow/pad.py:12). Negative: none.", "the acceptance already names the lines of a text file"),
+    (Q, P, "PAD_LEN is 8 (flow/pad.py:12). Negative: PAD_LEN differs.", "the acceptance already names the lines of a text file"),
     ("What is the default pad length?", P, A, "asks for a value or a presence in one text file"),
-    ("What is the default pad length?", "img/core.ldr:0x40", "Quote it. Negative: none.", ""),              # a binary
+    ("What is the default pad length?", "img/core.ldr:0x40", "Quote it. Negative: the bytes differ.", ""),              # a binary
     ("How does the loader reject a short pad?", P, A, ""),
     ("What is the default pad length, and who reads it?", P, A, ""),
     (Q, "", "", "")])

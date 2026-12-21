@@ -4,6 +4,7 @@ A ready goal asks one question about one staged file, at a place in it (``Path: 
 ``file:address``), and its acceptance is a checkable end: which output line or location answers the question, and
 which result is a clear negative. ``assess`` returns every reason a goal falls short, as (code, why):
 
+  no_question                   there is no question at all
   no_staged_file                Path names no file
   no_symbol                     Path names a file and no symbol, address or section in it
   file_not_staged               the named file is not in the staging manifest (only when one is given)
@@ -11,7 +12,8 @@ which result is a clear negative. ``assess`` returns every reason a goal falls s
   several_questions             two questions, or one question that asks for several things
   no_acceptance                 no Acceptance (a "(Cite ...)" or "(Quote ...)" clause in the question counts as one)
   acceptance_restates_question  it adds no output, place or value to the question
-  acceptance_no_negative        it does not say which result is a clear negative
+  acceptance_no_negative        it does not say which result is a clear negative; "Negative: none", "Negative:
+                                unverified" and the like name no result
   open_ended_verb               assess, analyze, review ... of something that is not a named symbol, address or file
   mechanism_not_constraint      it orders a tool ("use systemd-run") where it means a limit ("bounded memory")
 
@@ -23,7 +25,7 @@ from __future__ import annotations
 import re
 from typing import Collection
 
-CODES = ("no_staged_file", "no_symbol", "file_not_staged", "several_files", "several_questions", "no_acceptance",
+CODES = ("no_question", "no_staged_file", "no_symbol", "file_not_staged", "several_files", "several_questions", "no_acceptance",
          "acceptance_restates_question", "acceptance_no_negative", "open_ended_verb", "mechanism_not_constraint")
 
 EXT = (r"(?:cpp|cc|c|h|hpp|py|sv|vhd|v|md|qsf|sdc|sh|toml|json|jsonl|ya?ml|dtsi?|tcl|go|js|ts|txt|csv|ini|conf|cfg|rst|"
@@ -50,7 +52,8 @@ _ASKED_LIST = re.compile(r"^\s*(?:what|which)\s[^,?]{1,80},\s[^?]*?(?:,|\band)\s
 _PARTS = re.compile(r"\b(?:including|quoting|specifically|covering|reporting)\b[^.?]*?\band\b", re.I)
 _OPEN = re.compile(r"(?:^|[.;:,]\s+|\b(?:and|by|then|to)\s+)(assess(?:ing)?|analy[sz](?:e|ing)|review(?:ing)?|"
                    r"investigat(?:e|ing)|examin(?:e|ing)|evaluat(?:e|ing)|explor(?:e|ing)|audit(?:ing)?|study(?:ing)?|"
-                   r"characteri[sz](?:e|ing)|understand(?:ing)?|look(?:ing)? (?:into|at))\s+([^.,;?(]*(?:\([^()]*\))?)", re.I)
+                   r"characteri[sz](?:e|ing)|understand(?:ing)?|look(?:ing)? (?:into|at))\s+((?:[^.,;?(]|\.(?=\w))*(?:\([^()]*\))?)",
+                   re.I)
 MECHANISMS = (
     (r"systemd-run|cgroups?|ulimit|prlimit", "bounded memory, CPU or time"),
     (r"docker|podman|firejail|bwrap|chroot", "isolated execution"),
@@ -66,8 +69,14 @@ _PAREN_CLAUSE = re.compile(r"\(\s*((?:quote|cite|show|produce|give)\b[^()]*)\)",
 # a name with a number in it ("K07", "SPI2", "B01") names one thing, so an open verb on it is bounded
 _NUMBERED_NAME = re.compile(r"\b[A-Z]{1,6}\d+[A-Za-z0-9]*\b")
 _EVIDENCE_CLAUSE = re.compile(r"(?:[.?]\s+|\()((?:quote|cite|show|produce|trace|match|list the|give the)\b[^()]*)", re.I)
+# "Negative: ..." decides by what follows it; without that label, these words state a negative result
+_NEGATIVE_LABEL = re.compile(r"\bnegative\s*:\s*(.*)$", re.I | re.S)
+_NO_RESULT = re.compile(r"^\W*(?:none|n/?a|nothing|tbd|-+)?\W*$|\b(?:unverified|not (?:reached|verified|checked)|"
+                        r"inconclusive|unknown|undetermined|cannot be (?:determined|answered))\b", re.I)
+# a request after the question mark that is no evidence clause
+_TAIL_ASK = re.compile(r"(?:^\s*|[.;:]\s+)(?:(?:then|also|and)\s+)?(describe|identify|determine|explain|enumerate|find|analy[sz]e|list all)\b", re.I)
 _NEGATIVE = re.compile(
-    r"\bnegative\b(?! example)|\bwhether [\w ]{1,40}\b(?:match|agree|differ|equal)\w*|"
+    r"\bwhether [\w ]{1,40}\b(?:match|agree|differ|equal)\w*|"
     r"\b(?:otherwise|absent|absence|mismatch|missing|differs?|different|disagree\w*|unequal|"
     r"none|nothing)\b|\bnot (?:stated|found|present|resolved|reached|identified|matched|defined|named)\b|"
     r"\bno (?:such|match\w*|[\w-]+ (?:found|names?|closes?|exists?|is|are|has|with))\b|'no[tn]?\b[^']*'", re.I)
@@ -91,7 +100,8 @@ def has_symbol(s: str) -> bool:
 def files_named(*texts: str) -> list[str]:
     """The distinct files the texts name, in order. A bare name is the same file as a path ending in it."""
     found = list(dict.fromkeys(m.group(1) for t in texts for m in FILE.finditer(t or "")))
-    return [f for f in found if not any(o != f and o.endswith("/" + f) for o in found)]
+    # only a bare name folds into the one path ending in it: "src/a.c" and "vendor/src/a.c" are two files
+    return [f for f in found if "/" in f or sum(o.endswith("/" + f) for o in found) != 1]
 
 
 def path_file(place: str) -> str:
@@ -105,13 +115,18 @@ def path_file(place: str) -> str:
 def _several(question: str) -> str:
     if len(_ITEMS.findall(question)) > 1:
         return "numbered parts"
-    plain = _PAREN.sub(" ", question)
+    # a parenthesis is an aside, unless it asks something itself
+    plain = _PAREN.sub(lambda m: m.group(0) if "?" in m.group(0) else " ", question)
     if plain.count("?") > 1:
         return "more than one question mark"
-    head = plain.split("?", 1)[0]
+    head, _, tail = plain.partition("?")
     m = _SECOND.search(head)
     if m:
         return f"a second request: \"{' '.join(m.group(0).split())}\""
+    m = _SECOND.search(tail) or _TAIL_ASK.search(tail)
+    if m:
+        said = m.group(m.lastindex or 0) if m.re is _TAIL_ASK else m.group(0)
+        return f"a request after the question: \"{' '.join(said.split())}\""
     if _ASKED_LIST.match(head):
         return "asks for a list of things"
     m = _PARTS.search(head)
@@ -126,7 +141,15 @@ def _restates(question: str, acceptance: str) -> bool:
     # "Quote the line. Negative: no line." adds no new word, but it names the output that settles the question
     places = {m.group(0).lower() for m in _PLACE_WORD.finditer(acceptance)} - \
         {m.group(0).lower() for m in _PLACE_WORD.finditer(question)}
-    return not (places and (has_symbol(acceptance) or _NEGATIVE.search(acceptance)))
+    return not (places and (has_symbol(acceptance) or _negative(acceptance) == ""))
+
+
+def _negative(acceptance: str) -> str:
+    """'' when the acceptance names a clear negative result, else why not."""
+    label = _NEGATIVE_LABEL.search(acceptance)
+    if label:
+        return "the Negative: clause names no result (none, unverified ...)" if _NO_RESULT.search(label.group(1)) else ""
+    return "" if _NEGATIVE.search(acceptance) else "say which result is a clear negative (\"Negative: ...\")"
 
 
 def _mechanism(text: str) -> str:
@@ -141,6 +164,8 @@ def _mechanism(text: str) -> str:
 def assess(question: str, place: str, acceptance: str, staged: Collection[str] | None = None) -> list[tuple[str, str]]:
     """[(code, why)] in the order of CODES; empty when the goal is ready."""
     out: dict[str, str] = {}
+    if not question.strip():
+        out["no_question"] = "the goal asks nothing"
     file = path_file(place)
     if not file:
         said = files_named(place, question, acceptance)
@@ -167,8 +192,9 @@ def assess(question: str, place: str, acceptance: str, staged: Collection[str] |
     else:
         if _restates(asked, acceptance):
             out["acceptance_restates_question"] = "it names no output, place or value the question does not"
-        if not _NEGATIVE.search(acceptance):
-            out["acceptance_no_negative"] = "say which result is a clear negative (\"Negative: ...\")"
+        why = _negative(acceptance)
+        if why:
+            out["acceptance_no_negative"] = why
     for m in _OPEN.finditer(question):
         if not (has_symbol(m.group(2)) or _NUMBERED_NAME.search(m.group(2))):
             out["open_ended_verb"] = f"\"{m.group(1).lower()}\" of something with no name or address"

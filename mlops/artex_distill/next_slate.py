@@ -59,7 +59,7 @@ from .errors import ArtexDistillError
 from .extract_artex import fetch, psql_argv
 from .gate import load_gate
 from .ingest import _int, serves
-from .rewrites import LABEL, MARK, Links, Rewrite, claim_key, load as load_rewrites
+from .rewrites import LABEL, MARK, Links, Rewrite, claim_key, load as load_rewrites, problems as rewrite_problems
 from .rows_common import dumps
 
 SCHEMA = "artex-next-slate/v1"
@@ -286,20 +286,22 @@ class Graph:
 
 def from_rewrite(g: Goal, row: Rewrite | None) -> Goal:
     """The goal with its link. The slate line that carried the claim key is what was asked, whatever ARTEX dropped or
-    reworded, unless the goal names another place."""
+    reworded. ``Links`` has already refused a goal that names another place."""
     if row is None:
         return g
     parts = split_goal(f"{row.question} Path: {row.path} Acceptance: {row.acceptance}")
     parts.pop("label")
-    same_place = not g.place or g.place == parts["place"]
-    return replace(g, origin=row.original, row=row.claim_key, **(parts if same_place else {}))
+    return replace(g, origin=row.original, row=row.claim_key, **parts)
 
 
 def read_graph(tables: Mapping[str, list[Mapping]], pol: Policy, sources: Mapping,
                rewrites: Iterable[Rewrite] = ()) -> Graph:
     rewrites = tuple(rewrites)
-    links = Links(rewrites)
     task_of = {_int(t["exploration_id"]): t for t in tables["recall_tasks"] if t.get("exploration_id") is not None}
+    lane = {_int(n["id"]): pol.lane_of.get(_int(task_of[_int(n["exploration_id"])]["id"]),
+                                           f"task-{_int(task_of[_int(n['exploration_id'])]['id'])}")
+            for n in tables["recall_nodes"] if _int(n["exploration_id"]) in task_of}
+    links = Links(list(rewrites), lane.get)
     nodes = {_int(n["id"]): n for n in tables["recall_nodes"]
              if not (n["kind"] == "fact" and n["state"] == "dismissed")}
     met = {r["metadata"]["node"]: r["metadata"] for r in recall.compute(tables)      # recall's own weak_proof
@@ -425,30 +427,29 @@ class Item:
 class Part:
     """One rewrite of a split goal."""
     goal: Goal                 # as it would be asked; its id is 0
-    state: str                 # new | returned | asked | answered
+    state: str                 # new | check (an unlinked goal may answer it) | returned | asked | answered
     by: int | None = None      # the ARTEX goal that asks or answers it
     reasons: list = field(default_factory=list)
 
 
 def part_of(row: Rewrite, original: Goal, graph: Graph, pol: Policy, staged: Mapping) -> Part:
-    q, path, acc = clean(row.question, 10 ** 6), clean(row.path, 10 ** 6), clean(row.acceptance, 10 ** 6)
-    said = split_goal(f"{q} Path: {path} Acceptance: {acc}")
+    """``original``: the goal that stands for all attempts of the question; the rewrite keeps its own original."""
+    said = split_goal(f"{clean(row.question, 10 ** 6)} Path: {clean(row.path, 10 ** 6)} "
+                      f"Acceptance: {clean(row.acceptance, 10 ** 6)}")
     said.pop("label")
-    g = replace(original, id=0, epoch=0, origin=original.id, row=row.claim_key, authored=False, weak=False, said="",
+    g = replace(original, id=0, epoch=0, origin=row.original, row=row.claim_key, authored=False, weak=False, said="",
                 proof=(), idents=frozenset(), ending=None, **said)
-    reasons = readiness.assess(g.question, g.place, g.acceptance, staged.get(g.lane))
-    if row.duplicate:
-        reasons.append(("duplicate_question", "two rewrites ask this question: name the file or the symbol in it"))
-    if (g.question, g.place, g.acceptance) != (row.question, row.path.rstrip(" ."), row.acceptance) or \
-            max(len(q) - QUESTION_CHARS, len(path) - ANCHOR_CHARS, len(acc) - ACCEPTANCE_CHARS) > 0:
-        reasons.append(("not_plain_text", "it holds a marker, a secret, an invisible character or too much text"))
+    reasons = rewrite_problems(row, staged.get(g.lane))
     if reasons:
         return Part(g, "returned", reasons=reasons)
-    asked = [o for o in graph.goals.values() if o.id != original.id and relation(replace(g, id=-1), o, pol)[0] == "same"]
+    asked = [o for o in graph.goals.values() if o.row == row.claim_key and o.origin == row.original]
     done = [o for o in asked if answered(o)]
     if asked:
         return Part(g, "answered" if done else "asked", (done or asked)[-1].id)
-    return Part(g, "new")
+    # the same question, not linked to this rewrite (older, or asked elsewhere): a person decides
+    like = [o for o in graph.goals.values() if o.id not in (original.id, row.original)
+            and relation(replace(g, id=-1), o, pol)[0] == "same" and answered(o)]
+    return Part(g, "check", like[-1].id) if like else Part(g, "new")
 
 
 def stuck(it: "Item", graph: Graph, pol: Policy) -> Goal | None:
@@ -643,8 +644,9 @@ def _self_check(slate: bytes, expect: list[tuple]) -> None:
     with tempfile.TemporaryDirectory() as td:
         p = Path(td) / "slate.txt"
         p.write_bytes(slate)
-        got = [(r["gid"], r["question"], r["anchor"], r["claim_key"]) for r in load_gate().parse_slate(p)]
-    if got != expect:
+        parsed = load_gate().parse_slate(p)
+        got = [(r["gid"], r["question"], r["anchor"], r["claim_key"]) for r in parsed]
+    if got != expect or any(r["malformed"] for r in parsed):
         raise ArtexDistillError(f"rendered slate does not read back through slate_gate ({len(got)} of {len(expect)} goals)")
 
 
@@ -682,7 +684,7 @@ def rewrite_row(it: Item, reasons: list, graph: Graph, lane: Mapping, limit: int
             "attempts": it.attempts, "reason_unproven": it.cls, **side(g, QUESTION_CHARS), "not_ready": reasons_row(reasons),
             "candidate_files": candidate_files(it, graph, lane, staged),
             "known_facts": known_facts(it, graph, clean(g.anchor, ANCHOR_CHARS), clean(g.question, QUESTION_CHARS), lane, limit),
-            "returned": [dict(side(p.goal, QUESTION_CHARS), not_ready=reasons_row(p.reasons))
+            "returned": [dict(side(p.goal, QUESTION_CHARS), original=p.goal.origin, not_ready=reasons_row(p.reasons))
                          for p in it.parts if p.state == "returned"],
             "write": {"to": "<data-dir>/inputs/rewrites/<name>.jsonl, one line per narrow goal",
                       "line": {"original": g.id, "question": "", "path": "", "acceptance": ""},
@@ -699,7 +701,7 @@ def render(items: list[Item], pairs: list[dict], graph: Graph, pol: Policy, stag
         return "proven" if answered(o) else "see label.jsonl" if o.id in unread else \
             "ended inconclusive" if o.ending else "not proven"
     todo = [(it, g) for it in items for g in ([it.goal] if it.disposition == "run" else
-                                              [p.goal for p in it.parts if p.state == "new"] if it.disposition == "split"
+                                              [p.goal for p in it.parts if p.state in ("new", "check")] if it.disposition == "split"
                                               else [])]
     for it in items:
         if it.disposition == "split" and any(p.state == "returned" for p in it.parts):
@@ -718,7 +720,11 @@ def render(items: list[Item], pairs: list[dict], graph: Graph, pol: Policy, stag
         for it, g in ((it, g) for it, g in todo if g.lane == lane):
             q, ck = clean(g.question, QUESTION_CHARS), claim_key(g.question)
             anchor, acc = clean(g.anchor, ANCHOR_CHARS), clean(g.acceptance, ACCEPTANCE_CHARS)
-            reasons = readiness.assess(g.question, g.place, g.acceptance, staged.get(lane))
+            # judged on exactly what is rendered: the anchor, not the place the goal mentions, and after any cut
+            reasons = readiness.assess(q, anchor, acc, staged.get(lane))
+            cut = [w for w, v in (("question", q), ("Path", anchor), ("acceptance", acc)) if v.endswith(" [cut]")]
+            if cut:
+                reasons.append(("too_long", f"cut to fit: {', '.join(cut)}; shorten it"))
             lookup = readiness.plain_lookup(g.question, g.place, g.acceptance)
             count.update([lane + ("/N" if reasons else "/G")])
             gid = f"N{count[lane + '/N']}" if reasons else f"G{count[lane + '/G']}"
@@ -732,7 +738,12 @@ def render(items: list[Item], pairs: list[dict], graph: Graph, pol: Policy, stag
             if lookup:
                 lines.append(f"# {gid} PLAIN LOOKUP, a script may do ({lookup}). Advice only.")
             if not g.id:
-                lines.append(f"# {gid} is a rewrite of goal {g.origin} (task {it.goal.task})")
+                lines.append(f"# {gid} is a rewrite of goal {g.origin}")
+                like = next((p.by for p in it.parts if p.goal is g and p.state == "check"), None)
+                if like is not None:
+                    o = graph.goals[like]
+                    lines.append(f"# {gid} CHECK FIRST: goal {o.id} (task {o.task}, {known_state(o)}) asks the same "
+                                 f"question and is not linked to this rewrite")
             for p in pairs if g.id else ():
                 if g.id in (p["a"], p["b"]):
                     o = graph.goals[p["b"] if p["a"] == g.id else p["a"]]
@@ -783,7 +794,10 @@ def render(items: list[Item], pairs: list[dict], graph: Graph, pol: Policy, stag
     def by_reason(d: str) -> dict:
         return dict(sorted(Counter(it.cls for it in items if it.disposition == d).items()))
     disp = Counter(it.disposition for it in items)
-    redacted = Counter(m for b in files.values() for m in re.findall(r"\[REDACTED:(\w+)\]", b.decode("utf-8")))
+    # only the fixed category names reach stdout: target text can write "[REDACTED:anything]" itself
+    known = {name for name, _ in recall.REDACTIONS}
+    redacted = Counter(m if m in known else "other" for b in files.values()
+                       for m in re.findall(r"\[REDACTED:(\w+)\]", b.decode("utf-8")))
     return files, {
         "candidates": {"open": sum(not (it.goal.weak or it.goal.ending) for it in items),
                        "weak_proof": sum(it.goal.weak for it in items),

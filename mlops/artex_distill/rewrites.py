@@ -22,7 +22,8 @@ from .anchors import CK_MARKER
 from .gate import load_gate
 
 # the goal numbers the slates used; any other "XYZ3:" is a subject ("DSP3: ...") and stays in the question
-LABEL = re.compile(r"^(?:\[ck:[0-9a-fA-F]+\]\s*)?(?:([GFMBCV]\d{1,3}[a-z]?):\s+)?(?:\[ck:[0-9a-fA-F]+\]\s*)?")
+# "G3: ..." as ARTEX wrote goals, "G3 | ..." as a slate line reads
+LABEL = re.compile(r"^(?:\[ck:[0-9a-fA-F]+\]\s*)?(?:([GFMBCV]\d{1,3}[a-z]?)(?::\s+|\s*\|\s*))?(?:\[ck:[0-9a-fA-F]+\]\s*)?")
 MARK = re.compile(r"\s*(?:\|\s*)?\b(Path|Source|Acceptance):\s*")
 
 
@@ -72,17 +73,58 @@ def load(folder: Path | None) -> tuple[list[Rewrite], int]:
     return [Rewrite(r.original, r.question, r.path, r.acceptance, twice[r.claim_key] > 1) for r in rows], bad
 
 
-class Links:
-    """ARTEX goal -> the rewrite it is."""
+def problems(row: Rewrite, staged=None) -> list[tuple[str, str]]:
+    """Why a rewrite cannot be taken, [(code, why)]; empty when it can. The one rule next-slate, recall and the
+    scorecard all use: the readiness check on exactly what would be rendered, one question per rewrite, plain text."""
+    from . import readiness
+    from .next_slate import ACCEPTANCE_CHARS, ANCHOR_CHARS, QUESTION_CHARS, clean, split_goal     # no import cycle
+    q, path, acc = (clean(x, 10 ** 6) for x in (row.question, row.path, row.acceptance))
+    said = split_goal(f"{q} Path: {path} Acceptance: {acc}")
+    out = readiness.assess(said["question"], said["anchor"], said["acceptance"], staged)
+    if row.duplicate:
+        out.append(("duplicate_question", "two rewrites ask this question: name the file or the symbol in it"))
+    if (said["label"], said["question"], said["place"], said["acceptance"]) != \
+            ("", row.question, row.path.rstrip(" ."), row.acceptance) or \
+            max(len(q) - QUESTION_CHARS, len(path) - ANCHOR_CHARS, len(acc) - ACCEPTANCE_CHARS) > 0:
+        out.append(("not_plain_text", "it holds a marker, a secret, an invisible character or too much text"))
+    return out
 
-    def __init__(self, rows: list[Rewrite]):
-        self.by_key = {r.claim_key: r for r in rows if not r.duplicate}
+
+def stated_place(text: str) -> str:
+    """The place the ``Path:`` (or ``Source:``) of a goal text names, or ''."""
+    parts = MARK.split(" ".join(text.split()))
+    for name, value in zip(parts[1::2], parts[2::2]):
+        if name in ("Path", "Source"):
+            return value.strip().rstrip(" .")
+    return ""
+
+
+class Links:
+    """ARTEX goal -> the rewrite it is. Only a rewrite that can be taken (``problems``) links, and only to a goal
+    created after its original, in the same lane, that names no other place. Anything else is no link: next-slate then
+    compares the goals as it compares any two, and lists a likely match for a person."""
+
+    def __init__(self, rows: list[Rewrite], lane_of=None):
+        """``lane_of``: node id -> lane, or None when it is not known."""
+        self.by_key = {r.claim_key: r for r in rows if not problems(r)}
+        self.lane_of = lane_of or (lambda node: None)
 
     def of(self, node: int, text: str | None) -> Rewrite | None:
-        """``text``: the goal as ARTEX has it. The original may ask the very same question, so only a goal created
-        after it can be its rewrite."""
         text = " ".join((text or "").split())
         m = CK_MARKER.search(text)
         r = self.by_key.get(m.group(1).lower()) if m else None
         r = r or self.by_key.get(claim_key(MARK.split(LABEL.sub("", text, count=1), 1)[0]))
-        return r if r and node > r.original else None
+        if not r or node <= r.original:
+            return None
+        lanes = self.lane_of(node), self.lane_of(r.original)
+        if None not in lanes and lanes[0] != lanes[1]:
+            return None
+        named = stated_place(text)
+        return None if named and named != stated_place(f"Path: {r.path}") else r
+
+
+def lanes_by_node(nodes, tasks, task_lane) -> dict:
+    """node id -> lane, the way next-slate assigns them: a task in no lane is a lane of its own."""
+    task_of = {t["exploration_id"]: t["id"] for t in tasks}
+    return {n["id"]: task_lane.get(task_of[n["exploration_id"]], f"task-{task_of[n['exploration_id']]}")
+            for n in nodes if n.get("exploration_id") in task_of}
