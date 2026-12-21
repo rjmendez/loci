@@ -35,6 +35,8 @@ wrapping = [
     "functools.cache",
     "contextmanager",
     "contextlib.contextmanager",
+    "asynccontextmanager",
+    "contextlib.asynccontextmanager",
     "wraps",
     "functools.wraps",
     "staticmethod",

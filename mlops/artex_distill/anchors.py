@@ -40,6 +40,12 @@ def is_binary(data: bytes) -> bool:
     return b"\0" in data[:4096]
 
 
+def subsystem_of(file: str | None) -> str | None:
+    """The top-level directory of a repo path; None for a file with no directory (the whole name is not one)."""
+    head, sep, _ = (file or "").partition("/")
+    return head if sep and head else None
+
+
 @dataclass(frozen=True)
 class Anchor:
     file: str
@@ -51,8 +57,8 @@ class Anchor:
         return f"{self.file}:{self.symbol}" if self.symbol else self.file
 
     @property
-    def subsystem(self) -> str:
-        return self.file.split("/", 1)[0]
+    def subsystem(self) -> str | None:
+        return subsystem_of(self.file)
 
 
 def verify_anchor(repo_root: Path | None, anchor: str | None) -> Anchor | None:

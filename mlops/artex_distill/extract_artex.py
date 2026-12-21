@@ -62,34 +62,41 @@ def load_sql(table: str) -> bytes:
     return text.encode("utf-8")
 
 
-def extract(raw_dir: Path, runner: Runner, argv: Sequence[str] | None = None,
-            timeout_s: float = 120.0, tables: Sequence[str] = TABLES) -> dict[str, dict]:
-    """Run every extract; write ``raw/artex_<table>.jsonl``. Returns {table: {rows, extract_sha256}}.
+def fetch(runner: Runner, argv: Sequence[str], timeout_s: float, table: str) -> tuple[list[dict], bytes]:
+    """Run one extract in memory: (rows, normalized JSONL bytes). Writes nothing.
 
     Raises on a non-zero exit, or on a line that is not a JSON object. The error names the table and
     the exit code only -- psql's stderr can quote values, so it is never included.
     """
+    res = runner(list(argv), load_sql(table), timeout_s)
+    if res.returncode != 0:
+        raise ArtexDistillError(f"extract {table}: psql exit {res.returncode} "
+                                f"({len(res.stderr)} bytes on stderr, not shown)")
+    body = res.stdout.replace(b"\r\n", b"\n")
+    lines = [ln for ln in body.split(b"\n") if ln.strip()]
+    rows = []
+    for n, ln in enumerate(lines, start=1):
+        try:
+            obj = json.loads(ln)
+        except ValueError:
+            obj = None
+        if not isinstance(obj, dict):
+            raise ArtexDistillError(f"extract {table}: line {n} is not a JSON object")
+        rows.append(obj)
+    return rows, b"".join(ln + b"\n" for ln in lines)
+
+
+def extract(raw_dir: Path, runner: Runner, argv: Sequence[str] | None = None,
+            timeout_s: float = 120.0, tables: Sequence[str] = TABLES) -> dict[str, dict]:
+    """Run every extract; write ``raw/artex_<table>.jsonl``. Returns {table: {rows, extract_sha256}}."""
     raw_dir = Path(raw_dir)
     raw_dir.mkdir(parents=True, exist_ok=True)
     argv = list(argv or psql_argv())
     out: dict[str, dict] = {}
     for table in tables:
-        res = runner(argv, load_sql(table), timeout_s)
-        if res.returncode != 0:
-            raise ArtexDistillError(f"extract {table}: psql exit {res.returncode} "
-                                    f"({len(res.stderr)} bytes on stderr, not shown)")
-        body = res.stdout.replace(b"\r\n", b"\n")
-        lines = [ln for ln in body.split(b"\n") if ln.strip()]
-        for n, ln in enumerate(lines, start=1):
-            try:
-                ok = isinstance(json.loads(ln), dict)
-            except ValueError:
-                ok = False
-            if not ok:
-                raise ArtexDistillError(f"extract {table}: line {n} is not a JSON object")
-        data = b"".join(ln + b"\n" for ln in lines)
+        rows, data = fetch(runner, argv, timeout_s, table)
         (raw_dir / f"artex_{table}.jsonl").write_bytes(data)
-        out[table] = {"rows": len(lines), "extract_sha256": hashlib.sha256(data).hexdigest()}
+        out[table] = {"rows": len(rows), "extract_sha256": hashlib.sha256(data).hexdigest()}
     return out
 
 
