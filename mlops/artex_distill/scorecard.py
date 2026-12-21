@@ -63,7 +63,8 @@ finished tasks that hold a sample of the measure. It opens above the threshold, 
 window holds different tasks and the value moved by ``material_change``, and is resolved ``fixed`` once the last ``resolve_after`` windows are
 each at or under the threshold. A measure without samples stays open, with one exception: the finding of a
 single tool is closed when nobody calls that tool any more, judged only on tasks that did work (not dead, at
-least one tool result). A measure a person closed
+least one tool result). tokens_per_proven_goal closes only when each window also holds ``window_min_tasks`` tasks
+that are not dead: a run that dies early costs little and proves nothing. A measure a person closed
 (wontfix, intentional, or superseded by something that is not this command's own replacement) or retracted is
 never stored again. A dry run, the default, writes nothing: no history, no start, no verdict, no Loci.
 """
@@ -393,7 +394,7 @@ def _is_number(v) -> bool:
 
 def _good_row(h: Mapping) -> bool:
     m, tools, refused = h.get("m"), h.get("tools"), h.get("refused")
-    return (type(h.get("task")) is int and type(h.get("created")) is int and _is_number(h.get("finished"))
+    return (type(h.get("task")) is int and type(h.get("created")) is int and isinstance(h.get("status"), str) and _is_number(h.get("finished"))
             and isinstance(h.get("kind"), str) and h.get("build_state") in ("attributed", "mixed", "unattributed")
             and isinstance(h.get("build"), str) == (h["build_state"] == "attributed")
             and isinstance(m, dict) and set(m) == set(MEASURES) and all(map(_is_pair, m.values()))
@@ -470,7 +471,8 @@ def merge(rows: Sequence[dict], tasks: Sequence[Mapping], history: Sequence[dict
             return True
         if k not in now:                                        # purged, or running again
             return live[k].get("removed") is True
-        if _empty(now[k]) and not _empty(h):                    # whatever its close time: its activity is gone
+        idle = live[k].get("status") == "failed" and live[k].get("first_epoch") is None      # it may still list goals
+        if (idle or _empty(now[k])) and not _empty(h):          # whatever its close time: its activity is gone
             return True
         lost = h["finished"] - now[k]["finished"]
         return lost > 0 or (lost == 0 and live[k].get("removed") is True)
@@ -741,7 +743,9 @@ def plan(rows: Sequence[Mapping], cfg: Mapping, bundle: Mapping) -> tuple[list[d
         was = _meta(folded.findings[live[-1]])
         before = was["value"] if _is_number(was.get("value")) else math.inf        # odd: never "moved"
         unused = [m.startswith("tool_errors.") and not w["of"] and len(w["tasks"]) >= cfg["window_tasks"] for w in ws]
-        if len(ws) == cfg["resolve_after"] and all(
+        dead = {r["task"] for r in use if r["m"]["tasks_dead"][0]}
+        alive = m != COST or all(len(set(w["tasks"]) - dead) >= cfg["window_min_tasks"] for w in ws)
+        if alive and len(ws) == cfg["resolve_after"] and all(
                 u or (w["value"] is not None and w["value"] <= rule["threshold"]) for u, w in zip(unused, ws)):
             state[m] = "resolve"
             acts.append({"do": "resolve", "measure": m, "rule": rule, "now": now, "old": live[-1],

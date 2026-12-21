@@ -48,6 +48,12 @@ Proving mutations (each run on its own, each turned the test above it red, each 
       self check not called.
   test_unchanged_content_writes_nothing
       8 digits are enough; always write.
+  test_only_old_untouched_drafts_are_removed
+      never prune; keep one fewer; oldest kept; any name; edited, added to or incomplete drafts removed.
+  test_unchanged_content_prunes_nothing
+      prune on every run.
+  test_a_goal_of_a_task_that_never_started_says_so
+      not marked; ended tasks marked; only the newest attempt looked at.
   test_cli_prints_aggregates_and_only_selects
       default slates: every file; default slates: none.
   test_a_listed_pair_says_when_the_other_goal_waits_for_a_label
@@ -111,6 +117,7 @@ Proving mutations (each run on its own, each turned the test above it red, each 
       goal numbers with labels not read.
 """
 import json
+import os
 import shutil
 from dataclasses import replace
 from datetime import datetime, timezone
@@ -954,6 +961,67 @@ def test_unchanged_content_writes_nothing(tmp_path):
     c = S.publish(out, {"x.txt": b"two"}, {"n": 1}, day2)
     assert c["written"] is True and c["dir"].startswith("20261222_")
     assert sorted(p.name for p in out.iterdir()) == sorted([a["dir"], c["dir"]])
+
+
+def _drafts(out, days):
+    """One draft per day of December, each written an hour after the one before."""
+    names = []
+    for n, d in enumerate(days):
+        names.append(S.publish(out, {"x.txt": f"{n}".encode()}, {}, datetime(2026, 12, d, tzinfo=timezone.utc))["dir"])
+        os.utime(out / names[-1] / "manifest.json", (3600 * n, 3600 * n))
+    return names
+
+
+def test_only_old_untouched_drafts_are_removed(tmp_path, monkeypatch):
+    monkeypatch.setattr(S, "KEEP", 99)
+    out = tmp_path / "next_slate"
+    names = _drafts(out, [1, 1, 1, 1, 2, 2, 2])
+    (out / names[0] / "x.txt").write_text("my anchors", encoding="utf-8")       # edited, same length or not
+    (out / names[1] / "notes.txt").write_text("mine", encoding="utf-8")
+    (out / names[2] / "x.txt").unlink()
+    for other in ("20261201_mine", "20261201_0123456", "keep"):
+        shutil.copytree(out / names[3], out / other)
+    (out / "20261201_01234567").write_text("a file", encoding="utf-8")
+    others = {"20261201_mine", "20261201_0123456", "keep", "20261201_01234567", *names[:3]}
+    monkeypatch.setattr(S, "KEEP", 3)
+    got = S.publish(out, {"x.txt": b"new"}, {}, datetime(2026, 12, 3, tzinfo=timezone.utc))
+    assert (got["written"], got["removed"]) == (True, 2)        # of the five untouched ones
+    assert {p.name for p in out.iterdir()} == {*others, *names[5:7], got["dir"]}
+    assert (out / names[0] / "x.txt").read_text(encoding="utf-8") == "my anchors"
+
+
+def test_unchanged_content_prunes_nothing(tmp_path, monkeypatch):
+    out = tmp_path / "next_slate"
+    names = _drafts(out, [1, 2, 3])
+    monkeypatch.setattr(S, "KEEP", 1)
+    got = S.publish(out, {"x.txt": b"0"}, {}, datetime(2026, 12, 4, tzinfo=timezone.utc))
+    assert (got["written"], got["dir"], got["removed"]) == (False, names[0], 0)
+    assert sorted(p.name for p in out.iterdir()) == sorted(names)
+    assert S.KEEP == 1
+
+
+def test_twenty_drafts_are_kept(tmp_path):
+    out = tmp_path / "next_slate"
+    names = _drafts(out, range(1, 23))
+    assert sorted(p.name for p in out.iterdir()) == names[2:]
+
+
+def test_a_goal_of_a_task_that_never_started_says_so(tmp_path):
+    ax = (Artex().goal(10, 1, "Is the lane mapped?", settled=False, status="created")
+          .goal(20, 2, "Is the lane mapped?").goal(21, 2, "Is the fan on?")
+          .goal(30, 3, "Who feeds the dog?", settled=False, status="created"))
+    for t in (1, 3):
+        ax.tasks[t].update(tool_calls=0, llm_calls=0)
+    ax.tasks[2]["status"] = "paused"                            # not over, but it did start
+
+    def marks():
+        return [ln for ln in rendered(ax, policy(tmp_path))[0]["slate_repo.txt"].decode("utf-8").splitlines()
+                if "never started" in ln]
+    # G1 also carries the attempt of task 1; G2 has nothing to cancel
+    assert marks() == ["# G1 task 1 exists but never started: cancel it first",
+                       "# G3 task 3 exists but never started: cancel it first"]
+    ax.tasks[1]["status"], ax.tasks[3]["status"] = "failed", "done"             # over, whatever it did
+    assert marks() == []
 
 
 def test_cli_prints_aggregates_and_only_selects(tmp_path, monkeypatch, capsys):

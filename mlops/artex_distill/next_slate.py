@@ -26,6 +26,9 @@ marked in the slate, and drops nothing.
 
 All ARTEX text is model output quoting target data. It is redacted, stripped of control characters, put on
 one line and cut before it reaches a file; stdout carries counts and hashes only.
+
+Unchanged content writes nothing. A new draft removes older ones beyond the newest ``KEEP``: only folders named
+like a draft whose files are exactly what the manifest lists. A draft someone edited or added to is kept.
 """
 from __future__ import annotations
 
@@ -51,6 +54,8 @@ from .ingest import _int, serves
 from .rows_common import dumps
 
 SCHEMA = "artex-next-slate/v1"
+KEEP = 20                      # drafts; one is written each time the content changes
+ENDED = ("done", "timeout", "failed")          # task states that need no cancelling
 RECORDED = "recorded_activity"
 QUESTION_CHARS = 1000
 ACCEPTANCE_CHARS = 1000
@@ -580,6 +585,9 @@ def render(items: list[Item], pairs: list[dict], graph: Graph, pol: Policy) -> t
                     lines.append(f"# {gid} CHECK FIRST: goal {o.id} (task {o.task}, "
                                  f"{'proven' if answered(o) else 'see label.jsonl' if o.id in unread else 'not proven'})"
                                  f" may be the same question: {p['why']}")
+            for t in sorted({graph.goals[i].task for i in it.attempts}):
+                if not started(graph.tasks[t]) and graph.tasks[t]["status"] not in ENDED:
+                    lines.append(f"# {gid} task {t} exists but never started: cancel it first")
             lines.append(f"{gid} | [ck:{ck}] {q} | Path: {anchor} | Acceptance: {acc}")
             expect.append((gid, q, anchor, ck))
             facts = known_facts(it, graph, anchor, q, meta, pol.max_known)
@@ -623,6 +631,33 @@ def render(items: list[Item], pairs: list[dict], graph: Graph, pol: Policy) -> t
 
 # ------------------------------------------------------------------ output
 
+def _untouched(d: Path) -> bool:
+    """The folder holds exactly the files its manifest lists, unchanged."""
+    try:
+        want = {n: f["sha256"] for n, f in json.loads((d / "manifest.json").read_text(encoding="utf-8"))["files"].items()}
+        return {p.name for p in d.iterdir()} == {*want, "manifest.json"} and all(
+            hashlib.sha256((d / n).read_bytes()).hexdigest() == s for n, s in want.items())
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return False
+
+
+def prune(out_root: Path, keep: int) -> int:
+    """Remove untouched drafts beyond the newest ``keep``; how many went. A folder in use stays for the next time."""
+    drafts = [d for d in out_root.iterdir() if re.fullmatch(r"\d{8}_[0-9a-f]{8}", d.name) and not d.is_symlink()
+              and d.is_dir() and _untouched(d)]
+    drafts.sort(key=lambda d: (d.name[:8], (d / "manifest.json").stat().st_mtime_ns), reverse=True)
+    gone = 0
+    for d in drafts[keep:]:
+        trash = Path(tempfile.mkdtemp(prefix=".tmp-", dir=out_root))
+        try:
+            os.replace(d, trash / d.name)                       # whole or not at all
+            gone += 1
+        except OSError:
+            pass
+        shutil.rmtree(trash, ignore_errors=True)
+    return gone
+
+
 def publish(out_root: Path, files: Mapping[str, bytes], body: Mapping, now: datetime) -> dict:
     """Write ``<date>_<sha8>/`` once. Content an earlier run already wrote leaves the disk untouched."""
     out_root = Path(out_root)
@@ -632,7 +667,7 @@ def publish(out_root: Path, files: Mapping[str, bytes], body: Mapping, now: date
                files={n: {"bytes": len(files[n]), "sha256": s} for n, s in shas.items()})
     for old in sorted(out_root.glob(f"*_{sha[:8]}/manifest.json")):
         if json.loads(old.read_text(encoding="utf-8")).get("content_sha256") == sha:
-            return dict(man, written=False, dir=old.parent.name)
+            return dict(man, written=False, dir=old.parent.name, removed=0)
     name = f"{now.strftime('%Y%m%d')}_{sha[:8]}"
     out_root.mkdir(parents=True, exist_ok=True)
     tmp = Path(tempfile.mkdtemp(prefix=".tmp-", dir=out_root))
@@ -644,7 +679,7 @@ def publish(out_root: Path, files: Mapping[str, bytes], body: Mapping, now: date
         os.replace(tmp, out_root / name)
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
-    return dict(man, written=True, dir=name)
+    return dict(man, written=True, dir=name, removed=prune(out_root, KEEP))
 
 
 def add_parser(sub) -> None:

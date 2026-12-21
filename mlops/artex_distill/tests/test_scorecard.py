@@ -278,6 +278,11 @@ def test_timeline_matches_labels_to_log_lines():
 def test_shipped_builds_file():
     labels, names = S.load_builds(CONFIG_DIR / "scorecard_builds.toml")
     by_start = dict(labels)
+    # the three starts around the WSL restart, 18:13:34Z, 18:16:47Z and 18:21:00Z; none is given for 16:58:01Z
+    assert [by_start[s] for s in (1797876814.0, 1797877007.0, 1797877260.0)] == ["sha256:65b933161e7a"] * 3
+    assert not [s for s in by_start if 1797872160 < s < 1797872300]
+    logged = [1797872281.409789, 1797876814.94277, 1797877007.89755, 1797877260.159317]
+    assert [i for s, i in S.timeline(logged, labels) if s in logged] == [None, *["sha256:65b933161e7a"] * 3]
     # 2026-12-21T01:08:49Z, the move to batch 96f3c0c, and the start before it
     assert by_start[1797815329.0] == "sha256:1f7de0bdebfd"
     assert by_start[1797814414.0] == "sha256:6eb9b68ce019"
@@ -663,6 +668,11 @@ def test_history_with_counts_outlives_a_failed_task_without_activity():
         assert S.merge([gone], live, [old]) == ([old], [])
         some = dict(row(7, finished=finished, tasks_dead=(1, 1), llm_failed=(4, 4)), status="failed")
         assert S.merge([some], live, [old]) == ([some], [some])
+    # it never started, yet its goals are listed: goals are no activity
+    listed = dict(row(7, finished=60, tasks_dead=(1, 1), goals_not_met=(3, 3)), status="failed")
+    never = [dict(live[0], status="failed", first_epoch=None)]
+    assert S.merge([listed], never, [old]) == ([old], [])
+    assert S.merge([listed], [dict(never[0], first_epoch=40.0)], [old]) == ([listed], [listed])
     first, later = (dict(row(7, finished=at, tasks_dead=(1, 1)), status="failed") for at in (50, 60))
     assert S.merge([later], live, [first]) == ([later], [later])              # neither has counts: the database wins
 
@@ -688,7 +698,7 @@ def test_history_survives_a_torn_line(tmp_path):
 
 
 @pytest.mark.parametrize("change", [
-    {"task": "7"}, {"finished": None}, {"finished": float("nan")}, {"kind": 3}, {"build_state": "odd"}, {"build": None},
+    {"task": "7"}, {"status": None}, {"finished": None}, {"finished": float("nan")}, {"kind": 3}, {"build_state": "odd"}, {"build": None},
     {"m": {}}, {"m": {**row(7)["m"], "tool_errors": [1]}}, {"m": {**row(7)["m"], "tool_errors": [1, "2"]}},
     {"tools": {"Read": 4}}, {"tools": None}, {"refused": {"prove_goal": 3}}, {"refused": {"Read": {}}}])
 def test_damaged_history_rows_are_not_used(change):
@@ -872,9 +882,32 @@ def test_a_task_without_samples_takes_no_place_in_a_window(tasks, closed):
         sync(fake, rows, cfg)[1]["goals_not_met"] == "keep"
 
 
+@pytest.mark.parametrize("dead_tokens", [9_000, 2_000_000])
+@pytest.mark.parametrize("tasks, closed", [
+    ("bgbbgb DDgDDDD bb", []), ("bgbbgb ggggggg", [10]), ("bgbbgb DgDgDgDggg", [16])])
+def test_cheap_dead_tasks_do_not_close_the_cost_finding(tasks, closed, dead_tokens):
+    """b: 10 M tokens per proven goal, g: 1 M, D: dead after ``dead_tokens``. The shipped config."""
+    cfg, fake, rows, got = S.load_config(CONFIG_DIR / "scorecard.toml"), Loci(), [], []
+    kinds = {"b": (0, (100_000_000, 10)), "g": (0, (10_000_000, 10)), "D": (1, (dead_tokens, 0))}
+    for i, c in enumerate(tasks.replace(" ", ""), start=1):
+        dead, cost = kinds[c]
+        rows.append(row(i, tasks_dead=(dead, 1), tokens_per_proven_goal=cost))
+        if sync(fake, rows, cfg)[1].get(S.COST) == "resolve":
+            got.append(i)
+    assert got == closed
+    assert S.COST in [s["metadata"]["measure"] for s in fake.stores]
+
+
 def test_a_failing_tool_in_a_dead_task_still_counts():
     rows = [row(i, tasks_dead=(1, 1), tools={"Read": [9, 9]}) for i in (1, 2)]
     assert sync(Loci(), rows)[1] == {"tasks_dead": "open", "tool_errors.Read": "open"}
+
+
+def test_a_measure_other_than_cost_closes_on_real_calls_of_dead_tasks():
+    fake, rows = Loci(), [row(i, tools={"Read": [9, 9]}) for i in (1, 2, 3)]
+    assert sync(fake, rows)[1] == {"tool_errors.Read": "open"}
+    rows += [row(i, tasks_dead=(1, 1), tools={"Read": [0, 9]}) for i in range(4, 10)]
+    assert sync(fake, rows)[1] == {"tasks_dead": "open", "tool_errors.Read": "resolve"}
 
 
 def test_too_few_windows_resolve_nothing():

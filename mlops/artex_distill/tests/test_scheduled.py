@@ -11,7 +11,12 @@ Mutations run by hand; each turned the named test red:
   * run_pass: never reset ``fails``                          -> test_the_warning_is_logged_once_and_a_good_pass_resets
   * _lock: always return the file                            -> test_a_second_pass_does_nothing_while_one_runs
   * run_step: ignore the timeout                             -> test_a_step_over_its_time_is_a_failure
-  * default_steps: drop ``--write`` from recall              -> test_default_steps_are_real_subcommands
+  * default_steps: drop ``--write`` from recall or scorecard -> test_default_steps_are_real_subcommands
+  * default_steps: recall back to 1800 s                     -> test_the_limits_fit_into_the_hour
+  * run_step: pipes instead of files                         -> test_a_child_left_behind_does_not_hold_the_pass
+  * _result: no case for scorecard / next-slate              -> test_the_new_steps_leave_their_counts
+  * run_pass: warn before saving / save only once            -> the two tests on an unwritable health file
+  * _previous: do not catch OverflowError                    -> test_an_odd_health_file_does_not_stop_the_count
 """
 from __future__ import annotations
 
@@ -19,6 +24,7 @@ import json
 import os
 import subprocess
 import sys
+import time
 
 import pytest
 
@@ -91,7 +97,8 @@ def test_warn_reports_whether_windows_took_it(monkeypatch):
                         "/D", "m"]
 
 
-@pytest.mark.parametrize("content", ["null", "[]", '{"failures_in_a_row": "x"}', '{"failures_in_a_row": [1]}', "{"])
+@pytest.mark.parametrize("content", ["null", "[]", '{"failures_in_a_row": "x"}', '{"failures_in_a_row": [1]}', "{",
+                                     '{"failures_in_a_row": 1e999}'])
 def test_an_odd_health_file_does_not_stop_the_count(tmp_path, content):
     (tmp_path / "artex_ingest_health.json").write_text(content, encoding="utf-8")
     counts = []
@@ -114,6 +121,62 @@ def test_the_health_file_is_written_once_the_reader_is_gone(tmp_path, monkeypatc
     monkeypatch.setattr(S.os, "replace", busy_twice)
     assert S.run_pass((("a", OK, 60),), tmp_path, lambda m: True) == 0
     assert (len(tries), health(tmp_path)["ok"]) == (3, True)
+
+
+def test_no_warning_is_sent_when_the_health_file_stays_unwritable(tmp_path, monkeypatch):
+    said: list[str] = []
+
+    def one_pass():
+        return S.run_pass((("a", BAD, 60),), tmp_path, lambda m: said.append(m) or True)
+    assert [one_pass(), one_pass()] == [1, 1]
+    tries = []
+
+    def in_use(a, b):
+        tries.append(1)
+        raise PermissionError("in use")
+    monkeypatch.setattr(S, "REPLACE_WAIT", 0)
+    with monkeypatch.context() as m:
+        m.setattr(S.os, "replace", in_use)
+        for _ in range(2):
+            with pytest.raises(PermissionError, match="in use"):
+                one_pass()
+    assert (said, len(tries), health(tmp_path)["failures_in_a_row"]) == ([], 2 * S.REPLACE_TRIES, 2)
+    assert one_pass() == 1                                      # writable again: the third failure is reported
+    assert (len(said), health(tmp_path)["alert"]) == (1, "logged")
+
+
+def test_the_state_is_saved_before_the_warning_and_after_it(tmp_path):
+    before = []
+    for _ in range(3):
+        S.run_pass((("a", BAD, 60),), tmp_path, lambda m: before.append(health(tmp_path)) or True)
+    (b,) = before
+    assert (b["alert"], b["failures_in_a_row"], b["steps"]) == ("pending", 3, {"a": {"exit": 3, "error": "no database"}})
+    assert health(tmp_path) == dict(b, alert="logged")
+
+
+def test_a_child_left_behind_does_not_hold_the_pass():
+    child = "import time; time.sleep(8)"
+    parent = [sys.executable, "-c", "import subprocess, sys, time\n"
+              f"subprocess.Popen([sys.executable, '-c', {child!r}]); time.sleep(8)"]
+    t = time.monotonic()
+    assert S.run_step(parent, 1.5) == {"exit": -1, "error": "timed out after 1.5s"}
+    assert time.monotonic() - t < 5                             # the child holds the output for 8 seconds
+
+
+def test_the_new_steps_leave_their_counts():
+    def result(out):
+        return S.run_step([sys.executable, "-c", f"print({json.dumps(out)!r})"], 60)
+    assert result({"loci": {"write": {"open": 1}, "plan": 2}, "warnings": ["w"], "all": 3}) == {
+        "exit": 0, "result": {"write": {"open": 1}, "warnings": ["w"]}}
+    assert result({"loci": "unreachable", "warnings": []}) == {"exit": 0, "result": None}
+    assert result({"dispositions": {"run": 4}, "written": True, "dir": "d", "removed": 1, "counts": 9}) == {
+        "exit": 0, "result": {"written": True, "dir": "d", "removed": 1, "dispositions": {"run": 4}}}
+
+
+def test_the_limits_fit_into_the_hour():
+    limits = [limit for _, _, limit in S.default_steps("D:/x", 7)]
+    assert limits == [1500, 480, 120, 600, 420]
+    assert sum(limits) == 3120                                  # 8 minutes left for the start, saves and the warning
 
 
 def test_a_step_runs_in_this_checkout_and_its_error_is_cut(tmp_path, monkeypatch):
@@ -145,10 +208,13 @@ def test_default_steps_are_real_subcommands(monkeypatch):
     got = []
     for name in ("run_recall", "run_ingest", "run_coverage_export"):
         monkeypatch.setattr(cli, name, lambda a, name=name: got.append((name, a)) or 0)
+    monkeypatch.setattr(cli.scorecard, "run", lambda a, *rest: got.append(("scorecard", a)) or 0)
+    monkeypatch.setattr(cli, "run_next_slate", lambda a, runner: got.append(("next-slate", a)) or {})
     steps = S.default_steps("D:/x", 7)
-    assert [cli.main(cmd[3:]) for _, cmd, _ in steps] == [0, 0, 0]
-    assert [name for name, _ in got] == ["run_recall", "run_ingest", "run_coverage_export"]
-    recall, ingest, export = (a for _, a in got)
-    assert (recall.write, recall.limit, ingest.write) == (True, 7, True)
-    assert [str(a.data_dir).replace("\\", "/") for a in (ingest, export)] == ["D:/x", "D:/x"]
+    assert [cli.main(cmd[3:]) for _, cmd, _ in steps] == [0] * 5
+    assert [name for name, _ in got] == ["run_recall", "run_ingest", "run_coverage_export", "scorecard", "next-slate"]
+    assert [name for name, _, _ in steps] == ["recall", "ingest", "coverage-export", "scorecard", "next-slate"]
+    recall, ingest, export, card, slate = (a for _, a in got)
+    assert (recall.write, recall.limit, ingest.write, card.write) == (True, 7, True, True)
+    assert [str(a.data_dir).replace("\\", "/") for a in (ingest, export, card, slate)] == ["D:/x"] * 4
     assert (S.ROOT / "mlops" / "artex_distill" / "scheduled.py").is_file()

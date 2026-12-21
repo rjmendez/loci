@@ -7,10 +7,15 @@ someone edits. Steps, each run even when an earlier one failed:
   recall --write      every ARTEX task -> investigation artex-results
   ingest --write      slate-stamped goals -> investigation bma360-firmware-coverage
   coverage-export     live coverage -> <data-dir>/inputs/coverage.jsonl
+  scorecard --write   finished tasks -> <data-dir>/scorecard/ and one finding per measure over its threshold
+  next-slate          open and weakly proven goals -> a draft in <data-dir>/next_slate/; submits nothing
+The step limits add up to 52 minutes: the scheduled task ends a pass after an hour. A step writes to files, not
+pipes, because a wsl.exe left behind by a killed step would keep a pipe open and the pass waiting.
 A second pass started while one runs exits 0 and does nothing. State: ~/.loci/artex_ingest_health.json. After
 ALERT_AFTER failed passes in a row one Windows Application warning is logged (source LociOpsLogs, id 903; that
 source is already registered, and registering a new one needs elevation). A warning that could not be logged is
-recorded as ``"alert": "failed"`` and tried again on the next failed pass.
+recorded as ``"alert": "failed"`` and tried again on the next failed pass. The state is saved as ``"pending"``
+before the warning is sent, so a state file that cannot be written stops the pass, not its memory of a warning.
 Exit codes: 0 every step passed or another pass is running, 1 a step failed.
 """
 from __future__ import annotations
@@ -21,6 +26,7 @@ import json
 import os
 import subprocess
 import sys
+import tempfile
 import time
 from collections.abc import Callable, Sequence
 from pathlib import Path
@@ -34,9 +40,11 @@ Steps = Sequence[tuple[str, list[str], int]]
 
 def default_steps(data_dir: str, limit: int) -> Steps:
     base = [sys.executable, "-m", "mlops.artex_distill"]
-    return (("recall", [*base, "recall", "--write", "--limit", str(limit)], 1800),
-            ("ingest", [*base, "ingest", "--data-dir", data_dir, "--write"], 600),
-            ("coverage-export", [*base, "coverage-export", "--data-dir", data_dir], 120))
+    return (("recall", [*base, "recall", "--write", "--limit", str(limit)], 1500),
+            ("ingest", [*base, "ingest", "--data-dir", data_dir, "--write"], 480),
+            ("coverage-export", [*base, "coverage-export", "--data-dir", data_dir], 120),
+            ("scorecard", [*base, "scorecard", "--data-dir", data_dir, "--write"], 600),
+            ("next-slate", [*base, "next-slate", "--data-dir", data_dir], 420))
 
 
 def _lock(path: Path):
@@ -56,21 +64,30 @@ def _lock(path: Path):
     return f
 
 
+def _result(out: dict):
+    """What the health file keeps of a step's output: counts only."""
+    if "dispositions" in out:                                   # next-slate
+        return {k: out.get(k) for k in ("written", "dir", "removed", "dispositions")}
+    if isinstance(out.get("loci"), dict):                       # scorecard
+        return {"write": out["loci"].get("write"), "warnings": out.get("warnings")}
+    return out.get("write") or out.get("counts")
+
+
 def run_step(cmd: list[str], timeout: float) -> dict:
+    with tempfile.TemporaryFile() as out, tempfile.TemporaryFile() as err:
+        try:
+            code = subprocess.run(cmd, cwd=ROOT, stdout=out, stderr=err, timeout=timeout, stdin=subprocess.DEVNULL,
+                                  creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)).returncode
+        except subprocess.TimeoutExpired:
+            return {"exit": -1, "error": f"timed out after {timeout:g}s"}
+        said, failed = (f.seek(0) or f.read().decode("utf-8", "replace") for f in (out, err))
+    r: dict = {"exit": code}
     try:
-        p = subprocess.run(cmd, cwd=ROOT, capture_output=True, text=True, encoding="utf-8", errors="replace",
-                           timeout=timeout, stdin=subprocess.DEVNULL,
-                           creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
-    except subprocess.TimeoutExpired:
-        return {"exit": -1, "error": f"timed out after {timeout:g}s"}
-    r: dict = {"exit": p.returncode}
-    try:
-        out = json.loads(p.stdout)
-        r["result"] = out.get("write") or out.get("counts")
-    except (ValueError, AttributeError):
+        r["result"] = _result(json.loads(said))
+    except (ValueError, AttributeError, TypeError):
         pass
-    if p.returncode:
-        r["error"] = p.stderr.strip()[-400:]
+    if code:
+        r["error"] = failed.strip()[-400:]
     return r
 
 
@@ -89,7 +106,7 @@ def _previous(health: Path) -> tuple[int, str | None, str | None]:
     try:
         h = json.loads(health.read_text(encoding="utf-8"))
         return int(h.get("failures_in_a_row") or 0), h.get("last_ok"), h.get("alert")
-    except (OSError, ValueError, TypeError, AttributeError):
+    except (OSError, ValueError, TypeError, AttributeError, OverflowError):
         return 0, None, None
 
 
@@ -119,12 +136,14 @@ def run_pass(steps: Steps, state_dir: Path, alert: Callable[[str], bool] = warn)
         done = {name: run_step(cmd, timeout) for name, cmd, timeout in steps}
         bad = [name for name, r in done.items() if r["exit"] != 0]
         fails, last_ok, alerted = (fails + 1, last_ok, alerted) if bad else (0, started, None)
-        if fails >= ALERT_AFTER and alerted != "logged":
-            said = alert(f"ARTEX to Loci ingest failed {fails} passes in a row ({', '.join(bad)}); last ok {last_ok}")
-            alerted = "logged" if said else "failed"
+        due = fails >= ALERT_AFTER and alerted != "logged"
         now = {"ok": not bad, "started": started, "finished": dt.datetime.now().isoformat(timespec="seconds"),
-               "last_ok": last_ok, "failures_in_a_row": fails, "alert": alerted, "steps": done}
+               "last_ok": last_ok, "failures_in_a_row": fails, "alert": "pending" if due else alerted, "steps": done}
         _save(health, now)
+        if due:
+            said = alert(f"ARTEX to Loci ingest failed {fails} passes in a row ({', '.join(bad)}); last ok {last_ok}")
+            now["alert"] = "logged" if said else "failed"
+            _save(health, now)
         print(json.dumps(now))
         return 1 if bad else 0
 
