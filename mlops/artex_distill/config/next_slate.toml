@@ -9,6 +9,16 @@ max_failures = 2
 pair_overlap = 0.4
 max_known_per_goal = 12
 
+# Fixed text at the top of every slate: what earlier runs lost evidence or time to.
+how_to_work = [
+  "Evidence is one raw tool output line, copied exactly: no joining of lines with \" | \", no path:line prefix the tool did not print, no \"...\".",
+  "Batch the re-verification of several goals into one intent.",
+  "Read SOURCE_COMMIT.txt once per task, not once per goal.",
+  "Use absolute paths; an intent's working directory is not the staged tree.",
+  "Staged trees have no .git: do not run git commands on them.",
+  "Send one JSON object per tool call.",
+]
+
 # Never a goal: SLATE_TEMPLATE_v1 forbids a per-task "repo present" goal (checked once at slate-build time).
 not_a_goal = ['^is the repo present in the sandbox\b']
 
@@ -56,11 +66,19 @@ b = 2866
 same = true
 why = "task 17 is the G1+G4 backfill of task 12: goal_map.toml joins 852 to T-FW-E G4 and the rerun slate carries G4's claim key 0ad19aae"
 
+# A person's verdict on one goal, usually from label.jsonl: "answered" drops it, "rerun" puts it in the slate
+# (a [[blocker]] still holds it).
+#   [[verdict]]
+#   goal = 2912
+#   is = "answered"
+#   why = "fact 3032 lists all eight images"
+
 # Tasks that audit the same staged target. One slate file per lane; a task in no lane gets its own, with the
-# target line left for a person.
+# target line left for a person. source_slates: the authored slates whose anchors these tasks' goals may take.
 [[lane]]
 name = "fw-repo"
-tasks = [7, 8, 9, 10, 15, 23, 24, 25, 26]
+source_slates = ["T-FW-D-rendered.txt", "lane1-open-rendered.txt", "lane2-cyclone-rendered.txt", "lane3-vendorapp-rendered.txt"]
+tasks = [7, 8, 9, 10, 15, 23, 24, 25, 26, 27]
 title = "Firmware repo: open and weakly proven goals"
 target = "[targetless] Read-only claim audit of rjmendez/bma360dx-firmware at commit 65e11051a92cc576ec1aaf0caee168a4cf95f673. No device, host or network contact. Write nothing except facts."
 repo = "bma360dx-firmware"
@@ -68,6 +86,7 @@ commit = "65e11051a92cc576ec1aaf0caee168a4cf95f673"
 
 [[lane]]
 name = "sharc-image"
+source_slates = ["T-FW-E-rendered.txt", "T-FW-E-rerun-G1G4.txt"]
 tasks = [12, 17]
 title = "SHARC+ B01 image: weakly proven goals"
 target = "[targetless] Read-only ghidra-sharc static disassembly / PcodeEmulator analysis of the staged sharc_image/sharc2g.ldr (sha256 2eb18f841b5f298c2b1839db782ee821b677c40641aa8ea8f2ebc9862a6a5b24). No device or host contact; no writes to the image."
@@ -76,6 +95,7 @@ commit = "65e11051a92cc576ec1aaf0caee168a4cf95f673"
 
 [[lane]]
 name = "vendor-images"
+source_slates = ["task19-cyclone-images-rendered.txt", "task20-vendor-app-images-rendered.txt"]
 tasks = [21, 22]
 title = "Vendor images: weakly proven goals"
 target = "[targetless] Read-only analysis of the vendor images staged under vendor/. No device, host or network contact. Write nothing except facts."
