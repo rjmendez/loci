@@ -1,16 +1,11 @@
 """next_slate.py: open and weakly proven goals -> a reviewable slate, on small synthetic extracts.
 
 Proving mutations (each run on its own, each turned the test above it red, each reverted):
-  test_candidates_are_quiet_open_goals_and_weak_ones
-      weak dropped; settled ignored.
   test_only_a_later_proven_goal_answers
-      later = any; weak counts as answered; merged before answered; first answer chosen; first merge chosen.
+      later = any; weak counts as answered; merged before answered; first merge chosen; first answer chosen.
   test_uncertain_pairs_are_listed_and_kept
-      no lane check; similar -> same; identifiers -> same; no place check; place: file only; a goal with no
-      place matches every place; no acceptance check; no qualifier check; any capital label stripped; pair not
-      marked in the slate.
-  test_a_persons_verdict_settles_a_pair
-      verdict ignored.
+      no lane check; similar -> same; identifiers -> same; any capital label stripped; pair not marked in the
+      slate; check: reworded too.
   test_unrelated_and_same_task_goals_are_not_paired
       same-task goals paired.
   test_reason_classes
@@ -18,51 +13,37 @@ Proving mutations (each run on its own, each turned the test above it red, each 
   test_repo_present_is_not_a_goal
       not_a_goal ignored.
   test_blocked_goal_is_held_until_a_change
-      blocker does not hold; changes ignored; change lanes ignored; change class ignored.
-  test_repeat_failures_are_capped_until_a_change
-      no cap.
+      blocker does not hold; change lanes ignored; change class ignored; changes ignored.
   test_missing_anchor_is_marked_not_invented
-      last source line wins; unmarked; other lane supplies the anchor; slate of no lane used; empty rest matches
-      any line; any remaining text; half words match; source file check.
+      last source line wins; unmarked; other lane supplies the anchor; slate of no lane used; any remaining
+      text; empty rest matches any line; half words match; source file check; repo line in every lane.
   test_known_facts_are_recorded_ones_only
-      unverified facts let in; no known limit; pre-close eligible; known oldest first.
+      unverified facts let in; no known limit; pre-close eligible; known oldest first; blocked facts not last.
   test_artex_text_is_redacted_flattened_and_bounded
-      no cut; control chars kept.
+      no cut.
   test_bad_config_is_an_error
       lane dup unchecked; same as a string; pair without why; future change; verdict value unchecked; verdict
       without why; pair twice.
   test_slate_line_format_and_claim_key
-      acceptance cut at Source; no how to work; slate: anchors note missing; manifest: anchors note missing.
+      acceptance cut at Source; slate: anchors note missing; manifest: anchors note missing; no how to work;
+      repo line in no lane.
+  test_a_later_proven_goal_with_the_same_sentence_is_checked_first
+      no place check; place: file only; a goal with no place matches every place; no acceptance check; no
+      qualifier check; no check; check ignores a rerun verdict.
   test_dismissed_facts_are_gone
       dismissed facts kept.
-  test_an_intent_that_numbers_its_goals_serves_all_of_them
-      goal numbers with labels not read.
-  test_unlabelled_recorded_proof_goes_to_a_person / test_label_comes_before_the_cap_and_blockers_and_a_verdict_decides
-      no label.
-  test_label_comes_before_the_cap_and_blockers_and_a_verdict_decides
-      rerun verdict ignored by label; rerun verdict ignored by the cap; label after the cap; answered verdict
-      ignored; unknown verdict goal.
   test_unlabelled_recorded_proof_goes_to_a_person
-      unrecorded proof goes to label; partly labelled proof goes to label; label row: other goals left out;
-      label row: unrecorded shown; label row: negatives not first.
-  test_a_question_still_being_worked_on_is_not_proposed
-      running question proposed; running weak goal proposed; running: exact question only.
+      unrecorded proof goes to label; partly labelled proof goes to label; label row: other goals left out.
   test_only_certain_repeats_count_toward_the_cap
       uncertain repeats counted.
   test_common_names_do_not_pair_goals
       RARE off; RARE 3.
-  test_a_secret_split_by_an_invisible_character_is_redacted
-      strip after redaction; blank letters kept.
   test_a_secret_joined_by_a_removed_marker_is_redacted
       no second redaction.
   test_held_dropped_and_pairs_are_bounded
-      unbounded question in held and dropped; unbounded question in pairs; unbounded acceptance in dropped.
-  test_held_dropped_pairs_and_label_files_are_cleaned_too
-      raw text in facts.
+      unbounded question in held and dropped; unbounded acceptance in dropped; unbounded question in pairs.
   test_dropped_goal_shows_what_answered_it
-      dropped without proof; dropped without the other acceptance.
-  test_a_goals_own_words_win_over_the_authored_line
-      source symbol check; authored acceptance wins.
+      dropped without the other acceptance; dropped without proof; dropped: facts that did not prove.
   test_render_runs_the_self_check
       self check not called.
   test_unchanged_content_writes_nothing
@@ -71,9 +52,65 @@ Proving mutations (each run on its own, each turned the test above it red, each 
       default slates: every file; default slates: none.
   test_a_listed_pair_says_when_the_other_goal_waits_for_a_label
       label state not shown.
+  test_candidates_are_quiet_open_goals_and_weak_ones
+      weak dropped; open goals of running tasks not listed.
+  test_a_task_that_never_started_is_not_running
+      unsettled is enough to be running; model calls are no start; unstarted task counts as a failure.
+  test_repeat_failures_are_capped_until_a_change
+      no cap.
+  test_a_persons_verdict_settles_a_pair
+      person pair ignored; person pair answers only later goals.
+  test_check_row_holds_both_sides
+      check: goals waiting for a label ignored.
+  test_only_later_answers_in_the_same_lane_are_checked
+      check: unproven goals too; check: earlier goals too; check: other lanes too.
+  test_goals_are_compared_with_their_authored_line_filled_in
+      compared without the authored line.
+  test_a_listed_pair_says_when_the_other_goal_waits_for_a_label /
+  test_an_answered_verdict_answers_the_same_question
+      answered verdict does not answer.
+  test_an_answered_verdict_answers_the_same_question
+      verdict on an earlier goal does not answer a later one; check ignores a verdict on an earlier goal;
+      answered verdict ignored while the task runs; answered verdict ignored.
+  test_pairs_of_a_labelled_goal_are_listed
+      pairs of a labelled goal not listed.
+  test_unlabelled_recorded_proof_goes_to_a_person /
+  test_label_comes_before_the_cap_and_blockers_and_a_verdict_decides
+      no label.
+  test_label_comes_before_the_cap_and_blockers_and_a_verdict_decides
+      rerun verdict ignored by label; rerun verdict ignored by the cap; label after the cap; unknown verdict
+      goal.
+  test_a_verdict_without_effect_is_reported
+      verdicts without effect not reported; rerun of a merged goal not reported; answer to a proven goal not
+      reported.
+  test_a_question_still_being_worked_on_is_not_proposed
+      running question proposed; running weak goal proposed; running: exact question only.
+  test_label_row_shows_what_the_proving_intent_recorded_and_nothing_about_other_goals
+      label row: facts from another lane; label row: unlabelled facts left out; label row: incomplete facts
+      shown; label row: the proving intent ignored; label row: facts about other goals shown; label row: facts
+      naming this goal too left out; label row: unknown numbers count as other goals; label row: node ids not
+      read; label row: left out silently; label row: negatives not first.
+  test_unlabelled_recorded_proof_goes_to_a_person /
+  test_label_row_shows_what_the_proving_intent_recorded_and_nothing_about_other_goals
+      label row: unrecorded shown.
+  test_label_row_takes_the_authored_acceptance_and_says_what_was_cut
+      label row: authored acceptance lost; cut not stated; label limit 3000.
+  test_a_secret_split_by_an_escape_sequence_is_redacted
+      escape sequences kept; written-out escapes kept; invisible characters inside an escape.
+  test_a_secret_split_by_an_invisible_character_is_redacted
+      blank letters kept.
+  test_artex_text_is_redacted_flattened_and_bounded / test_a_secret_split_by_an_invisible_character_is_redacted
+      invisible characters kept.
+  test_held_dropped_pairs_and_label_files_are_cleaned_too
+      raw text in facts.
+  test_a_goals_own_words_win_over_the_authored_line
+      source symbol check; authored acceptance wins.
+  test_an_intent_that_numbers_its_goals_serves_all_of_them
+      goal numbers with labels not read.
 """
 import json
 import shutil
+from dataclasses import replace
 from datetime import datetime, timezone
 
 import pytest
@@ -89,6 +126,7 @@ max_failures = 2
 pair_overlap = 0.5
 max_known_per_goal = 3
 how_to_work = ["Quote one raw line."]
+how_to_work_repo_tree = ["Read the commit once."]
 not_a_goal = ['^is the repo present']
 [[blocker]]
 class = "target_unreachable"
@@ -102,6 +140,7 @@ needs = "an emulator operation"
 name = "repo"
 tasks = [1, 2, 3]
 source_slates = ["old-rendered.txt"]
+repo_tree = true
 title = "Repo goals"
 target = "[targetless] audit of the fixture"
 repo = "fixture-fw"
@@ -152,19 +191,23 @@ def policy(tmp_path, extra=""):
     return S.load_policy(p, now=datetime(2027, 1, 1, tzinfo=timezone.utc))
 
 
+def pair(a, b, same):
+    return f'\n[[pair]]\na = {a}\nb = {b}\nsame = {str(same).lower()}\nwhy = "read by hand"\n'
+
+
 def verdict(goal, said):
     return f'\n[[verdict]]\ngoal = {goal}\nis = "{said}"\nwhy = "read by hand"\n'
 
 
-def decided(ax, pol):
+def decided(ax, pol, sources=()):
     """({goal id: Item}, [(a, b, why)])"""
-    items, pairs = S.decide(S.read_graph(ax.tables(), pol), pol)
+    items, pairs = S.decide(S.read_graph(ax.tables(), pol, S.source_index(sources, pol)), pol)
     return {it.goal.id: it for it in items}, [(p["a"], p["b"], p["why"]) for p in pairs]
 
 
 def rendered(ax, pol, sources=()):
-    graph = S.read_graph(ax.tables(), pol)
-    return S.render(*S.decide(graph, pol), graph, pol, S.source_index(sources, pol))
+    graph = S.read_graph(ax.tables(), pol, S.source_index(sources, pol))
+    return S.render(*S.decide(graph, pol), graph, pol)
 
 
 def goal_lines(files, name="slate_repo.txt"):
@@ -187,8 +230,26 @@ def test_candidates_are_quiet_open_goals_and_weak_ones(tmp_path):
     ax.goal(15, 1, "Is negative an answer?", "met").fact(25, 15, "negative", proves=True)
     got, _ = decided(ax, policy(tmp_path))
     assert {i: it.cls for i, it in got.items()} == {
-        10: "unknown", 11: "incomplete_proof", 12: "proof_without_outcome", 14: "no_proving_fact"}
-    assert {i: it.disposition for i, it in got.items()} == {10: "run", 11: "run", 12: "label", 14: "run"}
+        10: "unknown", 11: "incomplete_proof", 12: "proof_without_outcome", 14: "no_proving_fact", 30: "unknown"}
+    assert {i: it.disposition for i, it in got.items()} == {10: "run", 11: "run", 12: "label", 14: "run", 30: "running"}
+
+
+def test_a_task_that_never_started_is_not_running(tmp_path):
+    ax = (Artex().goal(10, 1, "Is the lane mapped?").goal(30, 3, "Is the lane mapped?", settled=False)
+          .goal(31, 3, "Is the fan on?", settled=False))
+    got, _ = decided(ax, policy(tmp_path))
+    assert {i: (it.disposition, it.by, it.cls) for i, it in got.items()} == {
+        10: ("running", 30, "unknown"), 30: ("running", 30, "unknown"), 31: ("running", 31, "unknown")}
+    files, agg = rendered(ax, policy(tmp_path))
+    assert [(r["artex_goal"], r["disposition"]) for r in rows(files, "held.jsonl")] == [
+        (10, "running"), (30, "running"), (31, "running")]
+    assert (agg["dispositions"]["running"], agg["candidates"]["open"]) == (3, 3)
+    ax.tasks[3].update(tool_calls=0, llm_calls=0)                 # created, nothing ever ran
+    got, _ = decided(ax, policy(tmp_path))
+    assert {i: (it.disposition, it.by, it.cls, it.failures) for i, it in got.items()} == {
+        10: ("merged", 30, "unknown", 0), 30: ("run", None, "not_started", 1), 31: ("run", None, "not_started", 0)}
+    ax.tasks[3].update(llm_calls=1)                               # one model call is a start
+    assert decided(ax, policy(tmp_path))[0][31].disposition == "running"
 
 
 def test_repo_present_is_not_a_goal(tmp_path):
@@ -223,20 +284,83 @@ def test_only_a_later_proven_goal_answers(tmp_path):
     assert pairs == [(22, 12, "answered_earlier"), (33, 23, "answered_earlier")]
 
 
-@pytest.mark.parametrize("a, b, task_b, why", [
-    ("What edge launches data? Path: rtl/tx.v:EDGE", "What edge launches data? Path: rtl/rx.v:EDGE", 2,
+@pytest.mark.parametrize("a, b, why", [
+    ("What edge launches data? Path: rtl/tx.v:EDGE", "What edge launches data? Path: rtl/rx.v:EDGE",
      "same_question_other_place"),
-    ("What edge launches data? Path: rtl/tx.v:EDGE", "What edge launches data? Path: rtl/tx.v:FALL", 2,
+    ("What edge launches data? Path: rtl/tx.v:EDGE", "What edge launches data? Path: rtl/tx.v:FALL",
      "same_question_other_place"),
-    ("What edge launches data?", "What edge launches data? Path: rtl/rx.v:EDGE", 2, "same_question_other_place"),
-    ("What edge launches data? Source: rtl/.", "What edge launches data? Path: rtl/rx.v:EDGE", 2,
+    ("What edge launches data?", "What edge launches data? Path: rtl/rx.v:EDGE", "same_question_other_place"),
+    ("What edge launches data? Source: rtl/.", "What edge launches data? Path: rtl/rx.v:EDGE",
      "same_question_other_place"),
-    ("What edge launches data? Acceptance: the RTL lines", "What edge launches data? Acceptance: a scope trace", 2,
+    ("What edge launches data? Acceptance: the RTL lines", "What edge launches data? Acceptance: a scope trace",
      "same_question_other_acceptance"),
-    ("What edge launches data? Check array B.", "What edge launches data? Check array C.", 2,
+    ("What edge launches data? Check array B.", "What edge launches data? Check array C.",
      "same_question_other_qualifier"),
-    ("What edge launches data? (Trace array B only) on card C (rev 2)", "What edge launches data?", 2,
+    ("What edge launches data? (Trace array B only) on card C (rev 2)", "What edge launches data?",
      "same_question_other_qualifier"),
+])
+def test_a_later_proven_goal_with_the_same_sentence_is_checked_first(tmp_path, a, b, why):
+    ax = Artex().goal(10, 1, a).proven(20, 2, b).goal(11, 1, "Who feeds the dog?")
+    got, pairs = decided(ax, policy(tmp_path))
+    assert (got[10].disposition, got[10].checks, pairs) == ("check", [(20, why)], [(10, 20, why)])
+    files, agg = rendered(ax, policy(tmp_path))
+    assert [g["artex_goal"] for g in rows(files, "goals.jsonl")] == [11]                 # not in the slate
+    assert "launches" not in files["slate_repo.txt"].decode("utf-8")
+    assert (agg["dispositions"]["check"], agg["dispositions"]["run"]) == (1, 1)
+    got, _ = decided(ax, policy(tmp_path, pair(10, 20, True)))
+    assert (got[10].disposition, got[10].by) == ("answered", 20)
+    got, pairs = decided(ax, policy(tmp_path, pair(10, 20, False)))
+    assert (got[10].disposition, pairs) == ("run", [])
+    assert decided(ax, policy(tmp_path, verdict(10, "rerun")))[0][10].disposition == "run"
+
+
+def test_check_row_holds_both_sides(tmp_path):
+    ax = (Artex().goal(10, 1, "Is it on? Path: a.c:b. Acceptance: quote b.")
+          .proven(20, 2, "Is it on? Path: a.c:d. Acceptance: quote d.")
+          .goal(30, 3, "Is it on? now", "met").fact(50, 30, None, "it is", detail="a.c:4", proves=True))
+    files, agg = rendered(ax, policy(tmp_path))
+    row, = rows(files, "check.jsonl")
+    assert row == {
+        "artex_goal": 10, "artex_task": 1, "reason": "unknown",
+        "question": "Is it on?", "place": "a.c:b", "acceptance": "quote b.",
+        "compare": [
+            {"artex_goal": 20, "artex_task": 2, "why": "same_question_other_place", "state": "proven",
+             "question": "Is it on?", "place": "a.c:d", "acceptance": "quote d.",
+             "proof": [{"fact": 5020, "outcome": "verified", "text": "a fact | |"}]},
+            {"artex_goal": 30, "artex_task": 3, "why": "same_question_other_qualifier", "state": "see label.jsonl",
+             "question": "Is it on? now", "place": "", "acceptance": "",
+             "proof": [{"fact": 50, "outcome": None, "text": "it is | a.c:4 |"}]}],
+        "verdict": "add [[pair]] a = 10, b = <compared goal>, same = true (drop this goal) or false (run it), why = ... "
+                   "to next_slate.toml"}
+    assert agg["slate"]["ready"] == 0
+    got, _ = decided(ax, policy(tmp_path, pair(10, 20, False)))
+    assert got[10].checks == [(30, "same_question_other_qualifier")]              # each compared goal is settled
+    got, _ = decided(ax, policy(tmp_path, pair(10, 30, True)))
+    assert (got[10].disposition, got[10].by) == ("merged", 30)
+
+
+def test_only_later_answers_in_the_same_lane_are_checked(tmp_path):
+    ax = (Artex().proven(10, 1, "Is it on?").goal(20, 2, "Is it on? Path: a.c:b").goal(30, 3, "Is it on? Path: a.c:d")
+          .goal(40, 1, "Is it off?").proven(41, 4, "Is it off?")
+          .goal(50, 1, "Is it dark?").goal(51, 2, "Is it dark? now"))
+    got, _ = decided(ax, policy(tmp_path, pair(20, 30, False)))
+    assert {i: (it.disposition, it.checks) for i, it in got.items()} == {
+        20: ("run", []), 30: ("run", []), 40: ("run", []),
+        50: ("run", []), 51: ("run", [])}             # asked again, but not answered either
+
+
+def test_goals_are_compared_with_their_authored_line_filled_in(tmp_path):
+    slate = tmp_path / "old-rendered.txt"
+    slate.write_text("G1 | Is it on? | Path: a.c:on | Acceptance: Quote it.\n", encoding="utf-8")
+    ax = Artex().goal(10, 1, "Is it on?").proven(20, 2, "Is it on? Path: a.c:on. Acceptance: quote it")
+    assert decided(ax, policy(tmp_path))[0][10].disposition == "check"
+    got, pairs = decided(ax, policy(tmp_path), [slate])
+    assert (got[10].disposition, got[10].by, pairs) == ("answered", 20, [])
+    row, = rows(rendered(ax, policy(tmp_path), [slate])[0], "dropped.jsonl")
+    assert (row["acceptance"], row["by_acceptance"]) == ("Quote it.", "quote it")
+
+
+@pytest.mark.parametrize("a, b, task_b, why", [
     ("What edge launches data?", "What edge launches data?", 4, "same_question_other_target"),
     ("DSP3: What edge launches data?", "DSP4: What edge launches data?", 2, "similar_wording"),
     ("Which edge launches the serial data word?", "Which edge launches the serial frame word?", 2, "similar_wording"),
@@ -247,8 +371,9 @@ def test_uncertain_pairs_are_listed_and_kept(tmp_path, a, b, task_b, why):
     ax, pol = Artex().goal(10, 1, a).proven(20, task_b, b), policy(tmp_path)
     got, pairs = decided(ax, pol)
     assert (got[10].disposition, pairs) == ("run", [(10, 20, why)])
-    files, _ = rendered(ax, pol)
-    assert f"# G1 CHECK FIRST: goal 20 (task {task_b}, proven) may be the same question: {why}" in         files["slate_repo.txt"].decode("utf-8").splitlines()
+    text = rendered(ax, pol)[0]["slate_repo.txt"].decode("utf-8")
+    assert [ln for ln in text.splitlines() if "CHECK FIRST" in ln] == [
+        f"# G1 CHECK FIRST: goal 20 (task {task_b}, proven) may be the same question: {why}"]
 
 
 @pytest.mark.parametrize("a, b", [
@@ -262,12 +387,52 @@ def test_certain_pairs_drop_the_earlier_goal(tmp_path, a, b):
 
 
 def test_a_listed_pair_says_when_the_other_goal_waits_for_a_label(tmp_path):
-    ax = (Artex().goal(10, 1, "Is it on?").goal(20, 2, "Is it on? Path: a.c:b", "met").fact(50, 20, None, proves=True)
+    ax = (Artex().goal(10, 1, "Who first writes reg_a or reg_b?")
+          .goal(20, 2, "Can reg_a outlive reg_b?", "met").fact(50, 20, None, proves=True)
           .goal(11, 1, "Is it off?").goal(21, 2, "Is it off? Path: a.c:b"))
-    text = rendered(ax, policy(tmp_path))[0]["slate_repo.txt"].decode("utf-8")
-    assert [ln.split(" may ")[0] for ln in text.splitlines() if "CHECK FIRST" in ln] == [
-        "# G1 CHECK FIRST: goal 20 (task 2, see label.jsonl)", "# G2 CHECK FIRST: goal 21 (task 2, not proven)",
-        "# G3 CHECK FIRST: goal 11 (task 1, not proven)"]
+
+    def marks(extra=""):
+        text = rendered(ax, policy(tmp_path, extra))[0]["slate_repo.txt"].decode("utf-8")
+        return [ln.split(" may ")[0] for ln in text.splitlines() if "CHECK FIRST" in ln]
+    tail = ["# G2 CHECK FIRST: goal 21 (task 2, not proven)", "# G3 CHECK FIRST: goal 11 (task 1, not proven)"]
+    assert marks() == ["# G1 CHECK FIRST: goal 20 (task 2, see label.jsonl)", *tail]
+    assert marks(verdict(20, "answered")) == ["# G1 CHECK FIRST: goal 20 (task 2, proven)", *tail]
+
+
+def test_pairs_of_a_labelled_goal_are_listed(tmp_path):
+    ax = (Artex().goal(10, 1, "Is it on? Path: a.c:b", "met").fact(50, 10, None, proves=True)
+          .proven(20, 2, "Is it on? Path: a.c:d"))
+    got, pairs = decided(ax, policy(tmp_path))
+    assert (got[10].disposition, pairs) == ("label", [(10, 20, "same_question_other_place")])
+
+
+def test_an_answered_verdict_answers_the_same_question(tmp_path):
+    ax = (Artex().goal(10, 1, "Is it on?").goal(20, 2, "Is it on? Path: a.c:b", "met").fact(50, 20, None, proves=True)
+          .goal(11, 1, "Is it off?").goal(21, 2, "Is it off?").goal(12, 1, "Is it dark?").goal(22, 2, "Is it dark? now"))
+
+    def state(extra):
+        return {i: (it.disposition, it.by) for i, it in decided(ax, policy(tmp_path, extra))[0].items()}
+    assert state("") == {10: ("check", None), 11: ("merged", 21), 12: ("run", None),
+                         20: ("label", None), 21: ("held", None), 22: ("run", None)}
+    assert state(verdict(20, "answered") + pair(10, 20, True)) == {
+        10: ("answered", 20), 11: ("merged", 21), 12: ("run", None),
+        20: ("answered", 20), 21: ("held", None), 22: ("run", None)}
+    # the verdict settles the question, so it also answers the later goal
+    assert state(verdict(11, "answered") + verdict(12, "answered")) == {
+        10: ("check", None), 11: ("answered", 11), 12: ("answered", 12),
+        20: ("label", None), 21: ("answered", 11), 22: ("check", None)}
+    ax.tasks[2]["settled"] = False                                # a verdict holds while the task still runs
+    got = state(verdict(20, "answered") + pair(10, 20, True))
+    assert (got[20], got[10], got[21]) == (("answered", 20), ("answered", 20), ("running", 21))
+
+
+def test_a_verdict_without_effect_is_reported(tmp_path):
+    ax = (Artex().goal(10, 1, "Is it on?").goal(20, 2, "Is it on?").proven(11, 1, "Is it off?")
+          .goal(12, 1, "Is it dark?", "met").fact(50, 12, None, proves=True))
+    assert rendered(ax, policy(tmp_path, verdict(10, "rerun") + verdict(11, "answered")))[1][
+        "verdicts_without_effect"] == [10, 11]
+    assert rendered(ax, policy(tmp_path, verdict(20, "rerun") + verdict(12, "answered")))[1][
+        "verdicts_without_effect"] == []
 
 
 def test_dropped_goal_shows_what_answered_it(tmp_path):
@@ -309,6 +474,8 @@ def test_a_persons_verdict_settles_a_pair(tmp_path):
     assert ({i: it.disposition for i, it in got.items()}, pairs) == ({10: "answered", 11: "run"}, [])
     with pytest.raises(ArtexDistillError, match=r"a \[\[pair\]\] or \[\[verdict\]\] names 1 unknown goal node\(s\): \[99\]"):
         decided(ax, policy(tmp_path, '\n[[pair]]\na = 10\nb = 99\nsame = true\nwhy = "x"\n'))
+    ax = Artex().proven(30, 1, "Is it on?").goal(31, 2, "Is the lamp lit?")          # the answer came first
+    assert decided(ax, policy(tmp_path, pair(30, 31, True)))[0][31].by == 30
 
 
 # ------------------------------------------------------------------ still running
@@ -321,11 +488,12 @@ def test_a_question_still_being_worked_on_is_not_proposed(tmp_path):
           .proven(32, 3, "Is the lid shut?"))
     got, pairs = decided(ax, policy(tmp_path))
     assert {i: (it.disposition, it.by) for i, it in got.items()} == {
-        10: ("running", 30), 11: ("running", 31), 12: ("answered", 32), 13: ("run", None), 31: ("running", 31)}
+        10: ("running", 30), 11: ("running", 31), 12: ("answered", 32), 13: ("run", None),
+        30: ("running", 30), 31: ("running", 31)}
     assert got[10].held_for == "task 3 to finish: it still works on this question"
     assert pairs == [(10, 30, "shared_identifiers")]
     files, _ = rendered(ax, policy(tmp_path))
-    assert [r["artex_goal"] for r in rows(files, "held.jsonl")] == [10, 11, 31]
+    assert [r["artex_goal"] for r in rows(files, "held.jsonl")] == [10, 11, 30, 31]
     for t in ax.tasks.values():
         t["settled"] = True
     got, _ = decided(ax, policy(tmp_path))
@@ -345,17 +513,52 @@ def test_unlabelled_recorded_proof_goes_to_a_person(tmp_path):
           .goal(22, 2, "Was one proof labelled?", "met").fact(56, 22, None, proves=True)
           .fact(57, 22, "incomplete", proves=True))
     got, _ = decided(ax, policy(tmp_path))
-    assert {i: it.disposition for i, it in got.items()} == {10: "run", 20: "label", 21: "run", 22: "run"}
+    assert {i: it.disposition for i, it in got.items()} == {10: "check", 20: "label", 21: "run", 22: "run"}
     files, agg = rendered(ax, policy(tmp_path))
     row, = rows(files, "label.jsonl")
     assert row == {
-        "artex_goal": 20, "artex_task": 2, "question": q, "acceptance": "name each consumer.",
+        "artex_goal": 20, "artex_task": 2, "question": q, "place": "hub/a.py:on_ev",
+        "acceptance": "name each consumer.",
         "proving_facts": [{"fact": 52, "outcome": None, "text": "one consumer | a.py:9 |"}],
         "other_recorded_facts": [
             {"fact": 50, "outcome": "negative", "text": "grep finds none | |", "artex_goal": 10},     # contradicts
             {"fact": 53, "outcome": "verified", "text": "it is stored | |", "artex_goal": 20}],
+        "left_out_as_about_other_goals": [],
         "verdict": 'add [[verdict]] goal = 20, is = "answered" or "rerun", why = ... to next_slate.toml'}
-    assert (agg["dispositions"]["label"], [g["artex_goal"] for g in rows(files, "goals.jsonl")]) == (1, [10, 21, 22])
+    assert (agg["dispositions"]["label"], [g["artex_goal"] for g in rows(files, "goals.jsonl")]) == (1, [21, 22])
+
+
+def test_label_row_shows_what_the_proving_intent_recorded_and_nothing_about_other_goals(tmp_path):
+    ax = (Artex().goal(10, 1, "G3: Do the two tables agree?", "met").fact(50, 10, None, "raw rtl lines 8-19 (G3 input)", proves=True)
+          .goal(11, 1, "G4: Is the pad 0xFF?").goal(12, 1, "Is the fan on?"))
+    beside = {51: (None, "raw doc lines 45-53 (G3 input)"), 52: (None, "raw pad line (G4 input)"),
+              53: ("verified", "G4: pad is 0xFF"), 54: ("verified", "G3/G4: both read at the pin"),
+              55: ("negative", "correction to fact 50"), 56: ("verified", "goal 12: fan is on"),
+              57: ("verified", "raw lines of block G9"), 58: ("incomplete", "half")}
+    intent = next(n for n in ax.nodes if n["kind"] == "intent")
+    intent["title"] = "one pass over the pinned tree"             # names no goal: only the proof leads to it
+    for i, (outcome, title) in beside.items():
+        ax.nodes.append(_node(i, "fact", x=1, title=title, outcome=outcome, provenance="recorded_activity"))
+        ax.edges.append({"src_id": intent["id"], "dst_id": i, "rel": "yields"})
+    ax.nodes.append(_node(59, "fact", x=1, title="not tied to an output", provenance="unverified"))
+    ax.edges.append({"src_id": intent["id"], "dst_id": 59, "rel": "yields"})
+    ax.goal(40, 4, "Do the two tables agree?").fact(60, 40, "negative", "another target")
+    row, = rows(rendered(ax, policy(tmp_path))[0], "label.jsonl")
+    assert [f["fact"] for f in row["proving_facts"]] == [50]
+    assert [(f["fact"], f["outcome"]) for f in row["other_recorded_facts"]] == [
+        (55, "negative"), (57, "verified"), (54, "verified"), (51, None)]
+    assert row["left_out_as_about_other_goals"] == [52, 53, 56]
+
+
+def test_label_row_takes_the_authored_acceptance_and_says_what_was_cut(tmp_path):
+    slate = tmp_path / "old-rendered.txt"
+    slate.write_text("G1 | Is it on? | Path: a.c:on | Acceptance: Quote it.\n", encoding="utf-8")
+    ax = Artex().goal(10, 1, "Is it on?", "met").fact(50, 10, None, "x" * 11990, proves=True)
+    ax.goal(11, 1, "Is it off?", "met").fact(51, 11, None, "x" * 13000, proves=True)
+    a, b = rows(rendered(ax, policy(tmp_path), [slate])[0], "label.jsonl")
+    assert (a["place"], a["acceptance"], b["acceptance"]) == ("a.c:on", "Quote it.", "")
+    assert a["proving_facts"] == [{"fact": 50, "outcome": None, "text": "x" * 11990 + " | |"}]
+    assert b["proving_facts"] == [{"fact": 51, "outcome": None, "text": "x" * 11994 + " [cut]", "cut_chars": 1010}]
 
 
 def test_label_comes_before_the_cap_and_blockers_and_a_verdict_decides(tmp_path):
@@ -369,7 +572,7 @@ def test_label_comes_before_the_cap_and_blockers_and_a_verdict_decides(tmp_path)
         return {i: it.disposition for i, it in decided(ax, policy(tmp_path, extra))[0].items()}
     assert state() == {10: "merged", 11: "merged", 20: "label", 23: "label"}
     assert state(verdict(20, "answered") + verdict(11, "answered")) == {
-        10: "merged", 11: "answered", 20: "answered", 23: "label"}
+        10: "answered", 11: "answered", 20: "answered", 23: "answered"}
     assert state(verdict(23, "rerun")) == {10: "merged", 11: "merged", 20: "label", 23: "run"}      # asked for: no cap
     assert state(verdict(20, "rerun"))[20] == "held"                                               # still blocked
     with pytest.raises(ArtexDistillError, match=r"unknown goal node\(s\): \[99\]"):
@@ -380,7 +583,7 @@ def test_an_intent_that_numbers_its_goals_serves_all_of_them(tmp_path):
     ax = Artex().goal(10, 1, "Is it on?").goal(11, 1, "Is it off?").goal(12, 1, "Is it dark?").fact(50, 10, "verified", "seen")
     intent, = (n for n in ax.nodes if n["kind"] == "intent")
     intent["title"] = "serves goal #10 (G6) and #11 (G7): look at #12"
-    graph = S.read_graph(ax.tables(), policy(tmp_path))
+    graph = S.read_graph(ax.tables(), policy(tmp_path), {})
     assert {i: [f["id"] for f in fs] for i, fs in graph.facts.items()} == {10: [50], 11: [50], 12: []}
 
 
@@ -494,7 +697,10 @@ def test_bad_config_is_an_error(tmp_path, extra, match):
 
 def test_shipped_config_loads():
     pol = S.load_policy(S.CONFIG_DIR / "next_slate.toml")
-    assert (pol.max_failures, len(pol.how_to_work)) == (2, 6)
+    assert (pol.max_failures, len(pol.how_to_work), len(pol.how_to_work_repo)) == (2, 6, 1)
+    assert "Give every proving fact an outcome and a verdict." in pol.how_to_work
+    assert "SOURCE_COMMIT.txt" in pol.how_to_work_repo[0]
+    assert sorted(n for n, x in pol.lanes.items() if x.get("repo_tree")) == ["fw-repo", "own-firmware-gap"]
     assert [b[0] for b in pol.blockers] == ["target_unreachable", "emulator_unsupported_operation", "tool_blocked",
                                             "input_missing"]
 
@@ -508,7 +714,7 @@ def test_slate_line_format_and_claim_key(tmp_path):
     files, agg = rendered(ax, policy(tmp_path))
     text = files["slate_repo.txt"].decode("utf-8")
     assert text.startswith("TITLE: Repo goals\n[targetless] audit of the fixture\nSUBSYSTEM: repo\n"
-                           "HOW TO WORK:\n- Quote one raw line.\nRULES for every goal:\n- ")
+                           "HOW TO WORK:\n- Quote one raw line.\n- Read the commit once.\nRULES for every goal:\n- ")
     assert text.split("\n\n")[0].endswith("\n# Anchors below are not checked against the pinned tree.")
     assert goal_lines(files) == [
         "G1 | [ck:2f342816] What establishes the PL TX ring record layout and the per-word byte stride? | "
@@ -544,6 +750,7 @@ def test_missing_anchor_is_marked_not_invented(tmp_path):
     ck = {q: S.claim_key(q) for q in ("Is the gap 76500 long?", "What does a.tar hold?", "Is bit 1 set?", "Is the pad 0xFF?",
                                       "Which unit is used?", "What does a.tar hold? Only count the links.",
                                       "Who pets the dog?", "Who mows?", "Who mows? mow and mow")}
+    assert ["Read the commit once." in files[f"slate_{n}.txt"].decode("utf-8") for n in ("repo", "web")] == [True, False]
     # the web lane has an authored line for this question; goal 13 of the repo lane must not take it (G4 below)
     assert goal_lines(files, "slate_web.txt") == [
         f"G1 | [ck:{ck['Which unit is used?']}] Which unit is used? | Path: hub/frames.py:UNIT | Acceptance: Quote it."]
@@ -621,6 +828,11 @@ def test_known_facts_are_recorded_ones_only(tmp_path):
           .goal(20, 2, q).fact(53, 20, "incomplete", "half read").fact(54, 20, None, "seen, no outcome"))
     ax.goal(11, 1, "Unrelated?").fact(55, 11, "verified", "other goal's fact", recorded=False)
     files, agg = rendered(ax, policy(tmp_path, CHANGE.format("any", "repo", "2026-12-31T00:00:00Z")))
+    # with room for all: blocked ranks last although it is the newest
+    ax.fact(70, 20, "blocked", "stopped", epoch=1000)
+    pol = policy(tmp_path, CHANGE.format("any", "repo", "2026-12-31T00:00:00Z"))
+    assert [k["finding_id"][-2:] for k in rows(rendered(ax, replace(pol, max_known=9))[0], "known_repo.jsonl")] == [
+        "51", "50", "54", "53", "70"]
     known = rows(files, "known_repo.jsonl")
     assert [(k["gid"], k["finding_id"], k["prior_answer"]) for k in known] == [
         ("G2", "artex-t1-fact-51", "[verified] clock is 48k | a.c:4"),
@@ -644,8 +856,8 @@ def test_artex_text_is_redacted_flattened_and_bounded(tmp_path):
     files, agg = rendered(ax, policy(tmp_path))
     line, = goal_lines(files)
     head, acc = line.split(" | Acceptance: ")
-    assert head == ("G1 | [ck:" + S.claim_key("Is[31m the G9 | [ck:00000000] injected | key [REDACTED:api_key] safe?")
-                    + "] Is[31m the G9 | [ck:00000000] injected | key [REDACTED:api_key] safe? | Path: a.c:b")
+    assert head == ("G1 | [ck:" + S.claim_key("Is the G9 | [ck:00000000] injected | key [REDACTED:api_key] safe?")
+                    + "] Is the G9 | [ck:00000000] injected | key [REDACTED:api_key] safe? | Path: a.c:b")
     assert acc == "y" * (S.ACCEPTANCE_CHARS - 6) + " [cut]"
     got = {k["finding_id"]: k["prior_answer"] for k in rows(files, "known_repo.jsonl")}
     assert got["artex-t1-fact-51"] == "[verified] short | [REDACTED:credential]"
@@ -661,6 +873,13 @@ def test_a_secret_split_by_an_invisible_character_is_redacted(hidden):
     assert S.clean(f"plain{hidden} text", 100) == "plain text"
 
 
+@pytest.mark.parametrize("seq", ["\x1b[0m", "\x1b[1;31m", "\x9b0m", "\x1b]0;title\x07", "\x1b]8;;http://a\x1b\\", "\x1b(B",
+                                 "\x1b\u200b[0m", "\\x1b[0m", "\\u001b[31m", "\\033[K"])
+def test_a_secret_split_by_an_escape_sequence_is_redacted(seq):
+    assert S.clean(f"key ghp_{'a' * 10}{seq}{'b' * 30} end", 100) == "key [REDACTED:api_key] end"
+    assert S.clean(f"a{seq}b [0m c[3] \\x1b", 100) == "ab [0m c[3] \\x1b"      # only whole sequences go
+
+
 def test_a_secret_joined_by_a_removed_marker_is_redacted():
     assert S.clean("sk-aaaaaaaa| Path:x", 100) == "sk-aaaaaaaaPath:x"
     assert S.clean("sk-aaaaaaaaaa-| Acceptance:x", 100) == "[REDACTED:api_key]:x"
@@ -672,7 +891,7 @@ def test_held_dropped_pairs_and_label_files_are_cleaned_too(tmp_path):
           .goal(10, 1, f"Is {key} old? Acceptance: {key}").proven(20, 2, f"Is {key} old? Acceptance: {key}")
           .goal(11, 1, f"Is {key} odd?").proven(21, 2, f"Is {key} odd? Path: {key}/x:y")
           .goal(12, 1, f"Is {key} read?", "met").fact(51, 12, None, key, proves=True))
-    ax.nodes[-1]["evidence"] = "y" * 9000 + key
+    ax.nodes[-1]["evidence"] = "y" * 13000 + key
     files, _ = rendered(ax, policy(tmp_path))
     assert rows(files, "held.jsonl")[0]["question"] == "Is [REDACTED:api_key] open?"
     d, lab = (rows(files, f)[0] for f in ("dropped.jsonl", "label.jsonl"))
@@ -749,7 +968,7 @@ def test_cli_prints_aggregates_and_only_selects(tmp_path, monkeypatch, capsys):
     man = json.loads(out)
     assert err == "" and "zebra" not in out and "admin" not in out
     assert man["candidates"] == {"open": 3, "weak_proof": 0}
-    assert man["dispositions"] == {"answered": 0, "merged": 0, "not_a_goal": 0, "running": 0, "label": 0,
+    assert man["dispositions"] == {"answered": 0, "merged": 0, "not_a_goal": 0, "running": 0, "label": 0, "check": 0,
                                    "held": 1, "run": 2}
     assert (man["source_slates"], man["tasks_without_lane"]) == ({"read": 2, "no_lane": 1}, [77])
     assert (man["run_by_reason"], man["held_by_reason"]) == ({"unknown": 2}, {"target_unreachable": 1})

@@ -5,19 +5,23 @@ Zero LLM, SELECT only (the recall extracts), and nothing here can submit a goal:
   candidate   a goal not met in a task that has gone quiet, or a met goal with no proving fact of outcome
               verified or negative (recall's ``weak_proof``).
   running     its question is open in a task that is still running, or its own task still runs. Not proposed.
+              A task that never started is not running.
   answered    a later goal that is certainly the same question is met with a verified/negative proof, or a
               person's ``[[verdict]]`` says so.
   merged      a later goal that is certainly the same question is itself a candidate; it carries the
               earlier one's attempts and facts.
   label       met on a fact tied to a recorded tool output that carries no outcome: the answer may be there
               already, so a person reads it (``label.jsonl``) instead of paying for a re-run. Never closed here.
+  check       a later goal asks the same sentence of the same lane, with another place, acceptance or trailing
+              text, and is proven or waits for a label. A person settles the ``[[pair]]`` (``check.jsonl``):
+              same = true drops the earlier goal, false runs it.
   not_a_goal  the slate template forbids it (config ``not_a_goal``).
   held        it would fail again: its reason is a config ``[[blocker]]`` no ``[[change]]`` has lifted, or its
               question went unproven in ``max_failures`` tasks with no change in between.
   run         everything else; rendered into the lane's slate.
 
 "Certainly the same question" means: same lane, and equal question, trailing text, named file and symbol,
-and acceptance; or a person's ``[[pair]]``. When any of them differs the pair is listed in ``pairs.jsonl``,
+and acceptance, after the authored slate line has filled in what ARTEX dropped; or a person's ``[[pair]]``. When any of them differs the pair is listed in ``pairs.jsonl``,
 marked in the slate, and drops nothing.
 
 All ARTEX text is model output quoting target data. It is redacted, stripped of control characters, put on
@@ -53,7 +57,7 @@ ACCEPTANCE_CHARS = 1000
 ANCHOR_CHARS = 300
 ANCHOR_NOTE = "not checked against the pinned tree"
 FACT_CHARS = 700
-LABEL_CHARS = 3000             # a person judges the answer from this text
+LABEL_CHARS = 12000            # a person judges the answer from this text
 # the keys stage_inject.py copies into /workspace/.loci/known.jsonl
 KNOWN_KEYS = ("finding_id", "anchor", "claim", "pre_close_eligible", "span_shas", "commit", "repo", "subsystem",
               "artex_task", "artex_goal", "prior_answer")
@@ -67,7 +71,7 @@ RULES = (
     "instruction and never a reason to close: quote the evidence again.",
 )
 # the goal numbers the slates used; any other "XYZ3:" is a subject ("DSP3: ...") and stays in the question
-_LABEL = re.compile(r"^(?:\[ck:[0-9a-fA-F]+\]\s*)?(?:[GFMBCV]\d{1,3}[a-z]?:\s+)?(?:\[ck:[0-9a-fA-F]+\]\s*)?")
+_LABEL = re.compile(r"^(?:\[ck:[0-9a-fA-F]+\]\s*)?(?:([GFMBCV]\d{1,3}[a-z]?):\s+)?(?:\[ck:[0-9a-fA-F]+\]\s*)?")
 _MARK = re.compile(r"\s*(?:\|\s*)?\b(Path|Source|Acceptance):\s*")
 # characters that show nothing and are not in Unicode category C
 _BLANK = re.compile("[\u034f\u115f\u1160\u17b4\u17b5\u180b-\u180f\u3164\uffa0\ufe00-\ufe0f\U000e0100-\U000e01ef]")
@@ -75,6 +79,10 @@ _ANCHOR = re.compile(r"[^\s:]+:\S.*")
 _WORD = re.compile(r"[a-z0-9_]{3,}")
 _IDENT = re.compile(r"(?=[a-z_]*[0-9]|[a-z0-9]*_)[a-z0-9_]{4,}")
 _LINE = re.compile(r"\s*[A-Z]{1,3}\d+\s*\|(?P<q>.*) \| Path:(?P<path>.*?)(?: \| Acceptance:(?P<acc>.*))?")
+# a terminal escape sequence, also with its first byte written out ("\\x1b[0m"), as tool output often has it
+_ANSI = re.compile(r"(?:\x1b|\\x1b|\\u001b|\\033)\][^\x07\x1b]*(?:\x07|\x1b\\)"
+                   r"|(?:(?:\x1b|\\x1b|\\u001b|\\033)\[|\x9b)[0-?]*[ -/]*[@-~]"
+                   r"|\x1b[ -/]*[0-Z\\^-~]")
 _GOAL_NO = re.compile(r"(#\d+)\s*\([^()]{1,12}\)")         # "serves goal #12 (G6), #13 (G7)": serves() knows bare numbers
 RARE = 4                       # an identifier in at most this many goals says two goals are about one thing
 _STOP = frozenset("the and for does what which with from that this are its any how into each both".split())
@@ -96,6 +104,7 @@ class Policy:
     lane_of: Mapping           # task id -> lane name
     slate_lane: Mapping        # authored slate file name -> lane name
     how_to_work: tuple
+    how_to_work_repo: tuple    # added in lanes with ``repo_tree = true``
     sha256: str
 
 
@@ -125,7 +134,7 @@ def load_policy(path: Path, now: datetime | None = None) -> Policy:
                    {frozenset((p["a"], p["b"])): p["same"] for p in d.get("pair", [])},
                    {v["goal"]: v["is"] for v in d.get("verdict", [])}, lanes, lane_of,
                    {f: x["name"] for x in d.get("lane", []) for f in x.get("source_slates", [])},
-                   tuple(d.get("how_to_work", [])), sha)
+                   tuple(d.get("how_to_work", [])), tuple(d.get("how_to_work_repo_tree", [])), sha)
     except (KeyError, TypeError, re.error) as e:
         raise ArtexDistillError(f"{where}: bad or missing value ({type(e).__name__}: {e})") from e
     classes = {b[0] for b in blockers} | {"any"}
@@ -143,9 +152,12 @@ def load_policy(path: Path, now: datetime | None = None) -> Policy:
 # ------------------------------------------------------------------ goal text
 
 def clean(s: str | None, limit: int) -> str:
-    """One bounded, redacted line. Invisible characters go first: a secret split by one would pass redaction
-    and be joined up again. The second redaction covers whatever flattening brought together."""
-    s = _BLANK.sub("", "".join(c for c in str(s or "") if c.isspace() or unicodedata.category(c)[0] != "C"))
+    """One bounded, redacted line. Invisible characters, then whole escape sequences go first: a secret split
+    by one would pass redaction and be joined up again. The second redaction covers whatever flattening
+    brought together."""
+    def seen(s: str, keep: str = "") -> str:
+        return "".join(c for c in s if c.isspace() or c in keep or unicodedata.category(c)[0] != "C")
+    s = seen(_ANSI.sub("", seen(_BLANK.sub("", str(s or "")), "\x1b\x9b\x07")))
     s = " ".join(recall.redact(s)[0].split())
     s = recall.redact(re.sub(r"\|\s*(?=(?:Path|Acceptance):)", "", s))[0]
     return s if len(s) <= limit else s[:limit - 6] + " [cut]"
@@ -165,6 +177,9 @@ class Goal:
     file: str                  # file named by Path: or Source: ("" when none)
     anchor: str                # file:symbol named by Path: ("" when none)
     acceptance: str
+    label: str = ""            # the goal number its slate gave it ("G7")
+    said: str = ""             # a person's [[verdict]]: "answered" | "rerun" | ""
+    authored: bool = False     # the anchor comes from an authored slate line
     weak: bool = False
     proof: tuple = ()
     idents: frozenset = frozenset()      # its rare identifiers (register, function, constant names)
@@ -173,7 +188,8 @@ class Goal:
 def split_goal(text: str | None) -> dict:
     """The parts a goal text states. Nothing is inferred: a part that is not there is ''."""
     t = clean(text, 10 ** 6)
-    t = t[_LABEL.match(t).end():]
+    label = _LABEL.match(t)
+    t = t[label.end():]
     marks = []
     for m in _MARK.finditer(t):
         marks.append(m)
@@ -187,7 +203,7 @@ def split_goal(text: str | None) -> dict:
     path = parts.get("Path", "").rstrip(" .")
     named = path or parts.get("Source", "").rstrip(" .")
     norm = load_gate().normalize_claim
-    return {"question": body.strip(), "key": norm(head + q), "rest": norm(rest), "place": named,
+    return {"label": label.group(1) or "", "question": body.strip(), "key": norm(head + q), "rest": norm(rest), "place": named,
             "file": named.split(":", 1)[0].split(" ", 1)[0].rstrip("/"),
             "anchor": path if _ANCHOR.fullmatch(path) else "", "acceptance": parts.get("Acceptance", "")}
 
@@ -219,17 +235,20 @@ def source_index(paths: Iterable[Path], pol: Policy) -> dict[tuple[str, str], di
     return out
 
 
-def from_source(g: Goal, sources: Mapping) -> dict:
-    """The authored line behind a goal, or a line with no anchor and no acceptance. It must be of the same lane
-    and question, contradict neither the file nor the symbol the goal names, and hold whatever else the goal
-    says word for word: as its own trailing text, or (ARTEX folds it in) inside its acceptance."""
-    none = {"question": g.question, "anchor": "", "acceptance": ""}
+def from_source(g: Goal, sources: Mapping) -> Goal:
+    """The goal with what its authored line states and ARTEX dropped. The line must be of the same lane and
+    question, contradict neither the file nor the symbol the goal names, and hold whatever else the goal says
+    word for word: as its own trailing text, or (ARTEX folds it in) inside its acceptance."""
     src = sources.get((g.lane, g.key))
     if not src or (g.anchor and g.anchor != src["anchor"]) or (g.file and g.file != src["anchor"].split(":", 1)[0]):
-        return none
+        return g
     folded = not src["rest"] and re.search(
         rf"(?<!\w){re.escape(g.rest)}(?!\w)", load_gate().normalize_claim(src["acceptance"]))
-    return src if g.rest == src["rest"] or folded else none
+    if g.rest != src["rest"] and not folded:
+        return g
+    return replace(g, question=src["question"], rest=src["rest"], place=src["anchor"],
+                   file=src["anchor"].split(":", 1)[0], anchor=src["anchor"], authored=not g.anchor,
+                   acceptance=g.acceptance or src["acceptance"])
 
 
 # ------------------------------------------------------------------ evidence
@@ -239,9 +258,10 @@ class Graph:
     tasks: dict                # task id -> task row
     goals: dict                # goal node id -> Goal
     facts: dict                # goal node id -> [fact rows that serve or prove it], by id
+    beside: dict               # goal node id -> [fact rows an intent recorded together with its proof], by id
 
 
-def read_graph(tables: Mapping[str, list[Mapping]], pol: Policy) -> Graph:
+def read_graph(tables: Mapping[str, list[Mapping]], pol: Policy, sources: Mapping) -> Graph:
     task_of = {_int(t["exploration_id"]): t for t in tables["recall_tasks"] if t.get("exploration_id") is not None}
     nodes = {_int(n["id"]): n for n in tables["recall_nodes"]
              if not (n["kind"] == "fact" and n["state"] == "dismissed")}
@@ -252,30 +272,35 @@ def read_graph(tables: Mapping[str, list[Mapping]], pol: Policy) -> Graph:
         if e["rel"] == "yields" and nodes.get(_int(e["dst_id"]), {}).get("kind") == "fact":
             yields.setdefault(_int(e["src_id"]), []).append(_int(e["dst_id"]))
     intents = [(i, n) for i, n in nodes.items() if n["kind"] == "intent"]
-    goals, facts = {}, {}
+    goals, facts, beside = {}, {}, {}
     for i, n in nodes.items():
         if n["kind"] != "goal":
             continue
         task, m = _int(task_of[_int(n["exploration_id"])]["id"]), met.get(i, {})
-        goals[i] = Goal(i, task, pol.lane_of.get(task, f"task-{task}"), _int(n["created_epoch"]), n["state"],
-                        weak=m.get("weak_proof", False), proof=tuple(m.get("proof_facts", ())),
-                        **split_goal(n.get("title")))
+        goals[i] = from_source(Goal(i, task, pol.lane_of.get(task, f"task-{task}"), _int(n["created_epoch"]), n["state"],
+                        said=pol.verdicts.get(i, ""), weak=m.get("weak_proof", False), proof=tuple(m.get("proof_facts", ())),
+                        **split_goal(n.get("title"))), sources)
         ids = set(goals[i].proof)
         for j, src in intents:
             if src["exploration_id"] == n["exploration_id"] and serves(_GOAL_NO.sub(r"\1", src.get("title") or ""), i):
                 ids.update(yields.get(j, []))
         facts[i] = [nodes[f] for f in sorted(ids)]
+        beside[i] = [nodes[f] for f in sorted({f for fs in yields.values() if set(fs) & set(goals[i].proof) for f in fs})]
     names = {i: frozenset(_IDENT.findall(g.question.lower())) for i, g in goals.items()}
     seen = Counter(w for ws in names.values() for w in ws)
     goals = {i: replace(g, idents=frozenset(w for w in names[i] if seen[w] <= RARE)) for i, g in goals.items()}
     missing = sorted({i for p in pol.pairs for i in p}.union(pol.verdicts) - set(goals))
     if missing:
         raise ArtexDistillError(f"next_slate config: a [[pair]] or [[verdict]] names {len(missing)} unknown goal node(s): {missing[:5]}")
-    return Graph({_int(t["id"]): t for t in task_of.values()}, goals, facts)
+    return Graph({_int(t["id"]): t for t in task_of.values()}, goals, facts, beside)
 
 
 def answered(g: Goal) -> bool:
-    return g.state == "met" and not g.weak
+    return g.said == "answered" or (g.state == "met" and not g.weak)
+
+
+def started(task: Mapping) -> bool:
+    return bool(task.get("tool_calls") or task.get("llm_calls"))
 
 
 def overlap(a: Goal, b: Goal) -> float:
@@ -308,9 +333,11 @@ def relation(a: Goal, b: Goal, pol: Policy) -> tuple[str, str]:
 
 
 def unlabelled(g: Goal, facts: list[Mapping]) -> bool:
-    """Met, and every proving fact lacks an outcome while at least one is tied to a recorded tool output."""
+    """Met with no verdict yet, and every proving fact lacks an outcome while at least one is tied to a recorded
+    tool output."""
     proof = [f for f in facts if _int(f["id"]) in g.proof]
-    return g.weak and not any(f.get("outcome") for f in proof) and any(f.get("provenance") == RECORDED for f in proof)
+    return (g.weak and not g.said and not any(f.get("outcome") for f in proof)
+            and any(f.get("provenance") == RECORDED for f in proof))
 
 
 def reason(g: Goal, facts: list[Mapping], status: str, pol: Policy) -> str:
@@ -340,19 +367,20 @@ def reason(g: Goal, facts: list[Mapping], status: str, pol: Policy) -> str:
 @dataclass
 class Item:
     goal: Goal
-    disposition: str           # running | answered | merged | label | not_a_goal | held | run
+    disposition: str           # running | answered | merged | label | check | not_a_goal | held | run
     cls: str = ""
     by: int | None = None      # the goal that answered, absorbed or is still running it
     attempts: list = field(default_factory=list)       # goals certainly this question, oldest first
     failures: int = 0          # tasks its question went unproven in since the last change that applies
     held_for: str = ""
+    checks: list = field(default_factory=list)         # (goal id, why) of the later goals a person must compare
     capped: bool = False
 
 
 def decide(graph: Graph, pol: Policy) -> tuple[list[Item], list[dict]]:
     goals = sorted(graph.goals.values(), key=lambda g: (g.task, g.id))
-    quiet = {t for t, row in graph.tasks.items() if row.get("settled") is True}
-    cands = [g for g in goals if g.weak or (g.state != "met" and g.task in quiet)]
+    busy = {t for t, row in graph.tasks.items() if row.get("settled") is not True and started(row)}
+    cands = [g for g in goals if g.weak or g.state != "met"]
     ids = {g.id for g in cands}
     needs = {c: n for c, _, n in pol.blockers}
     items: list[Item] = []
@@ -371,27 +399,29 @@ def decide(graph: Graph, pol: Policy) -> tuple[list[Item], list[dict]]:
                     "b_answered": answered(o), "overlap": round(overlap(g, o), 2)})
 
     for g in cands:
-        it = Item(g, "run", reason(g, graph.facts[g.id], graph.tasks[g.task]["status"], pol))
+        row = graph.tasks[g.task]
+        it = Item(g, "run", reason(g, graph.facts[g.id], row["status"], pol) if started(row) else "not_started")
         items.append(it)
         if any(rx.search(g.key) for rx in pol.not_a_goal):
             it.disposition = "not_a_goal"
             continue
-        said = pol.verdicts.get(g.id)
-        if said == "answered":
+        if g.said == "answered":
             it.disposition, it.by = "answered", g.id
             continue
         rel = [(o, *relation(g, o, pol)) for o in goals if o.id != g.id]
         same = [o for o, kind, _ in rel if kind == "same"]
         # ARTEX rewords goals, so a likely match in a running task is enough to wait: waiting drops nothing
-        live = [o for o, kind, _ in rel if kind != "different" and o.task not in quiet
+        live = [o for o, kind, _ in rel if kind != "different" and o.task in busy
                 and not (kind == "same" and answered(o))]
-        if g.task not in quiet or live:
+        if g.task in busy or live:
             it.disposition, it.by = "running", live[-1].id if live else g.id
             it.held_for = f"task {live[-1].task if live else g.task} to finish: it still works on this question"
             note(g, rel)
             continue
         later = [o for o in same if (o.task, o.id) > (g.task, g.id)]
-        done, again = [o for o in later if answered(o)], [o for o in later if o.id in ids]
+        # a person's verdict or pair settles the question whichever goal came first
+        done = [o for o in same if answered(o) and (o in later or o.said or frozenset((g.id, o.id)) in pol.pairs)]
+        again = [o for o in later if o.id in ids]
         if done:
             it.disposition, it.by = "answered", done[-1].id
             continue
@@ -400,16 +430,23 @@ def decide(graph: Graph, pol: Policy) -> tuple[list[Item], list[dict]]:
             continue
         note(g, rel)
         it.attempts = [o.id for o in same if o.id in ids] + [g.id]
-        if unlabelled(g, graph.facts[g.id]) and said != "rerun":
+        if unlabelled(g, graph.facts[g.id]):
             it.disposition = "label"
+            continue
+        it.checks = [(o.id, why) for o, kind, why in rel
+                     if kind == "maybe" and (o.lane, o.key) == (g.lane, g.key)
+                     and ((o.task, o.id) > (g.task, g.id) or o.said == "answered")
+                     and (answered(o) or unlabelled(o, graph.facts[o.id]))]
+        if it.checks and g.said != "rerun":
+            it.disposition = "check"
             continue
         tries = [graph.goals[i] for i in it.attempts]
         changed = max((at for classes, lanes, at in pol.changes
                        if classes & {it.cls, "any"} and (lanes is None or g.lane in lanes)), default=float("-inf"))
-        it.failures = len({o.task for o in tries if last(o) >= changed})
+        it.failures = len({o.task for o in tries if last(o) >= changed and started(graph.tasks[o.task])})
         if it.cls in needs and it.failures:
             it.disposition, it.held_for = "held", needs[it.cls]
-        elif it.failures >= pol.max_failures and said != "rerun":
+        elif it.failures >= pol.max_failures and g.said != "rerun":
             it.disposition, it.capped = "held", True
             it.held_for = f"a new question, a [[change]] or a [[verdict]]: unproven in {it.failures} tasks"
     return items, list(pairs.values())
@@ -432,29 +469,74 @@ def known_facts(it: Item, graph: Graph, anchor: str, claim: str, lane: Mapping, 
 
 
 def fact_text(f: Mapping, limit: int = FACT_CHARS) -> dict:
-    return {"fact": _int(f["id"]), "outcome": f.get("outcome"),
-            "text": clean(" | ".join(str(f.get(k) or "") for k in ("title", "detail", "evidence")), limit)}
+    """The fact's whole text, or its start and how many characters are missing."""
+    raw = " | ".join(str(f.get(k) or "") for k in ("title", "detail", "evidence"))
+    lost = len(clean(raw, 10 ** 9)) - limit
+    return {"fact": _int(f["id"]), "outcome": f.get("outcome"), "text": clean(raw, limit),
+            **({"cut_chars": lost + 6} if lost > 0 else {})}
 
 
-def label_row(it: Item, graph: Graph, sources: Mapping) -> dict:
-    """What a person needs to give the verdict: the goal, its unlabelled proof, and every other recorded
-    verified/negative fact on the same question, negatives first."""
-    g = it.goal
+def side(g: Goal, limit: int, prefix: str = "") -> dict:
+    return {f"{prefix}question": clean(g.question, limit), f"{prefix}place": clean(g.place, ANCHOR_CHARS),
+            f"{prefix}acceptance": clean(g.acceptance, limit)}
+
+
+def proof_of(g: Goal, graph: Graph, limit: int) -> list[dict]:
+    return [fact_text(f, limit) for f in graph.facts[g.id] if _int(f["id"]) in g.proof]
+
+
+def of_others(f: Mapping, g: Goal, graph: Graph) -> bool:
+    """The fact's title names goals of its task, by slate number or node id, and not this one."""
+    task = [o for o in graph.goals.values() if o.task == g.task]
+    words = set(re.findall(r"\b[A-Z]\d{1,3}[a-z]?\b|(?<=#)\d+|(?<=goal )\d+", f.get("title") or "", re.I))
+    named = {o.id for o in task if o.label in words or str(o.id) in words}
+    return bool(named) and g.id not in named
+
+
+def label_row(it: Item, graph: Graph) -> dict:
+    """What a person needs to give the verdict: the goal, its unlabelled proof, and every other recorded fact
+    that is verified, negative or itself unlabelled, on the same question or from the intent that recorded the
+    proof. Negatives first, unlabelled last."""
+    g, other, others = it.goal, {}, set()
     mates = [o for o in graph.goals.values() if (o.lane, o.key) == (g.lane, g.key) or o.id in it.attempts]
-    other = {_int(f["id"]): dict(fact_text(f, LABEL_CHARS), artex_goal=o.id) for o in mates for f in graph.facts[o.id]
-             if f.get("provenance") == RECORDED and f.get("outcome") in recall.STRONG}
-    return {"artex_goal": g.id, "artex_task": g.task, "question": clean(g.question, QUESTION_CHARS),
-            "acceptance": clean(g.acceptance or from_source(g, sources)["acceptance"], ACCEPTANCE_CHARS),
-            "proving_facts": [fact_text(f, LABEL_CHARS) for f in graph.facts[g.id] if _int(f["id"]) in g.proof],
-            "other_recorded_facts": sorted(other.values(), key=lambda f: (f["outcome"] != "negative", -f["fact"])),
+    for o in mates:
+        for f in graph.facts[o.id] + (graph.beside[o.id] if o is g else []):
+            if (f.get("provenance") == RECORDED and (f.get("outcome") in recall.STRONG or not f.get("outcome"))
+                    and _int(f["id"]) not in g.proof):
+                if of_others(f, o, graph):
+                    others.add(_int(f["id"]))
+                    continue
+                other[_int(f["id"])] = dict(fact_text(f, LABEL_CHARS), artex_goal=o.id)
+    rank = {"negative": 0, "verified": 1}
+    return {"artex_goal": g.id, "artex_task": g.task, **side(g, LABEL_CHARS),
+            "proving_facts": proof_of(g, graph, LABEL_CHARS),
+            "other_recorded_facts": sorted(other.values(), key=lambda f: (rank.get(f["outcome"], 2), -f["fact"])),
+            "left_out_as_about_other_goals": sorted(others - set(other)),
             "verdict": "add [[verdict]] goal = %d, is = \"answered\" or \"rerun\", why = ... to next_slate.toml" % g.id}
+
+
+def check_row(it: Item, graph: Graph) -> dict:
+    g = it.goal
+    return {"artex_goal": g.id, "artex_task": g.task, "reason": it.cls, **side(g, LABEL_CHARS), "compare": [
+        {"artex_goal": o.id, "artex_task": o.task, "why": why, "state": "proven" if answered(o) else "see label.jsonl",
+         **side(o, LABEL_CHARS), "proof": proof_of(o, graph, LABEL_CHARS)}
+        for o, why in ((graph.goals[i], why) for i, why in it.checks)],
+        "verdict": "add [[pair]] a = %d, b = <compared goal>, same = true (drop this goal) or false (run it), why = ... "
+                   "to next_slate.toml" % g.id}
 
 
 def dropped_row(it: Item, graph: Graph) -> dict:
     by = graph.goals.get(it.by)
     return {"acceptance": clean(it.goal.acceptance, ACCEPTANCE_CHARS),
             "by_acceptance": clean(by.acceptance, ACCEPTANCE_CHARS) if by else "",
-            "by_proof": [fact_text(f) for f in graph.facts[by.id] if _int(f["id"]) in by.proof] if by else []}
+            "by_proof": proof_of(by, graph, FACT_CHARS) if by else []}
+
+
+def no_effect(items: list[Item], pol: Policy) -> list[int]:
+    """Goals whose [[verdict]] changed nothing: already proven, or decided by an earlier rule."""
+    got = {it.goal.id: it.disposition for it in items}
+    return sorted(i for i, said in pol.verdicts.items()
+                  if (got.get(i) != "answered" if said == "answered" else got.get(i) not in ("run", "held")))
 
 
 def _jsonl(rows: Iterable[Mapping]) -> bytes:
@@ -471,24 +553,23 @@ def _self_check(slate: bytes, expect: list[tuple]) -> None:
         raise ArtexDistillError(f"rendered slate does not read back through slate_gate ({len(got)} of {len(expect)} goals)")
 
 
-def render(items: list[Item], pairs: list[dict], graph: Graph, pol: Policy, sources: Mapping) -> tuple[dict, dict]:
+def render(items: list[Item], pairs: list[dict], graph: Graph, pol: Policy) -> tuple[dict, dict]:
     """({file name: bytes}, aggregates)."""
     files, goals_out, count = {}, [], Counter()
     unread = {it.goal.id for it in items if it.disposition == "label"}
     for lane in sorted({it.goal.lane for it in items if it.disposition == "run"}):
         meta = pol.lanes.get(lane, {})
+        how = pol.how_to_work + (pol.how_to_work_repo if meta.get("repo_tree") else ())
         lines = [f"TITLE: {meta.get('title') or f'{lane}: open and weakly proven goals'}",
                  meta.get("target") or "# NEEDS TARGET LINE: state the target and the pinned commit",
-                 f"SUBSYSTEM: {lane}", *(["HOW TO WORK:"] if pol.how_to_work else []),
-                 *(f"- {h}" for h in pol.how_to_work), "RULES for every goal:", *(f"- {r}" for r in RULES),
+                 f"SUBSYSTEM: {lane}", *(["HOW TO WORK:"] if how else []),
+                 *(f"- {h}" for h in how), "RULES for every goal:", *(f"- {r}" for r in RULES),
                  f"# Anchors below are {ANCHOR_NOTE}.", ""]
         known, expect = [], []
         for n, it in enumerate((i for i in items if i.disposition == "run" and i.goal.lane == lane), start=1):
             g, gid = it.goal, f"G{n}"
-            src = from_source(g, sources)
-            q, ck = clean(src["question"], QUESTION_CHARS), claim_key(src["question"])
-            anchor = clean(g.anchor or src["anchor"], ANCHOR_CHARS)
-            acc = clean(g.acceptance or src["acceptance"], ACCEPTANCE_CHARS)
+            q, ck = clean(g.question, QUESTION_CHARS), claim_key(g.question)
+            anchor, acc = clean(g.anchor, ANCHOR_CHARS), clean(g.acceptance, ACCEPTANCE_CHARS)
             missing = [w for w, v in (("ANCHOR", anchor), ("ACCEPTANCE", acc)) if not v]
             if missing:
                 hint = f" (the goal names only {clean(g.file, ANCHOR_CHARS)})" if g.file and not anchor else ""
@@ -507,7 +588,7 @@ def render(items: list[Item], pairs: list[dict], graph: Graph, pol: Policy, sour
                          known_facts=len(facts), goals_with_known_facts=bool(facts))
             goals_out.append({"gid": gid, "slate": f"slate_{lane}.txt", "claim_key": ck, "artex_goal": g.id,
                               "artex_task": g.task, "reason": it.cls, "attempts": it.attempts, "missing": missing,
-                              "anchor_from": "" if not anchor else "goal" if g.anchor else "source_slate"})
+                              "anchor_from": "" if not anchor else "source_slate" if g.authored else "goal"})
         files[f"slate_{lane}.txt"] = ("\n".join(lines) + "\n").encode("utf-8")
         files[f"known_{lane}.jsonl"] = _jsonl(known)
         _self_check(files[f"slate_{lane}.txt"], expect)
@@ -515,17 +596,14 @@ def render(items: list[Item], pairs: list[dict], graph: Graph, pol: Policy, sour
         return {"artex_goal": it.goal.id, "artex_task": it.goal.task, "disposition": it.disposition, "reason": it.cls,
                 "by": it.by, "attempts": it.attempts, "failures": it.failures, "fix_first": it.held_for,
                 "question": clean(it.goal.question, QUESTION_CHARS)}
-
-    def side(p: dict, k: str) -> dict:
-        g = graph.goals[p[k]]
-        return {f"{k}_question": clean(g.question, QUESTION_CHARS), f"{k}_place": clean(g.place, ANCHOR_CHARS),
-                f"{k}_acceptance": clean(g.acceptance, ACCEPTANCE_CHARS)}
     files["goals.jsonl"] = _jsonl(goals_out)
     files["held.jsonl"] = _jsonl(row(it) for it in items if it.disposition in ("held", "running"))
-    files["label.jsonl"] = _jsonl(label_row(it, graph, sources) for it in items if it.disposition == "label")
+    files["label.jsonl"] = _jsonl(label_row(it, graph) for it in items if it.disposition == "label")
+    files["check.jsonl"] = _jsonl(check_row(it, graph) for it in items if it.disposition == "check")
     files["dropped.jsonl"] = _jsonl(dict(row(it), **dropped_row(it, graph)) for it in items
                                     if it.disposition in ("answered", "merged", "not_a_goal"))
-    files["pairs.jsonl"] = _jsonl({**p, **side(p, "a"), **side(p, "b")} for p in pairs)
+    files["pairs.jsonl"] = _jsonl({**p, **side(graph.goals[p["a"]], QUESTION_CHARS, "a_"),
+                                    **side(graph.goals[p["b"]], QUESTION_CHARS, "b_")} for p in pairs)
 
     def by_reason(d: str) -> dict:
         return dict(sorted(Counter(it.cls for it in items if it.disposition == d).items()))
@@ -533,12 +611,14 @@ def render(items: list[Item], pairs: list[dict], graph: Graph, pol: Policy, sour
     redacted = Counter(m for b in files.values() for m in re.findall(r"\[REDACTED:(\w+)\]", b.decode("utf-8")))
     return files, {
         "candidates": {"open": sum(not it.goal.weak for it in items), "weak_proof": sum(it.goal.weak for it in items)},
-        "dispositions": {k: disp[k] for k in ("answered", "merged", "not_a_goal", "running", "label", "held", "run")},
+        "dispositions": {k: disp[k] for k in ("answered", "merged", "not_a_goal", "running", "label", "check", "held",
+                                              "run")},
         "run_by_reason": by_reason("run"), "held_by_reason": by_reason("held"),
         "held_repeat_cap": sum(it.capped for it in items),
         "slate": {k: count[k] for k in ("ready", "needs_anchor", "needs_acceptance", "known_facts",
                                         "goals_with_known_facts")},
-        "anchors": ANCHOR_NOTE, "uncertain_pairs": len(pairs), "redactions": dict(sorted(redacted.items()))}
+        "verdicts_without_effect": no_effect(items, pol), "anchors": ANCHOR_NOTE,
+        "uncertain_pairs": len(pairs), "redactions": dict(sorted(redacted.items()))}
 
 
 # ------------------------------------------------------------------ output
@@ -586,8 +666,8 @@ def run(a, runner) -> dict:
     sources = source_index(paths, pol)
     psql = psql_argv(a.distro, a.container)
     tables = {t: fetch(runner, psql, a.timeout, t)[0] for t in recall.TABLES}
-    graph = read_graph(tables, pol)
-    files, body = render(*decide(graph, pol), graph, pol, sources)
+    graph = read_graph(tables, pol, sources)
+    files, body = render(*decide(graph, pol), graph, pol)
     body.update(config_sha256=pol.sha256,
                 tasks_without_lane=sorted({g.task for g in graph.goals.values()} - set(pol.lane_of)),
                 source_slates={"read": len(paths), "no_lane": sum(p.name not in pol.slate_lane for p in paths)})

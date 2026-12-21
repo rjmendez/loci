@@ -13,11 +13,13 @@ max_known_per_goal = 12
 how_to_work = [
   "Evidence is one raw tool output line, copied exactly: no joining of lines with \" | \", no path:line prefix the tool did not print, no \"...\".",
   "Batch the re-verification of several goals into one intent.",
-  "Read SOURCE_COMMIT.txt once per task, not once per goal.",
   "Use absolute paths; an intent's working directory is not the staged tree.",
   "Staged trees have no .git: do not run git commands on them.",
   "Send one JSON object per tool call.",
+  "Give every proving fact an outcome and a verdict.",
 ]
+# Added in lanes with repo_tree = true.
+how_to_work_repo_tree = ["Read SOURCE_COMMIT.txt once per task, not once per goal."]
 
 # Never a goal: SLATE_TEMPLATE_v1 forbids a per-task "repo present" goal (checked once at slate-build time).
 not_a_goal = ['^is the repo present in the sandbox\b']
@@ -53,7 +55,8 @@ needs = "the audited tree staged where the worker can read it"
 #   at = 2026-12-22T09:00:00Z
 #   what = "egress proxy forwards to 172.17.0.2:3000; curl returned 200"
 
-# A person's verdict on two goals the text comparison cannot settle (ARTEX goal node ids).
+# A person's verdict on two goals the text comparison cannot settle (ARTEX goal node ids), usually from
+# check.jsonl or pairs.jsonl: same = true drops the goal the other one answers, false keeps both.
 [[pair]]
 a = 849
 b = 2865
@@ -74,9 +77,11 @@ why = "task 17 is the G1+G4 backfill of task 12: goal_map.toml joins 852 to T-FW
 #   why = "fact 3032 lists all eight images"
 
 # Tasks that audit the same staged target. One slate file per lane; a task in no lane gets its own, with the
-# target line left for a person. source_slates: the authored slates whose anchors these tasks' goals may take.
+# target line left for a person. source_slates: the authored slates whose anchors these tasks' goals may take. repo_tree: the target is a
+# staged repository tree.
 [[lane]]
 name = "fw-repo"
+repo_tree = true
 source_slates = ["T-FW-D-rendered.txt", "lane1-open-rendered.txt", "lane2-cyclone-rendered.txt", "lane3-vendorapp-rendered.txt"]
 tasks = [7, 8, 9, 10, 15, 23, 24, 25, 26, 27]
 title = "Firmware repo: open and weakly proven goals"
@@ -102,6 +107,7 @@ target = "[targetless] Read-only analysis of the vendor images staged under vend
 
 [[lane]]
 name = "own-firmware-gap"
+repo_tree = true
 tasks = [4, 5]
 title = "Own-firmware worktree: open and weakly proven goals"
 target = "[targetless] Read-only code review of the staged worktree feature/own-firmware-gap-2026-12-20 (commit df15348c). No device or host contact, no hardware writes. Write nothing except facts."
