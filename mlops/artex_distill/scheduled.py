@@ -8,7 +8,9 @@ someone edits. Steps, each run even when an earlier one failed:
   ingest --write      slate-stamped goals -> investigation bma360-firmware-coverage
   coverage-export     live coverage -> <data-dir>/inputs/coverage.jsonl
 A second pass started while one runs exits 0 and does nothing. State: ~/.loci/artex_ingest_health.json. After
-ALERT_AFTER failed passes in a row a Windows Application warning (source LociArtexIngest, id 902) is logged once.
+ALERT_AFTER failed passes in a row one Windows Application warning is logged (source LociOpsLogs, id 903; that
+source is already registered, and registering a new one needs elevation). A warning that could not be logged is
+recorded as ``"alert": "failed"`` and tried again on the next failed pass.
 Exit codes: 0 every step passed or another pass is running, 1 a step failed.
 """
 from __future__ import annotations
@@ -19,18 +21,20 @@ import json
 import os
 import subprocess
 import sys
+import time
 from collections.abc import Callable, Sequence
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 STATE_DIR = Path.home() / ".loci"
 ALERT_AFTER = 3
+REPLACE_TRIES, REPLACE_WAIT = 10, 0.5
 Steps = Sequence[tuple[str, list[str], int]]
 
 
 def default_steps(data_dir: str, limit: int) -> Steps:
     base = [sys.executable, "-m", "mlops.artex_distill"]
-    return (("recall", [*base, "recall", "--write", "--limit", str(limit)], 2700),
+    return (("recall", [*base, "recall", "--write", "--limit", str(limit)], 1800),
             ("ingest", [*base, "ingest", "--data-dir", data_dir, "--write"], 600),
             ("coverage-export", [*base, "coverage-export", "--data-dir", data_dir], 120))
 
@@ -70,35 +74,58 @@ def run_step(cmd: list[str], timeout: float) -> dict:
     return r
 
 
-def warn(message: str) -> None:
-    if sys.platform == "win32":
-        subprocess.run(["eventcreate", "/T", "WARNING", "/ID", "902", "/L", "APPLICATION", "/SO", "LociArtexIngest",
-                        "/D", message], capture_output=True, timeout=30, check=False)
+def warn(message: str) -> bool:
+    """True when the warning is in the Windows Application log."""
+    try:
+        return subprocess.run(["eventcreate", "/T", "WARNING", "/ID", "903", "/L", "APPLICATION", "/SO",
+                               "LociOpsLogs", "/D", message], capture_output=True, timeout=30,
+                              check=False).returncode == 0
+    except (OSError, subprocess.TimeoutExpired):
+        return False
 
 
-def run_pass(steps: Steps, state_dir: Path, alert: Callable[[str], None] = warn) -> int:
+def _previous(health: Path) -> tuple[int, str | None, str | None]:
+    """(failures in a row, last good pass, alert state) of the last pass; a missing or odd file counts as none."""
+    try:
+        h = json.loads(health.read_text(encoding="utf-8"))
+        return int(h.get("failures_in_a_row") or 0), h.get("last_ok"), h.get("alert")
+    except (OSError, ValueError, TypeError, AttributeError):
+        return 0, None, None
+
+
+def _save(health: Path, state: dict) -> None:
+    """Replace the file; on Windows that fails while a reader has it open, so try for about five seconds."""
+    tmp = health.with_suffix(".tmp")
+    tmp.write_text(json.dumps(state, indent=1), encoding="utf-8")
+    for left in range(REPLACE_TRIES - 1, -1, -1):
+        try:
+            os.replace(tmp, health)
+            return
+        except PermissionError:
+            if not left:
+                raise
+            time.sleep(REPLACE_WAIT)
+
+
+def run_pass(steps: Steps, state_dir: Path, alert: Callable[[str], bool] = warn) -> int:
     lock = _lock(state_dir / "artex_ingest.lock")
     if lock is None:
         print("another pass is running")
         return 0
     with lock:
         health = state_dir / "artex_ingest_health.json"
-        try:
-            prev = json.loads(health.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            prev = {}
+        fails, last_ok, alerted = _previous(health)
         started = dt.datetime.now().isoformat(timespec="seconds")
         done = {name: run_step(cmd, timeout) for name, cmd, timeout in steps}
         bad = [name for name, r in done.items() if r["exit"] != 0]
-        fails = int(prev.get("failures_in_a_row") or 0) + 1 if bad else 0
+        fails, last_ok, alerted = (fails + 1, last_ok, alerted) if bad else (0, started, None)
+        if fails >= ALERT_AFTER and alerted != "logged":
+            said = alert(f"ARTEX to Loci ingest failed {fails} passes in a row ({', '.join(bad)}); last ok {last_ok}")
+            alerted = "logged" if said else "failed"
         now = {"ok": not bad, "started": started, "finished": dt.datetime.now().isoformat(timespec="seconds"),
-               "last_ok": prev.get("last_ok") if bad else started, "failures_in_a_row": fails, "steps": done}
-        tmp = health.with_suffix(".tmp")
-        tmp.write_text(json.dumps(now, indent=1), encoding="utf-8")
-        os.replace(tmp, health)
+               "last_ok": last_ok, "failures_in_a_row": fails, "alert": alerted, "steps": done}
+        _save(health, now)
         print(json.dumps(now))
-        if fails == ALERT_AFTER:
-            alert(f"ARTEX to Loci ingest failed {fails} passes in a row ({', '.join(bad)}); last ok {now['last_ok']}")
         return 1 if bad else 0
 
 
