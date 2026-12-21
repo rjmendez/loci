@@ -26,6 +26,8 @@ PROBE_EVERY_S = 30
 PROBE_TIMEOUT_S = 10
 MAX_FAILS = 4        # consecutive failed probes before a restart
 ROTATE_BYTES = 20 * 1024 * 1024
+# The health probe targets this host: never send it through HTTP_PROXY or a system proxy.
+_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
 
 def log(msg):
@@ -76,7 +78,7 @@ def probe_url():
 
 def healthy():
     try:
-        with urllib.request.urlopen(probe_url(), timeout=PROBE_TIMEOUT_S) as r:
+        with _OPENER.open(probe_url(), timeout=PROBE_TIMEOUT_S) as r:
             return r.status == 200
     except Exception:
         return False

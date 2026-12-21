@@ -5,7 +5,10 @@ proxy every few minutes (2026-12-21).
 """
 import importlib.util
 import sys
+import threading
 import urllib.error
+import urllib.request
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 import pytest
@@ -13,12 +16,92 @@ import pytest
 SUPERVISOR = Path(__file__).resolve().parents[2] / "defense" / "litellm" / "litellm_service.py"
 
 
-@pytest.fixture
-def svc():
+def _load(monkeypatch):
+    # The module parses these at import; a stray value in the caller's shell must not decide the result.
+    for name in ("LITELLM_BIND_HOST", "LITELLM_BIND_PORT"):
+        monkeypatch.delenv(name, raising=False)
     spec = importlib.util.spec_from_file_location("litellm_service_under_test", SUPERVISOR)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
+
+
+@pytest.fixture
+def svc(monkeypatch):
+    return _load(monkeypatch)
+
+
+class _Server:
+    """A real loopback HTTP server that records each request target and answers with `status`."""
+
+    def __init__(self, status):
+        requests = self.requests = []
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                requests.append(self.path)
+                self.send_response(status)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+
+            def log_message(self, *args):
+                pass
+
+        self.httpd = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.port = self.httpd.server_address[1]
+        self.url = f"http://127.0.0.1:{self.port}"
+        threading.Thread(target=self.httpd.serve_forever, daemon=True).start()
+
+    def close(self):
+        self.httpd.shutdown()
+        self.httpd.server_close()
+
+
+@pytest.fixture
+def serve():
+    servers = []
+
+    def start(status):
+        servers.append(_Server(status))
+        return servers[-1]
+
+    yield start
+    for server in servers:
+        server.close()
+
+
+def _status(opener, url):
+    try:
+        with opener.open(url, timeout=5) as r:
+            return r.status
+    except urllib.error.HTTPError as exc:
+        return exc.code
+
+
+@pytest.mark.parametrize(
+    "service_status, proxy_status, expected",
+    [(200, 403, True), (503, 200, False)],
+    ids=["proxy-refuses-a-healthy-service", "proxy-would-mask-a-failing-service"],
+)
+def test_healthy_bypasses_a_configured_proxy(serve, monkeypatch, service_status, proxy_status, expected):
+    service, proxy = serve(service_status), serve(proxy_status)
+    for name in ("no_proxy", "NO_PROXY"):
+        monkeypatch.delenv(name, raising=False)
+    for name in ("http_proxy", "HTTP_PROXY"):
+        monkeypatch.setenv(name, proxy.url)
+    monkeypatch.setattr(urllib.request, "_opener", None)  # urlopen() caches the first opener it builds
+    target = f"{service.url}/health/liveliness"
+    # Control: an opener that honours the environment really does go through this proxy.
+    assert _status(urllib.request.build_opener(), target) == proxy_status
+    assert (proxy.requests, service.requests) == ([target], [])
+    proxy.requests.clear()
+
+    svc = _load(monkeypatch)  # loaded with the proxy configured, as the scheduled task would be
+    monkeypatch.setattr(svc, "HOST", "0.0.0.0")
+    monkeypatch.setattr(svc, "PORT", service.port)
+
+    assert svc.healthy() is expected
+    assert (proxy.requests, service.requests) == ([], ["/health/liveliness"])
 
 
 class _Response:
@@ -32,7 +115,7 @@ class _Response:
         return False
 
 
-class _Urlopen:
+class _Opener:
     """Records every request and answers with a fixed status, or raises `error`."""
 
     def __init__(self, status=200, error=None):
@@ -40,7 +123,7 @@ class _Urlopen:
         self.error = error
         self.calls = []
 
-    def __call__(self, url, timeout=None):
+    def open(self, url, timeout=None):
         self.calls.append((url, timeout))
         if self.error is not None:
             raise self.error
@@ -48,10 +131,10 @@ class _Urlopen:
 
 
 def _fake(svc, monkeypatch, host, **kwargs):
-    fake = _Urlopen(**kwargs)
+    fake = _Opener(**kwargs)
     monkeypatch.setattr(svc, "HOST", host)
     monkeypatch.setattr(svc, "PORT", 4321)
-    monkeypatch.setattr(svc.urllib.request, "urlopen", fake)
+    monkeypatch.setattr(svc, "_OPENER", fake)
     return fake
 
 
@@ -77,8 +160,8 @@ def test_healthy_probes_loopback_for_wildcards_and_the_bind_host_otherwise(svc, 
 
 @pytest.mark.parametrize(
     "kwargs",
-    [{"status": 503}, {"error": urllib.error.URLError("connection refused")}],
-    ids=["non-200", "unreachable"],
+    [{"status": 503}, {"status": 204}, {"error": urllib.error.URLError("connection refused")}],
+    ids=["non-200", "other-2xx", "unreachable"],
 )
 def test_healthy_is_false_when_the_probe_fails(svc, monkeypatch, kwargs):
     fake = _fake(svc, monkeypatch, "0.0.0.0", **kwargs)
@@ -96,14 +179,22 @@ def test_startup_logs_one_line_naming_the_probe_url(svc, monkeypatch, tmp_path):
     monkeypatch.setattr(sys, "stdout", sys.stdout)
     monkeypatch.setattr(sys, "stderr", sys.stderr)
     slept = []
-    monkeypatch.setattr(svc.time, "sleep", slept.append)
-    seen_by_run = []
+    runs = []
+    log_at_run = []
+
+    def sleep(seconds):
+        slept.append(seconds)
+        if len(slept) > 3:  # backstop in case main() stops reaching run_once
+            raise SystemExit("runaway supervisor loop")
 
     def run_once():
-        seen_by_run.append(_messages(log_path))
-        if len(seen_by_run) == 2:  # one restart happens first; SystemExit then ends main()'s loop
+        # Counted before anything that can raise: main() catches Exception and loops forever.
+        runs.append(None)
+        log_at_run.append(log_path.read_text(encoding="utf-8"))  # raw; parsed after main() has exited
+        if len(runs) >= 2:  # one restart happens first; SystemExit then ends main()'s loop
             raise SystemExit(0)
 
+    monkeypatch.setattr(svc.time, "sleep", sleep)
     monkeypatch.setattr(svc, "run_once", run_once)
 
     with pytest.raises(SystemExit, match="^0$"):
@@ -114,10 +205,10 @@ def test_startup_logs_one_line_naming_the_probe_url(svc, monkeypatch, tmp_path):
         "startup self-check: health probe URL http://127.0.0.1:4321/health/liveliness "
         "(bind host '0.0.0.0', port 4321)"
     )
-    assert seen_by_run == [[self_check], [self_check, "restarting in 10s"]]
-    assert _messages(log_path) == [self_check, "restarting in 10s"]
+    assert [_messages(text) for text in log_at_run] == [[self_check], [self_check, "restarting in 10s"]]
+    assert _messages(log_path.read_text(encoding="utf-8")) == [self_check, "restarting in 10s"]
     assert slept == [10]
 
 
-def _messages(log_path):
-    return [line.split(" [supervisor] ", 1)[1] for line in log_path.read_text(encoding="utf-8").splitlines()]
+def _messages(text):
+    return [line.split(" [supervisor] ", 1)[1] for line in text.splitlines()]
