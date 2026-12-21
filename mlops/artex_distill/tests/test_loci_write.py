@@ -260,11 +260,36 @@ def test_http_session_import_failures_are_a_distinct_loud_error(monkeypatch, tmp
 
 
 def test_installed_sdk_exposes_a_transport():
-    # CI puts the repo root on sys.path, where the repo's own mcp/ package shadows the SDK.
+    # Skips only when the mcp SDK is absent; the CI MLOps job installs it, so there this runs.
     pytest.importorskip("mcp.client.session", reason="the mcp SDK is not importable here")
     import mcp
     client_session, open_streams = W._load_transport()
     assert client_session is mcp.ClientSession and callable(open_streams)
+
+
+def test_ingest_extract_is_strict_about_a_non_object_row(tmp_path, monkeypatch, capsys):
+    sc, data, m = _data_dir(tmp_path)
+    real = F.RecordingRun(sc.tables)
+
+    def injected(argv, stdin, timeout_s):
+        res = real(argv, stdin, timeout_s)
+        if real.calls[-1][1] != "ingest_nodes":
+            return res
+        first, _, rest = res.stdout.partition(b"\n")
+        return F.RunResult(0, first + b"\n[1, 2]\n" + rest, b"")
+
+    monkeypatch.setattr(cli, "subprocess_runner", injected)
+    monkeypatch.setattr(cli, "make_loci_client", lambda: X.FakeLoci())
+    args = ["ingest", "--data-dir", str(data), "--map", str(m), "--investigation", INV]
+    rc = cli.main(args)
+    out, err = capsys.readouterr()
+    assert (rc, out) == (2, "")
+    assert err == "artex_distill: extract ingest_nodes: line 2 is not a JSON object\n"
+
+    # twin: the same extract without the stray non-object line runs clean
+    rc2, _ = _run(monkeypatch, sc, X.FakeLoci(), data, m)
+    out2, err2 = capsys.readouterr()
+    assert (rc2, err2) == (0, "") and json.loads(out2)["mode"] == "dry_run"
 
 
 def test_fold_drops_retracted_and_applies_last_resolution():
