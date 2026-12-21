@@ -22,6 +22,9 @@ from .errors import ArtexDistillError
 SQL_DIR = Path(__file__).resolve().parent / "sql"
 TABLES = ("meta", "tasks", "activity", "llm_usage", "exploration_nodes", "exploration_edges",
           "intercept_pending", "intercept_rules", "target_pins", "provider_text")
+# Extracts of the router dataset (``router/sql``). Kept apart so the export's TABLES are unchanged.
+ROUTER_SQL_DIR = Path(__file__).resolve().parent / "router" / "sql"
+ROUTER_TABLES = ("llm_usage_router", "llm_context")
 FORBIDDEN_SQL = ("select *", "api_key", "custom_headers", "extra_body", "request_body", "response_body",
                  "raw_request", "raw_response", "tool_input", "password")
 
@@ -54,7 +57,8 @@ def subprocess_runner(argv: Sequence[str], stdin: bytes, timeout_s: float) -> Ru
 
 
 def load_sql(table: str) -> bytes:
-    text = (SQL_DIR / f"{table}.sql").read_text(encoding="utf-8")
+    base = ROUTER_SQL_DIR if table in ROUTER_TABLES else SQL_DIR
+    text = (base / f"{table}.sql").read_text(encoding="utf-8")
     low = " ".join(line.split("--", 1)[0] for line in text.lower().splitlines())
     bad = [w for w in FORBIDDEN_SQL if w in low]
     if bad or not text.startswith(f"-- extract: {table}\n"):
