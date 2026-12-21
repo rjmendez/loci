@@ -27,7 +27,8 @@ collections (`mnemosyne`, `loci_sessions`, `loci_memory`) plus any named in
 pheromone reinforcement, then injects MEMORY MATCH context.
 
 **Accepted events:** `pre_llm_call`, `PreLlmCall` (legacy Hermes) and
-`UserPromptSubmit`, `SubagentStart` (Claude Code). Anything else exits 0.
+`UserPromptSubmit`, `SubagentStart` (Claude Code). A payload with a `prompt` and no
+event name (Copilot CLI) is handled as `UserPromptSubmit`. Anything else exits 0.
 
 **Message field:** top-level `prompt`, falling back to `extra.user_message`.
 Before #228 only the nested form was read, so under Claude Code every turn grounded
@@ -40,8 +41,13 @@ reports drift between repo and deployed copy). It can also be reached through
 **Key env vars:**
 - `QDRANT_URL` (no default — Qdrant fan-out is skipped if unset)
 - `OLLAMA_BASE_URL` (bare host; `/v1` is appended) or `MNEMOSYNE_EMBEDDING_API_URL`
-  (already a full `/v1` endpoint). With neither set, embedding is disabled and
-  recall falls back to BeamMemory FTS.
+  (already a full `/v1` endpoint, and the one used when both are set). With neither
+  set, embedding is disabled and recall falls back to BeamMemory FTS.
+- `LOCI_ENV_FILE` (default: `~/.loci/.env`) and `LOCI_CONFIG` (default:
+  `~/.loci/backends.toml`) fill in what is not exported. Order: exported variables,
+  the Hermes profile `.env`, `LOCI_ENV_FILE`, then, when `LOCI_CONFIG` exists, the
+  repo `.env` files and `LOCI_CONFIG`. An exported `OLLAMA_BASE_URL` also beats a
+  `MNEMOSYNE_EMBEDDING_API_URL` found in a file.
 - `QDRANT_API_KEY`
 - `MNEMOSYNE_EMBEDDING_MODEL` (default: `nomic-embed-text`)
 - `GROUNDING_EXTRA_COLLECTIONS` (default: empty) — comma-separated extra collections
@@ -110,7 +116,8 @@ Fast path: a session with no new messages since the last upsert (mtime cache und
 `$LOCI_SYNC_CACHE`, default `~/.hermes/.session_sync_cache`) exits 0 immediately.
 
 **Key env vars:** `LOCI_STATE_DB` (default `~/.hermes/state.db`), `QDRANT_URL`,
-`QDRANT_API_KEY`, `OLLAMA_BASE_URL` or `MNEMOSYNE_EMBEDDING_API_URL`,
+`QDRANT_API_KEY`, `OLLAMA_BASE_URL` or `MNEMOSYNE_EMBEDDING_API_URL` (which wins when
+both are set, as in `pre_llm_grounding.py`),
 `MNEMOSYNE_EMBEDDING_MODEL` (default `nomic-embed-text`),
 `MNEMOSYNE_EMBEDDING_DIM` (default `768`)
 
