@@ -26,6 +26,8 @@ PROBE_EVERY_S = 30
 PROBE_TIMEOUT_S = 10
 MAX_FAILS = 4        # consecutive failed probes before a restart
 ROTATE_BYTES = 20 * 1024 * 1024
+# The health probe targets this host: never send it through HTTP_PROXY or a system proxy.
+_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
 
 def log(msg):
@@ -64,9 +66,19 @@ def load_env():
     return env
 
 
+def probe_url():
+    """URL that healthy() requests. A wildcard bind address is not connectable on Windows (WinError 10049),
+    so the supervisor saw a healthy proxy as dead and killed it every few minutes. Probe loopback instead,
+    in the same family: a "::" listener is IPv6-only (asyncio sets IPV6_V6ONLY) and refuses 127.0.0.1."""
+    host = {"0.0.0.0": "127.0.0.1", "": "127.0.0.1", "::": "::1"}.get(HOST, HOST)
+    if ":" in host:
+        host = f"[{host}]"
+    return f"http://{host}:{PORT}/health/liveliness"
+
+
 def healthy():
     try:
-        with urllib.request.urlopen(f"http://{HOST}:{PORT}/health/liveliness", timeout=PROBE_TIMEOUT_S) as r:
+        with _OPENER.open(probe_url(), timeout=PROBE_TIMEOUT_S) as r:
             return r.status == 200
     except Exception:
         return False
@@ -108,6 +120,7 @@ def main():
         os.replace(LOG, LOG + ".1")
     sys.stdout = open(LOG, "a", encoding="utf-8", buffering=1)
     sys.stderr = sys.stdout
+    log(f"startup self-check: health probe URL {probe_url()} (bind host {HOST!r}, port {PORT})")
     backoff = 5
     while True:
         t0 = time.time()
