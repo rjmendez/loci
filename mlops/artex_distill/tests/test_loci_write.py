@@ -19,6 +19,8 @@ import json
 from contextlib import asynccontextmanager
 from types import SimpleNamespace
 
+import pytest
+
 from mlops.artex_distill import cli
 from mlops.artex_distill import fixtures as F
 from mlops.artex_distill import loci_write as W
@@ -258,6 +260,8 @@ def test_http_session_import_failures_are_a_distinct_loud_error(monkeypatch, tmp
 
 
 def test_installed_sdk_exposes_a_transport():
+    # CI puts the repo root on sys.path, where the repo's own mcp/ package shadows the SDK.
+    pytest.importorskip("mcp.client.session", reason="the mcp SDK is not importable here")
     import mcp
     client_session, open_streams = W._load_transport()
     assert client_session is mcp.ClientSession and callable(open_streams)
