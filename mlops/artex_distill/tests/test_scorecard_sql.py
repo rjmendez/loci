@@ -3,7 +3,8 @@
 Skipped where the Postgres server programs are not installed (Windows). CI's Ubuntu image has them.
 Proving mutations, each run and each red here: drop ``WHERE status = 'denied'``, ``WHERE status <> 'ok'``,
 ``AND state = 'confirmed'``, ``WHERE kind = 'tool_result'``, the ``LIKE 'ARTEX backend listening%'`` filter;
-sum input tokens only.
+sum input tokens only; ``removed`` from archived_at or deleted_at alone; first or last activity from one table only;
+leave report_planning_wait out of the refusals.
 """
 import os
 import shutil
@@ -30,14 +31,18 @@ CREATE TABLE exploration_nodes (id bigint, exploration_id bigint, kind text, sta
 CREATE TABLE server_logs (created_at timestamptz, text text);
 
 INSERT INTO tasks VALUES (7, 70, 'done', 'goal', false, 'check a.c', NULL, NULL, to_timestamp(90), to_timestamp(200)),
-  (8, 80, 'created', 'goal', true, NULL, to_timestamp(95), NULL, to_timestamp(91), NULL);
+  (8, 80, 'created', 'goal', true, NULL, to_timestamp(95), NULL, to_timestamp(91), NULL),
+  (9, 90, 'done', 'goal', false, 'x', NULL, to_timestamp(400), to_timestamp(92), to_timestamp(300));
 INSERT INTO activity VALUES (70, 'tool_use', 'Bash', false, 'x', to_timestamp(100)),
   (70, 'tool_result', 'Bash', false, 'x', to_timestamp(101)), (70, 'tool_result', 'Bash', false, 'y', to_timestamp(102)),
   (70, 'tool_result', 'Bash', true, 'boom', to_timestamp(103)),
   (70, 'tool_result', 'prove_goal', true, 'refused: ' || repeat('z', 1000), to_timestamp(210)),
-  (70, 'text', NULL, NULL, 'x', to_timestamp(211));
+  (70, 'text', NULL, NULL, 'x', to_timestamp(211)),
+  (90, 'text', NULL, NULL, 'x', to_timestamp(110)),
+  (90, 'tool_result', 'report_planning_wait', true, 'node 5 is not', to_timestamp(115));
 INSERT INTO llm_usage VALUES ('7', to_timestamp(99), 'ok', 2000000000, 5), ('7', to_timestamp(120), 'ok', 2000000000, NULL),
-  ('7', to_timestamp(121), 'error', NULL, NULL), ('7', to_timestamp(122), 'canceled', 1, 1);
+  ('7', to_timestamp(121), 'error', NULL, NULL), ('7', to_timestamp(122), 'canceled', 1, 1),
+  ('9', to_timestamp(112), 'ok', 3, 4), ('9', to_timestamp(290), 'ok', 0, 0);
 INSERT INTO intercept_pending VALUES ('7', 'denied'), ('7', 'approved'), ('7', 'denied'), ('7', 'pending');
 INSERT INTO exploration_nodes VALUES
   (1, 70, 'goal', 'met', '{"text": "g"}', to_timestamp(100), NULL),
@@ -72,8 +77,10 @@ def query():
 
 
 def test_tasks(query):
-    first, second = query("scorecard_tasks")
+    first, second, third = query("scorecard_tasks")
     assert first.pop("now_epoch") > 1.7e9 and second.pop("now_epoch") > 1.7e9
+    # deleted, not archived; its first sign of life is an activity and its last one an LLM call
+    assert (third["id"], third["removed"], third["first_epoch"], third["last_epoch"]) == (9, True, 110, 290)
     assert first == {"id": 7, "exploration_id": 70, "status": "done", "task_mode": "goal", "coverage_enabled": False,
                      "goal": "check a.c", "removed": False, "created_epoch": 90, "completed_epoch": 200, "first_epoch": 99,
                      "last_epoch": 211, "llm_calls": 4, "llm_failed": 2, "tokens": 4000000007, "denied": 2}
@@ -92,11 +99,12 @@ def test_nodes(query):
 
 
 def test_tools(query):
-    def tool(name, is_error, refusal, n):
-        return {"exploration_id": 70, "tool": name, "is_error": is_error, "refusal": refusal, "n": n}
+    def tool(name, is_error, refusal, n, x=70):
+        return {"exploration_id": x, "tool": name, "is_error": is_error, "refusal": refusal, "n": n}
     assert query("scorecard_tools") == [
         tool("Bash", False, None, 2), tool("Bash", True, None, 1),
-        tool("prove_goal", True, "refused: " + "z" * 891, 1)]
+        tool("prove_goal", True, "refused: " + "z" * 891, 1),
+        tool("report_planning_wait", True, "node 5 is not", 1, 90)]
 
 
 def test_starts(query):

@@ -26,7 +26,8 @@ common, had finished before this one was created, produced a confirmed fact, and
 doing less work, and many repeats never use such a word. (b) covers intents that name no source file, such
 as work on one binary image. A retry of an intent that produced nothing is not a repeat.
 
-Finished task: a finished status and no activity for ``settle_seconds``. ARTEX can delete a task, so each
+Finished task: a finished status and no activity for ``settle_seconds``. One that failed before any activity
+or LLM call counts too, at the time it was closed; it has no build when that time is missing. ARTEX can delete a task, so each
 finished one is kept in ``<data-dir>/scorecard/history.jsonl`` (counts only; the last line of a task counts,
 and a line is added only when its counts changed) and is read from there once the database no longer has it.
 
@@ -41,7 +42,9 @@ comes from ``docker inspect`` of the running panel, remembered in ``build_starts
 Comparison: a build against the latest earlier build that has ``tasks_per_build`` tasks of the kind. The kind
 comes from the task text the operator wrote, never from the goals, which the build under test writes. There
 is one look per build and kind: when both sides have ``tasks_per_build`` attributed tasks, the first that
-many of each are tested once and the result is kept in ``verdicts.jsonl``; later tasks never change it.
+many of each are tested once and the result is kept in ``verdicts.jsonl``; later tasks never change it. A
+measure with under ``min_samples`` in those tasks, or samples from only one task of a side, stays
+``not_enough_data`` for that build and kind for good: waiting for more would be a second look.
 tasks_dead and llm_failed are tested in a look of their own across all kinds. Each look may use ``alpha`` /
 ``looks``, Holm-corrected across its measures, and a build gets no more than ``looks`` of them, so ``alpha``
 bounds the chance of any false verdict per new build. The test is a permutation over whole tasks. In a
@@ -57,7 +60,9 @@ no look the answer is ``not_enough_data``, and one registered after the look was
 Loci (``--write``): at most one open finding per measure. The value is pooled over the last ``window_tasks``
 finished tasks. It opens above the threshold, is superseded only when the window holds different tasks and
 the value moved by ``material_change``, and is resolved ``fixed`` once the last ``resolve_after`` windows are
-each at or under the threshold or hold no use at all (a tool nobody calls any more). A measure a person closed
+each at or under the threshold. A measure without samples stays open, with one exception: the finding of a
+single tool is closed when nobody calls that tool any more, judged only on tasks that did work (not dead, at
+least one tool result). A measure a person closed
 (wontfix, intentional, or superseded by something that is not this command's own replacement) or retracted is
 never stored again. A dry run, the default, writes nothing: no history, no start, no verdict, no Loci.
 """
@@ -324,13 +329,16 @@ def compute(tables: Mapping[str, list[Mapping]], cfg: Mapping, starts: Sequence[
 
     rows, states = [], Counter()
     for t in tables["scorecard_tasks"]:
-        if t.get("first_epoch") is None:
+        stillborn = t.get("first_epoch") is None and t["status"] == "failed"
+        if t.get("first_epoch") is None and not stillborn:
             states["never_ran"] += 1
             continue
         if t["status"] not in cfg["statuses"]:
             states["not_finished"] += 1
             continue
-        end = max(t["last_epoch"], t.get("completed_epoch") or 0)
+        closed_at = t.get("completed_epoch")
+        begin = (closed_at or t["created_epoch"]) if stillborn else t["first_epoch"]
+        end = begin if stillborn else max(t["last_epoch"], closed_at or 0)
         if t["now_epoch"] - end < cfg["settle_seconds"]:
             states["settling"] += 1
             continue
@@ -360,12 +368,13 @@ def compute(tables: Mapping[str, list[Mapping]], cfg: Mapping, starts: Sequence[
              "llm_failed": [_int(t["llm_failed"]), _int(t["llm_calls"])],
              "tokens_per_proven_goal": [_int(t["tokens"]), len(met & proven)],
              "guard_denied": [_int(t["denied"]), calls]}
-        build_state, image = attribute(t["first_epoch"], end, starts, log_since)
+        build_state, image = \
+            ("unattributed", None) if stillborn and closed_at is None else attribute(begin, end, starts, log_since)
         rows.append({"schema": SCHEMA, "task": _int(t["id"]), "created": _int(t["created_epoch"]),
                      "finished": round(end, 3), "status": t["status"],
                      "kind": task_kind(t),
                      "build_state": build_state, "build": image,
-                     "restarts": sum(t["first_epoch"] < s <= end for s, _ in starts), "m": m,
+                     "restarts": sum(begin < s <= end for s, _ in starts), "m": m,
                      "tools": dict(sorted(by_tool.items())),
                      "refused": {tool: dict(sorted(c.items())) for tool, c in refused.items() if c}})
     return rows, states
@@ -493,6 +502,11 @@ def usable(rows: Sequence[Mapping], measure: str, cfg: Mapping) -> list[Mapping]
     return [r for r in rows if measure in ACROSS or not outage(r, cfg)]
 
 
+def worked(row: Mapping) -> bool:
+    """Not dead, and at least one tool result: only such a task can show that a tool is no longer called."""
+    return not row["m"]["tasks_dead"][0] and row["m"]["tool_errors"][1] > 0
+
+
 def _ratio(bad: int, of: int) -> float:
     return bad / of if of else math.inf if bad else 0.0
 
@@ -526,7 +540,10 @@ def permutation_p(a: Sequence[Sequence[int]], b: Sequence[Sequence[int]]) -> flo
 
 
 def judge(sides: Sequence[Sequence[Mapping]], kind: str, cfg: Mapping, test: bool) -> dict[str, dict]:
-    """{measure: verdict and counts} for the old and the new tasks. Without ``test``: the counts only."""
+    """{measure: verdict and counts} for the old and the new tasks. Without ``test``: the counts only.
+
+    A measure short of samples is NO_DATA. After the one look that is final for this build and kind.
+    """
     res, ps = {}, {}
     for m in ACROSS if kind == ALL_KINDS else [m for m in MEASURES if m not in ACROSS]:
         a, b = ([p for p in (samples(r, m) for r in s) if p[0] or p[1]] for s in sides)
@@ -627,8 +644,11 @@ def loop(rows: Sequence[Mapping], cfg: Mapping, looks: Sequence[Mapping], change
 
 def windows(rows: Sequence[Mapping], measure: str, cfg: Mapping, rule: Mapping) -> list[dict]:
     """The last ``resolve_after`` windows of ``window_tasks`` finished tasks, newest last. A task that did not
-    use a tool still counts as a task. value None: not enough data. Tokens with no goal proven count as one."""
+    use a tool still counts as a task if it did work. value None: not enough data. Tokens with no goal proven
+    count as one."""
     have = usable(rows, measure, cfg)
+    if measure.startswith("tool_errors."):
+        have = [r for r in have if worked(r) or samples(r, measure)[1]]
     out = []
     for end in range(max(1, len(have) - cfg["resolve_after"] + 1), len(have) + 1):
         w = have[max(0, end - cfg["window_tasks"]):end]
@@ -710,7 +730,7 @@ def plan(rows: Sequence[Mapping], cfg: Mapping, bundle: Mapping) -> tuple[list[d
             continue
         was = _meta(folded.findings[live[-1]])
         before = was["value"] if _is_number(was.get("value")) else math.inf        # odd: never "moved"
-        unused = [not w["bad"] and not w["of"] and len(w["tasks"]) >= cfg["window_tasks"] for w in ws]
+        unused = [m.startswith("tool_errors.") and not w["of"] and len(w["tasks"]) >= cfg["window_tasks"] for w in ws]
         if len(ws) == cfg["resolve_after"] and all(
                 u or (w["value"] is not None and w["value"] <= rule["threshold"]) for u, w in zip(unused, ws)):
             state[m] = "resolve"
@@ -753,7 +773,7 @@ def write(client: LociClient, acts: Sequence[Mapping], cfg: Mapping, inv: str, n
             if a["do"] == "reconcile":
                 client.resolve(inv, a["old"], "superseded", a["new"])
             elif a["do"] == "resolve":
-                why = f"no use in the last {len(a['now']['tasks'])} finished tasks" if a["unused"] else \
+                why = f"no use in the last {len(a['now']['tasks'])} finished tasks that did work" if a["unused"] else \
                     f"{a['now']['value']}, at or under {a['rule']['threshold']} for the last " \
                     f"{cfg['resolve_after']} finished tasks"
                 client.resolve(inv, a["old"], "fixed", NOTE + why)

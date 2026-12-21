@@ -7,6 +7,7 @@ settle_seconds = 900        # LLM calls still in flight landed up to 5 minutes a
 [compare]                   # one look per new build and kind; the rule is in scorecard.py
 tasks_per_build = 8         # the first 8 finished tasks of each build are compared, once. 6 against 6 can never
                             # reach alpha / looks / 9 measures = 0.0014
+                            # A measure short of min_samples in those 8 stays not_enough_data for that build and kind.
 looks = 4                   # per new build: one across all kinds (tasks_dead, llm_failed) and the first 3 kinds
 alpha = 0.05                # upper bound on the chance of ANY false verdict per new build, over all its looks
 outage_llm_failed = 0.2     # above it a task counts only for tasks_dead and llm_failed; healthy runs: 0 to 6%

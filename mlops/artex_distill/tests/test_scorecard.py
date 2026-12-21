@@ -177,6 +177,21 @@ def test_a_dead_task_is_counted():
     assert [r["kind"] for r in got] == [KIND] * 3               # the kind does not depend on what the build did
 
 
+def test_a_task_that_failed_before_any_activity_is_dead():
+    def one(**kw):
+        tb = tables()
+        tb["scorecard_tasks"] = [_task(9, 90, first_epoch=None, last_epoch=None, llm_calls=0, llm_failed=0, tokens=0,
+                                       **{"denied": 0, **kw})]
+        return S.compute(tb, CFG, [(50.0, A), (150.0, B)], 10.0)
+    (r,), states = one(status="failed")                         # closed at 200, created at 90
+    assert (r["m"]["tasks_dead"], r["finished"], r["build"], r["restarts"], states) == ([1, 1], 200.0, B, 0, {"finished": 1})
+    assert S._good_row(r)
+    (r,), _ = one(status="failed", completed_epoch=None)
+    assert (r["m"]["tasks_dead"], r["finished"], r["build_state"], r["build"]) == ([1, 1], 90, "unattributed", None)
+    assert one(status="failed", now_epoch=1099.5) == ([], {"settling": 1})
+    assert one(status="done") == ([], {"never_ran": 1})
+
+
 def test_only_finished_quiet_tasks_get_a_row():
     tb = tables()
     rows, states = S.compute(tb, CFG, [], 10.0)
@@ -364,6 +379,35 @@ def test_compare_corrects_for_the_number_of_measures():
     assert [got[m]["verdict"] for m in ("goals_not_met", "tool_errors")] == ["no_difference_shown"] * 2
 
 
+def test_compare_holm_relaxes_after_the_first_measure():
+    rows = _sides(15, 2, measure="goals_not_met")               # p 0.002, the smallest there is
+    for r, b in zip(rows, [9, 9, 9, 9, 9, 3, 2, 2, 2, 2, 2, 9]):
+        r["m"]["tool_errors"] = [b, 20]
+    p = _verdict(rows)["p"]
+    got = _look(rows, dict(CFG, alpha=6 * p))["measures"]       # its limit: 0.75 p as one of two, 1.5 p as the last
+    assert [got[m]["verdict"] for m in ("goals_not_met", "tool_errors")] == [S.BETTER, S.BETTER]
+
+
+def test_one_task_with_samples_is_no_side():
+    rows = _sides(15, 2)
+    for r in rows[7:]:
+        r["m"]["tool_errors"] = [0, 0]
+    assert _verdict(rows) == {"verdict": "not_enough_data", "tasks": [6, 1], "samples": [120, 20]}
+    rows[7]["m"]["tool_errors"] = [2, 20]
+    assert _verdict(rows)["verdict"] == "no_difference_shown"
+
+
+def test_a_look_short_of_samples_is_final():
+    rows = _sides(15, 2)
+    for r in rows[6:]:
+        r["m"]["tool_errors"] = [0, 1]                          # 6 samples, 10 needed
+    look = _look(rows)
+    assert (look["state"], look["measures"]["tool_errors"]["verdict"]) == ("judged", "not_enough_data")
+    more = [*rows, *(row(200 + i, B, tool_errors=(2, 20)) for i in range(9))]
+    assert _look(more, records=[_record(look)]) == dict(look, recorded=True)
+    assert _look(more) == look
+
+
 def test_compare_leaves_out_other_kinds_and_mixed_tasks():
     rows = _sides(15, 2, n_new=5)
     assert _verdict([*rows, row(200, B, tool_errors=(2, 20))])["verdict"] == S.BETTER
@@ -440,6 +484,13 @@ def test_a_build_gets_no_more_looks_than_configured():
     assert states(3) == {"all": ("judged", None), "k3": yes, "k1": yes, "k2": no}      # the first two filled
     k2 = _record(_look(rows, kind="k2"))
     assert states(3, [k2]) == {"all": ("judged", None), "k3": yes, "k1": no, "k2": yes}
+    assert states(1) == {"all": ("judged", None), "k1": no, "k2": no, "k3": no}
+    # neither the look across all kinds nor a look of another build uses one up
+    every = _record(_look(rows, kind="all"))
+    assert states(3, [every]) == states(3)
+    other = [dict(k2, new="sha256:" + "c" * 12, kind=f"o{i}") for i in range(3)]
+    got = {c["kind"]: c["state"] for c in S.compare(rows, dict(CFG, looks=3), [A, B], other) if c["new"] == B}
+    assert got == {"all": "judged", "k3": "judged", "k1": "judged", "k2": "no_look_left"}
 
 
 def test_builds_are_compared_in_the_order_they_started():
@@ -542,6 +593,28 @@ def test_loop_reports_moves_nobody_expected_and_what_is_still_over():
     assert b["still_over"] == {"tool_errors": {"value": round(46 / 60, 4), "threshold": 0.5}}
     assert b["expected"][0]["moved"] == "not_enough_data"
     assert "goals_not_met" in b["not_enough_data"] and "tool_errors" not in b["not_enough_data"]
+
+
+def test_loop_uses_only_the_judged_looks_of_the_build():
+    C, rows = "sha256:" + "c" * 12, _sides(15, 2)
+    (b,) = _loop(rows, _change("tool_errors"), cfg=dict(CFG, looks=1))         # the kind has no look left
+    assert (b["expected"][0]["moved"], b["expected"][0]["by_kind"]) == ("not_enough_data", {})
+    rows += [row(200, C, tool_errors=(2, 20))]
+    looks = S.compare(rows, CFG, [A, B, C])
+    b, c = S.loop(rows, CFG, looks, [_change("tool_errors"), _change("tool_errors", build=C)], [A, B, C])
+    assert [x["expected"][0]["by_kind"] for x in (b, c)] == [{KIND: "as_expected"}, {}]
+
+
+@pytest.mark.parametrize("verdicts, moved", [
+    ((S.BETTER, S.WORSE), "opposite"), ((S.BETTER, "no_difference_shown"), "as_expected"),
+    (("no_difference_shown", "not_enough_data"), "no_difference_shown"), ((S.WORSE, "no_difference_shown"), "opposite"),
+    (("late", S.BETTER), "as_expected"), (("late", "no_difference_shown"), "no_difference_shown"),
+    (("late", "not_enough_data"), "registered_too_late"), (("not_enough_data",), "not_enough_data")])
+def test_loop_sums_up_the_kinds(verdicts, moved):
+    for vs in (verdicts, verdicts[::-1]):
+        looks = [{"new": B, "kind": f"k{i}", "state": "judged", "filled": 0.5 if v == "late" else 9.0,
+                  "measures": {"tool_errors": {"verdict": S.BETTER if v == "late" else v}}} for i, v in enumerate(vs)]
+        assert S.loop([], CFG, looks, [_change("tool_errors")], [A, B])[0]["expected"][0]["moved"] == moved
 
 
 def test_loop_does_not_credit_an_expectation_written_after_the_look_was_filled():
@@ -726,13 +799,57 @@ def test_a_finding_of_a_tool_nobody_uses_any_more_is_closed():
     fake = Loci()
     rows = [row(i, tools={"Read": [9, 9]}) for i in (1, 2, 3)]
     assert sync(fake, rows)[1] == {"tool_errors.Read": "open"}
-    rows += [row(i, tools={"Bash": [0, 9]}) for i in (4, 5, 6)]
+    rows += [row(i, tools={"Bash": [0, 9]}, tool_errors=(0, 9)) for i in (4, 5, 6)]
     assert sync(fake, rows) == (NOTHING, {"tool_errors.Read": "keep"})         # the window before still has a use
-    rows.append(row(7, tools={"Bash": [0, 9]}))
+    # tasks that did no work say nothing about the tool: dead ones, with or without results, and one without any
+    idle = [row(7, tasks_dead=(1, 1)), row(8, tasks_dead=(1, 1), tool_errors=(0, 9)), row(9, tasks_dead=(0, 1))]
+    for r in idle:
+        assert sync(fake, [*rows, r]) == (NOTHING, {"tool_errors.Read": "keep"})
+    rows += [idle[0], row(10, tools={"Bash": [0, 9]}, tool_errors=(0, 9), tasks_dead=(0, 1))]
     fake.reset_calls()
     assert sync(fake, rows) == (dict(NOTHING, resolve=1), {"tool_errors.Read": "resolve"})
-    assert fake.resolves == [("fid-001", "fixed", "scorecard-v1: no use in the last 3 finished tasks")]
+    assert fake.resolves == [("fid-001", "fixed", "scorecard-v1: no use in the last 3 finished tasks that did work")]
     assert sync(fake, rows) == (NOTHING, {})
+
+
+def _open_all():
+    """A fake with one open finding for each measure except llm_failed, and one of a tool."""
+    fake = Loci()
+    bad = {m: (90, 100) for m in S.MEASURES if m != "llm_failed"}
+    bad["tasks_dead"] = (1, 1)
+    sync(fake, [row(i, tools={"Read": [9, 9]}, **bad) for i in (1, 2, 3)])
+    names = [s["metadata"]["measure"] for s in fake.stores]
+    assert sorted(names) == sorted([*bad, "tool_errors.Read"])
+    return fake, names
+
+
+def test_dead_tasks_close_no_finding():
+    fake, names = _open_all()
+    assert sync(fake, [row(i, tasks_dead=(1, 1)) for i in range(4, 11)]) == (NOTHING, dict.fromkeys(names, "keep"))
+
+
+def test_tasks_that_met_no_goal_do_not_close_the_weak_proof_finding():
+    fake, names = _open_all()
+    live = [row(i, tasks_dead=(0, 1), goals_not_met=(5, 5), tool_errors=(0, 50), tools={"Bash": [0, 50]}) for i in range(4, 11)]
+    got, state = sync(fake, live)
+    # what these tasks do show is closed; every measure they hold no sample of stays open
+    closed = {"tasks_dead", "tool_errors", "tool_errors.Read"}
+    assert state == {n: "resolve" if n in closed else "keep" for n in names}
+    assert got == dict(NOTHING, resolve=3)
+
+
+def test_a_failing_tool_in_a_dead_task_still_counts():
+    rows = [row(i, tasks_dead=(1, 1), tools={"Read": [9, 9]}) for i in (1, 2)]
+    assert sync(Loci(), rows)[1] == {"tasks_dead": "open", "tool_errors.Read": "open"}
+
+
+def test_too_few_windows_resolve_nothing():
+    fake = Loci()
+    sync(fake, repeat_rows(8, 8, 8))
+    cfg = dict(CFG, window_min_tasks=1)
+    assert sync(fake, [], cfg) == (NOTHING, {"intents_repeat": "keep"})
+    assert sync(fake, repeat_rows(0, start=4), cfg) == (NOTHING, {"intents_repeat": "keep"})
+    assert sync(fake, repeat_rows(0, 0, start=4), cfg) == (dict(NOTHING, resolve=1), {"intents_repeat": "resolve"})
 
 
 def test_a_rarely_used_failing_tool_stays_open():
@@ -746,8 +863,11 @@ def test_a_rarely_used_failing_tool_stays_open():
 def test_a_finding_of_a_tool_the_data_no_longer_knows_is_closed():
     fake = Loci()
     sync(fake, [row(i, tools={"Read": [9, 9]}) for i in (1, 2, 3)])
-    assert sync(fake, [row(i) for i in (4, 5, 6)])[1] == {"tool_errors.Read": "keep"}      # one full window of two
-    assert sync(fake, [row(i) for i in (4, 5, 6, 7)])[1] == {"tool_errors.Read": "resolve"}
+
+    def did(*tasks):
+        return [row(i, tool_errors=(0, 9)) for i in tasks]
+    assert sync(fake, did(4, 5, 6))[1] == {"tool_errors.Read": "keep"}      # one full window of two
+    assert sync(fake, did(4, 5, 6, 7))[1] == {"tool_errors.Read": "resolve"}
 
 
 @pytest.mark.parametrize("how", ["wontfix", "intentional", "superseded", "retracted"])
