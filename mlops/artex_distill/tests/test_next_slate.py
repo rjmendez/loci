@@ -137,7 +137,7 @@ Proving mutations (each run on its own, each turned the test above it red, each 
       --stage-manifest not read; <data-dir>/inputs/staging not read.
   test_rewrites_lift_the_repeat_cap_but_not_a_blocker
       a merged rewrite takes the id of the goal it merged into; returned rewrites lose their original; the
-      returned template names the merged goal.
+      returned template names the merged goal; with two merged originals, each template names the merged goal.
   test_a_proof_elsewhere_never_closes_a_rewrite
       an unlinked match found by relation() only; "check" not counted.
   test_a_proof_where_the_rewrite_asks_closes_it
@@ -146,6 +146,11 @@ Proving mutations (each run on its own, each turned the test above it red, each 
       authored anchor not given to Links.
   test_a_literal_cut_mark_is_no_cut
       a text ending in " [cut]" counted as cut.
+  test_all_three_consumers_resolve_the_authored_anchor_alike
+      authored anchor not given to Links; ambiguous authored lines read as none; recall and scorecard read no
+      authored slates.
+  test_linking_applies_the_staging_manifest_in_the_graph
+      read_graph links without the staging manifest.
   test_only_what_is_rendered_is_judged_ready
       judged on the goal's own place and uncut text; no too_long; no no_question; Path: without a symbol judged
       as no file; an empty rendered Path: allowed.
@@ -1013,6 +1018,12 @@ def test_rewrites_lift_the_repeat_cap_but_not_a_blocker(tmp_path):
                     "rewrite.jsonl")
     assert [(r["original"], [x["original"] for x in r["returned"]], r["write"]["line"]["original"])
             for r in returned] == [(20, [10], 10)]          # written again for goal 10, not the goal it merged into
+    # two originals merged into a third: each returned rewrite is written again for its own original
+    ax3 = Artex().goal(10, 1, BROAD).goal(20, 2, BROAD).goal(30, 3, BROAD)
+    back = [rewrite(10, "Who sets the lamp?", path=""), rewrite(20, "Who feeds the lamp?", path="")]
+    request, = rows(with_rewrites(ax3, policy(tmp_path), *back)[1], "rewrite.jsonl")
+    assert (request["original"], [(x["original"], x["write"]["original"]) for x in request["returned"]]) == (
+        30, [(10, 10), (20, 20)])
     ax.fact(50, 20, "blocked", "connection refused")
     got, files, agg = with_rewrites(ax, policy(tmp_path), part)
     assert (got[20].disposition, "slate_repo.txt" in files, agg["rewrites"]["waiting"]) == ("held", False, 1)
@@ -1057,6 +1068,35 @@ def test_an_authored_anchor_elsewhere_keeps_the_goal_unlinked(tmp_path):
     slate.write_text("G1 | Who sets the lamp? | Path: road.c:lamp | Acceptance: Quote it.\n", encoding="utf-8")
     graph = S.read_graph(ax.tables(), pol, S.source_index([slate], pol), [part])
     assert (graph.goals[40].anchor, graph.goals[40].origin) == ("road.c:lamp", 10)
+
+
+@pytest.mark.parametrize("lines, linked", [
+    (["G1 | Who sets the lamp? | Path: other.c:foo | Acceptance: Quote it."], False),
+    (["G1 | Who sets the lamp? | Path: other.c:foo | Acceptance: Quote it.",
+      "G2 | Who sets the lamp? | Path: third.c:bar | Acceptance: Quote it."], False),        # ambiguous: refused
+    (["G1 | Who sets the lamp? | Path: road.c:lamp | Acceptance: Quote it."], True),
+])
+def test_all_three_consumers_resolve_the_authored_anchor_alike(tmp_path, lines, linked):
+    from mlops.artex_distill import recall, scorecard
+    (tmp_path / "inputs" / "slates").mkdir(parents=True)
+    (tmp_path / "inputs" / "slates" / "old-rendered.txt").write_text("\n".join(lines) + "\n", encoding="utf-8")
+    part, pol = rewrite(10, "Who sets the lamp?"), policy(tmp_path)
+    ax = Artex().goal(10, 1, BROAD).proven(40, 2, "Who sets the lamp?")
+    tb = ax.tables()
+    graph = S.read_graph(tb, pol, S.source_index(sorted((tmp_path / "inputs" / "slates").glob("*")), pol), [part])
+    links = S.shared_links([part], tb["recall_nodes"], tb["recall_tasks"], tmp_path / "inputs", pol)
+    rec = {r["metadata"]["node"]: r["metadata"].get("rewrite_of") for r in recall.compute(tb, links)
+           if r["metadata"]["kind"] == "goal"}
+    card = scorecard.rewritten({"scorecard_nodes": tb["recall_nodes"], "exploration_edges": tb["exploration_edges"]},
+                               [part], links=links)
+    assert (graph.goals[40].origin, rec[40], card["originals_proven"]) == ((10, 10, 1) if linked else (0, None, 0))
+
+
+def test_linking_applies_the_staging_manifest_in_the_graph(tmp_path):
+    part, pol = rewrite(10, "Who sets the lamp?"), policy(tmp_path)
+    tb = Artex().goal(10, 1, BROAD).proven(40, 2, "Who sets the lamp? Path: road.c:lamp.").tables()
+    assert S.read_graph(tb, pol, {}, [part], {"repo": frozenset({"road.c"})}).goals[40].origin == 10
+    assert S.read_graph(tb, pol, {}, [part], {"repo": frozenset({"other.c"})}).goals[40].origin == 0
 
 
 def test_a_proof_where_the_rewrite_asks_closes_it(tmp_path):

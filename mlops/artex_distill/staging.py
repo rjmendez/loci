@@ -14,19 +14,22 @@ is taken from the source, never from the staged copy, and the folder is refused 
                      not_a_file                 a pipe, socket or device, or a listed path that is no regular file
                      changed_during_check       a file replaced, added, removed, relinked or hard-linked while it
                                                 was checked
-                     snapshot_not_read_only     --snapshot: the file system kept the copy writable
+                     snapshot_not_read_only     --snapshot: the file system kept the copy writable (or part of it is
+                                                unreadable)
+                     snapshot_write_failed      --snapshot: a file could not be copied in full
                      goal_file_not_listed       a goal of the slate names a file the manifest does not
                      goal_names_no_file         a goal of the slate names no file
                      no_goals                   the slate holds no goal line at all
 
 Containment is decided by file identity (device and file number), never by path text.
 
-Without ``--snapshot`` the check is about integrity only: it says what the folder held while it was read. It does
-not stop a writer, before or after the check, and a writer that keeps size and time can change a file unseen.
-With ``--snapshot DIR`` the check makes what ARTEX consumes: every listed file is copied to DIR from the same reads
-that are hashed, so the bytes in DIR are the bytes checked. DIR must be new; it is made read-only once accepted and
-removed when refused. Point ARTEX at DIR, never at the staged folder, and run stage-check as a user the agents are
-not, so nothing they run can write DIR.
+What it guarantees, and what not. At check time it detects accidental corruption: a wrong, truncated or stub file,
+a missing or unlisted one, and links or hard links that leave the folder. With ``--snapshot DIR`` it also hands
+ARTEX exactly the bytes it hashed: every listed file is copied to DIR from the same reads that are hashed (written
+in full, or the snapshot is refused and removed). DIR must be new; it is made read-only once accepted and removed
+when refused or on any error. It does NOT defend against a writer who can write the staged folder, DIR or DIR's
+parent while it runs or afterwards: no check inside this process can. So the stager is trusted, the untrusted
+worker cannot write there, and ARTEX must consume DIR from a folder only the trusted stager can write.
 
 Run stage-check where ARTEX will read the folder (inside WSL for a folder there): a network view of the folder need
 not show links. stdout carries counts and hashes; the paths are in the report file. The staged folder is never
@@ -80,6 +83,20 @@ def _read(fd: int) -> bytes:
     return os.read(fd, CHUNK)
 
 
+def _write_all(fd: int, data: bytes) -> None:
+    """os.write may write less than it is given: write the rest, and fail on a write that makes no progress."""
+    view = memoryview(data)
+    while view:
+        n = _write(fd, view)
+        if n <= 0:
+            raise OSError("a write to the snapshot made no progress")
+        view = view[n:]
+
+
+def _write(fd: int, data) -> int:
+    return os.write(fd, data)
+
+
 def _hash_fd(fd: int, out: Path | None = None) -> str:
     """sha256 of what the handle reads. With ``out``, the very bytes hashed are also written to that new file:
     what was checked is what is copied, whatever happens to the source meanwhile."""
@@ -90,7 +107,7 @@ def _hash_fd(fd: int, out: Path | None = None) -> str:
         while block := _read(fd):
             h.update(block)
             if dst is not None:
-                os.write(dst, block)
+                _write_all(dst, block)
     finally:
         if dst is not None:
             os.close(dst)
@@ -298,10 +315,15 @@ def check(folder: Path, manifest: dict[str, dict], snapshot: Path | None = None)
             elif first.st_size != row["size"]:
                 out.append({"problem": "size", "path": n, "want": row["size"], "got": first.st_size})
             else:
-                if snapshot is not None:
-                    (snapshot / n).parent.mkdir(parents=True, exist_ok=True)
-                if _hash_fd(fd, snapshot / n if snapshot is not None else None) != row["sha256"]:
-                    out.append({"problem": "hash", "path": n})
+                try:
+                    if snapshot is not None:
+                        (snapshot / n).parent.mkdir(parents=True, exist_ok=True)
+                    digest = _hash_fd(fd, snapshot / n if snapshot is not None else None)
+                except OSError:
+                    out.append({"problem": "snapshot_write_failed", "path": n})
+                else:
+                    if digest != row["sha256"]:
+                        out.append({"problem": "hash", "path": n})
         finally:
             os.close(fd)
     after = _snapshot(root)
@@ -372,6 +394,16 @@ def run_check(a) -> tuple[dict, int]:
     if a.snapshot and staged.is_dir() and inside(Path(a.snapshot).parent, _root_id(staged)):
         raise ArtexDistillError("stage-check: --snapshot must be outside the staging folder")
     snap = _new_folder(Path(a.snapshot)) if a.snapshot else None
+    try:
+        return _check_and_publish(a, manifest, digest, snap)
+    except BaseException:
+        if snap is not None and os.path.lexists(snap):        # any early exit (a bad --slate ...) leaves nothing
+            _writable(snap)
+            shutil.rmtree(snap)
+        raise
+
+
+def _check_and_publish(a, manifest: dict, digest: str, snap: Path | None) -> tuple[dict, int]:
     problems, goals = check(a.staged, manifest, snap), 0
     for s in a.slate:
         n, more = check_goals(s, manifest, a.goal_root)
@@ -379,7 +411,10 @@ def run_check(a) -> tuple[dict, int]:
     out = {"schema": "artex-stage-check/v1", "accepted": not problems, "files": len(manifest), "goals": goals,
            "manifest_sha256": digest, "problems": dict(sorted(Counter(p["problem"] for p in problems).items()))}
     if snap is not None and not problems:
-        _read_only(snap)
+        try:
+            _read_only(snap)
+        except OSError:
+            pass                                   # then it is not proven read-only below, and refused
         if not _is_read_only(snap):                # a file system that ignores modes (a Windows drive under WSL)
             problems.append({"problem": "snapshot_not_read_only", "path": "."})
             out.update(accepted=False, problems=dict(sorted(Counter(p["problem"] for p in problems).items())))
@@ -402,16 +437,28 @@ def _new_folder(path: Path) -> Path:
     return Path(os.path.realpath(path))
 
 
+def _raise(e: OSError) -> None:
+    raise e
+
+
 def _read_only(root: Path) -> None:
     """No write right for anyone on the snapshot: files 0444, folders 0555 (on Windows: read-only files)."""
-    for d, dirs, files in os.walk(root, topdown=False):
+    for d, dirs, files in os.walk(root, topdown=False, onerror=_raise):
         for f in files:
             os.chmod(os.path.join(d, f), 0o444)
         os.chmod(d, 0o555)
 
 
 def _is_read_only(root: Path) -> bool:
-    for d, _, files in os.walk(root):
+    """False also when any part of it cannot be read: unread is not proven read-only."""
+    try:
+        return _all_read_only(root)
+    except OSError:
+        return False
+
+
+def _all_read_only(root: Path) -> bool:
+    for d, _, files in os.walk(root, onerror=_raise):
         if any(os.stat(os.path.join(d, f)).st_mode & 0o222 for f in files):
             return False
         if os.name == "posix" and os.stat(d).st_mode & 0o222:      # Windows has no write bit on a folder
@@ -420,6 +467,7 @@ def _is_read_only(root: Path) -> bool:
 
 
 def _writable(root: Path) -> None:
+    """Best effort before removing it: what cannot be listed here, rmtree reports."""
     for d, _, files in os.walk(root):
         os.chmod(d, 0o700)
         for f in files:

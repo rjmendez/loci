@@ -90,24 +90,37 @@ def problems(row: Rewrite, staged=None) -> list[tuple[str, str]]:
 
 
 CONFLICT = "\0several places"
+AMBIGUOUS = "\0two authored lines differ"
 # a claim marker counts only where a slate line puts it: before or right after the goal label, never in the prose
 STRUCTURAL_CK = re.compile(r"^(?:\[ck:([0-9a-fA-F]{6,})\]\s*)?(?:[GFMBCV]\d{1,3}[a-z]?(?::\s+|\s*\|\s*))?"
                            r"(?:\[ck:([0-9a-fA-F]{6,})\])?")
 
 
+def fields(text: str) -> list[tuple[str, str]]:
+    """[(Path|Source|Acceptance, value)] as next-slate's ``split_goal`` reads them: Acceptance is the last field,
+    so a "Source:" inside it is its own text."""
+    t = " ".join(text.split())
+    marks = []
+    for m in MARK.finditer(t):
+        marks.append(m)
+        if m.group(1) == "Acceptance":
+            break
+    return [(m.group(1), t[m.end():nxt.start() if nxt else len(t)].strip())
+            for m, nxt in zip(marks, marks[1:] + [None])]
+
+
 def stated_place(text: str) -> str:
     """The one place the ``Path:`` and ``Source:`` fields of a goal text name; '' when none, CONFLICT when they
     name more than one."""
-    parts = MARK.split(" ".join(text.split()))
-    places = {value.strip().rstrip(" .") for name, value in zip(parts[1::2], parts[2::2]) if name in ("Path", "Source")}
-    places.discard("")
+    places = {value.rstrip(" .") for name, value in fields(text) if name in ("Path", "Source")} - {""}
     return "" if not places else places.pop() if len(places) == 1 else CONFLICT
 
 
 def structural_key(text: str) -> str | None:
+    """The claim key at the label position; CONFLICT when the two places there hold different keys."""
     m = STRUCTURAL_CK.match(" ".join(text.split()))
-    k = m.group(1) or m.group(2)
-    return k.lower() if k else None
+    keys = {k.lower() for k in (m.group(1), m.group(2)) if k}
+    return None if not keys else keys.pop() if len(keys) == 1 else CONFLICT
 
 
 def load_staged(folder: Path | None) -> dict[str, frozenset]:
@@ -126,13 +139,18 @@ class Links:
     - the rewrite can be taken (``problems``, with its lane's staging manifest);
     - the original and the goal are both known, in the same lane, and the goal was created after the original;
     - the goal's claim marker sits where a slate line puts it, or its question is the rewrite's;
-    - the goal names no place but the rewrite's (its ``Path:``, its ``Source:`` and any authored anchor)."""
+    - the goal names no place but the rewrite's (its ``Path:``, its ``Source:`` and its authored anchor), and its
+      authored anchor is not ambiguous.
 
-    def __init__(self, rows: list[Rewrite], lane_of=None, staged: dict | None = None):
-        """``lane_of``: node id -> lane, or None when the node is not known. ``staged``: lane -> staged files."""
+    next-slate, recall and the scorecard build it alike (``next_slate.shared_links``)."""
+
+    def __init__(self, rows: list[Rewrite], lane_of=None, staged: dict | None = None, authored=None):
+        """``lane_of``: goal node id -> lane, or None when it is no known goal. ``staged``: lane -> staged files.
+        ``authored``: (lane, goal text) -> the place its authored slate line gives, '' for none, AMBIGUOUS."""
         self.by_key = {r.claim_key: r for r in rows if not r.duplicate}
         self.lane_of = lane_of or (lambda node: None)
         self.staged = staged or {}
+        self.authored = authored or (lambda lane, text: "")
         self._taken: dict[int, bool] = {}
 
     def taken(self, r: Rewrite) -> bool:
@@ -142,10 +160,11 @@ class Links:
                 not problems(r, self.staged.get(lane))
         return self._taken[id(r)]
 
-    def of(self, node: int, text: str | None, place: str = "") -> Rewrite | None:
-        """``place``: where else the goal is said to be asked (next-slate: the authored slate line)."""
+    def of(self, node: int, text: str | None) -> Rewrite | None:
         text = " ".join((text or "").split())
         k = structural_key(text)
+        if k == CONFLICT:
+            return None
         r = self.by_key.get(k) if k else None
         r = r or self.by_key.get(claim_key(MARK.split(LABEL.sub("", text, count=1), 1)[0]))
         if not r or node <= r.original or not self.taken(r):
@@ -153,12 +172,14 @@ class Links:
         lane = self.lane_of(node)
         if lane is None or lane != self.lane_of(r.original):
             return None
+        place = self.authored(lane, text)         # AMBIGUOUS is a place no rewrite has: refused below
         named = {stated_place(text), stated_place(f"Path: {place}")} - {""}
         return r if named <= {stated_place(f"Path: {r.path}")} else None
 
 
 def lanes_by_node(nodes, tasks, task_lane) -> dict:
-    """node id -> lane, the way next-slate assigns them: a task in no lane is a lane of its own."""
+    """goal node id -> lane, the way next-slate assigns them: a task in no lane is a lane of its own. Only goals: an
+    intent or a fact is never the original of a rewrite."""
     task_of = {t["exploration_id"]: t["id"] for t in tasks}
     return {n["id"]: task_lane.get(task_of[n["exploration_id"]], f"task-{task_of[n['exploration_id']]}")
-            for n in nodes if n.get("exploration_id") in task_of}
+            for n in nodes if n.get("exploration_id") in task_of and n.get("kind") == "goal"}

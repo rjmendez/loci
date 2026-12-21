@@ -20,6 +20,11 @@ Proving mutations (each run on its own, each turned the named test red, each rev
   test_the_snapshot_is_a_new_read_only_folder                not made read-only; an existing folder reused; inside
                                                              the staged folder allowed.
   test_a_snapshot_that_stays_writable_is_refused             mode check after chmod off.
+  test_a_short_write_is_completed_and_no_progress_refuses    write result ignored; zero progress accepted; copy
+                                                             error not caught.
+  test_the_snapshot_comes_from_the_reads_that_were_hashed    snapshot copied by opening the source again.
+  test_a_snapshot_that_cannot_be_read_back_is_refused        walk errors ignored in the read-only check.
+  test_an_early_exit_leaves_no_snapshot                      no cleanup on an early exit.
   test_the_report_is_always_a_new_file                       report opened with truncation; existing --report not
                                                              refused up front.
   test_missing_and_unlisted_files_are_refused                unlisted off; missing off; a folder taken as the file.
@@ -411,6 +416,77 @@ def test_a_snapshot_that_stays_writable_is_refused(staged, tmp_path, monkeypatch
     out = json.loads(capsys.readouterr().out)
     assert (out["accepted"], out["problems"], out["snapshot_written"]) == (False, {"snapshot_not_read_only": 1}, False)
     assert not (tmp_path / "snap").exists()
+
+
+def test_a_short_write_is_completed_and_no_progress_refuses(staged, tmp_path, monkeypatch, capsys):
+    _, stage, rows = staged
+    monkeypatch.setattr(S, "_write", lambda fd, data: os.write(fd, bytes(data[:2])))     # two bytes at a time
+    snap = tmp_path / "snap"
+    assert check_with_snapshot(stage, tmp_path, rows, "--snapshot", str(snap)) == 0
+    capsys.readouterr()
+    assert {n: sha((snap / n).read_bytes()) for n in rows} == {n: r["sha256"] for n, r in rows.items()}
+    _writable(snap)
+    monkeypatch.setattr(S, "_write", lambda fd, data: 0)                                 # no progress
+    assert check_with_snapshot(stage, tmp_path, rows, "--snapshot", str(tmp_path / "s2")) == 1
+    out = json.loads(capsys.readouterr().out)
+    assert (out["problems"], out["snapshot_written"]) == ({"snapshot_write_failed": 2}, False)
+    assert not (tmp_path / "s2").exists()
+
+
+def test_the_snapshot_comes_from_the_reads_that_were_hashed(staged, tmp_path, monkeypatch, capsys):
+    """notes.md changes right after its one read, keeping size and time: a copy made by opening it again would
+    hold the new bytes."""
+    _, stage, rows = staged
+    real = S._read
+
+    def read_then_change(fd):
+        block = real(fd)
+        if block == b"hi\n":
+            _rewrite_in_place(stage / "notes.md", b"HI\n")
+        return block
+    monkeypatch.setattr(S, "_read", read_then_change)
+    snap = tmp_path / "snap"
+    assert check_with_snapshot(stage, tmp_path, rows, "--snapshot", str(snap)) == 0
+    capsys.readouterr()
+    assert ((stage / "notes.md").read_bytes(), (snap / "notes.md").read_bytes()) == (b"HI\n", b"hi\n")
+    _writable(snap)
+
+
+def test_a_snapshot_that_cannot_be_read_back_is_refused(staged, tmp_path, monkeypatch, capsys):
+    _, stage, rows = staged
+    snap, real_scandir, real_check = tmp_path / "snap", os.scandir, S._is_read_only
+
+    def unreadable(path="."):
+        if Path(path) == snap.resolve() / "fw":
+            raise PermissionError(13, "denied", str(path))
+        return real_scandir(path)
+
+    def check_unreadable(root):
+        monkeypatch.setattr(os, "scandir", unreadable)
+        try:
+            return real_check(root)
+        finally:
+            monkeypatch.setattr(os, "scandir", real_scandir)
+    monkeypatch.setattr(S, "_is_read_only", check_unreadable)
+    assert check_with_snapshot(stage, tmp_path, rows, "--snapshot", str(snap)) == 1
+    assert json.loads(capsys.readouterr().out)["problems"] == {"snapshot_not_read_only": 1}
+    assert not snap.exists()
+
+
+def test_an_early_exit_leaves_no_snapshot(staged, tmp_path, capsys):
+    _, stage, rows = staged
+    snap = tmp_path / "snap"
+    assert check_with_snapshot(stage, tmp_path, rows, "--snapshot", str(snap), "--slate", str(tmp_path / "none")) == 2
+    assert "artex_distill: " in capsys.readouterr().err
+    assert not snap.exists()
+
+
+def _writable(root):
+    """Let pytest remove a read-only snapshot."""
+    for d, _, fs in os.walk(root):
+        os.chmod(d, 0o755)
+        for f in fs:
+            os.chmod(os.path.join(d, f), 0o644)
 
 
 def test_the_report_is_always_a_new_file(staged, tmp_path, capsys):

@@ -59,8 +59,8 @@ from .errors import ArtexDistillError
 from .extract_artex import fetch, psql_argv
 from .gate import load_gate
 from .ingest import _int, serves
-from .rewrites import (LABEL, MARK, Links, Rewrite, claim_key, load as load_rewrites, load_staged,
-                       problems as rewrite_problems)
+from .rewrites import (AMBIGUOUS, LABEL, MARK, Links, Rewrite, claim_key, lanes_by_node, load as load_rewrites,
+                       load_staged, problems as rewrite_problems)
 from .rows_common import dumps
 
 SCHEMA = "artex-next-slate/v1"
@@ -274,6 +274,28 @@ def from_source(g: Goal, sources: Mapping) -> Goal:
                    acceptance=g.acceptance or src["acceptance"])
 
 
+def authored_place(sources: Mapping):
+    """(lane, goal text) -> the place its authored slate line gives it ('' for none), or AMBIGUOUS when two authored
+    lines of that question differ. The one resolution Links uses in next-slate, recall and the scorecard."""
+    def place(lane: str, text: str) -> str:
+        parts = split_goal(text)
+        if (lane, parts["key"]) in sources and sources[(lane, parts["key"])] is None:
+            return AMBIGUOUS
+        return from_source(Goal(0, 0, lane, 0, "", **parts), sources).place
+    return place
+
+
+def shared_links(rewrites: Iterable[Rewrite], nodes, tasks, inputs: Path | None, pol: Policy | None = None) -> Links:
+    """Links for recall and the scorecard, built from what next-slate reads: the lanes of the shipped config,
+    ``<inputs>/staging/<lane>.jsonl`` and the authored slates ``<inputs>/slates/*-rendered.txt``."""
+    from .config import CONFIG_DIR
+    pol = pol or load_policy(CONFIG_DIR / "next_slate.toml")
+    inputs = Path(inputs) if inputs else None
+    sources = source_index(sorted((inputs / "slates").glob("*-rendered.txt")), pol) if inputs else {}
+    lanes = lanes_by_node(nodes, tasks, dict(pol.lane_of))
+    return Links(list(rewrites), lanes.get, load_staged(inputs / "staging") if inputs else {}, authored_place(sources))
+
+
 # ------------------------------------------------------------------ evidence
 
 @dataclass
@@ -301,8 +323,8 @@ def read_graph(tables: Mapping[str, list[Mapping]], pol: Policy, sources: Mappin
     task_of = {_int(t["exploration_id"]): t for t in tables["recall_tasks"] if t.get("exploration_id") is not None}
     lane = {_int(n["id"]): pol.lane_of.get(_int(task_of[_int(n["exploration_id"])]["id"]),
                                            f"task-{_int(task_of[_int(n['exploration_id'])]['id'])}")
-            for n in tables["recall_nodes"] if _int(n["exploration_id"]) in task_of}
-    links = Links(list(rewrites), lane.get, dict(staged or {}))
+            for n in tables["recall_nodes"] if _int(n["exploration_id"]) in task_of and n["kind"] == "goal"}
+    links = Links(list(rewrites), lane.get, dict(staged or {}), authored_place(sources))
     nodes = {_int(n["id"]): n for n in tables["recall_nodes"]
              if not (n["kind"] == "fact" and n["state"] == "dismissed")}
     met = {r["metadata"]["node"]: r["metadata"] for r in recall.compute(tables)      # recall's own weak_proof
@@ -320,7 +342,7 @@ def read_graph(tables: Mapping[str, list[Mapping]], pol: Policy, sources: Mappin
         g = from_source(Goal(i, task, pol.lane_of.get(task, f"task-{task}"), _int(n["created_epoch"]), n["state"],
                         said=pol.verdicts.get(i, ""), weak=m.get("weak_proof", False), proof=tuple(m.get("proof_facts", ())),
                         ending=recall.ending(n), **split_goal(n.get("title"))), sources)
-        goals[i] = from_rewrite(g, links.of(i, n.get("title"), g.place))
+        goals[i] = from_rewrite(g, links.of(i, n.get("title")))
         ids = set(goals[i].proof)
         for j, src in intents:
             if src["exploration_id"] == n["exploration_id"] and serves(_GOAL_NO.sub(r"\1", src.get("title") or ""), i):
@@ -689,7 +711,9 @@ def rewrite_row(it: Item, reasons: list, graph: Graph, lane: Mapping, limit: int
             "attempts": it.attempts, "reason_unproven": it.cls, **side(g, QUESTION_CHARS), "not_ready": reasons_row(reasons),
             "candidate_files": candidate_files(it, graph, lane, staged),
             "known_facts": known_facts(it, graph, clean(g.anchor, ANCHOR_CHARS), clean(g.question, QUESTION_CHARS), lane, limit),
-            "returned": [dict(side(p.goal, QUESTION_CHARS), original=p.goal.origin, not_ready=reasons_row(p.reasons))
+            # each sent back with a template for the goal it came from, whatever the attempts merged into
+            "returned": [dict(side(p.goal, QUESTION_CHARS), original=p.goal.origin, not_ready=reasons_row(p.reasons),
+                              write={"original": p.goal.origin, "question": "", "path": "", "acceptance": ""})
                          for p in it.parts if p.state == "returned"],
             "write": {"to": "<data-dir>/inputs/rewrites/<name>.jsonl, one line per narrow goal",
                       "line": {"original": origins[0] if len(origins) == 1 else g.id, "question": "", "path": "",

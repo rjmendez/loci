@@ -13,6 +13,9 @@ Proving mutations (each run on its own, each turned the named test red, each rev
       parentheses with a question dropped; tail after the question mark not read.
   test_a_narrow_goal_is_ready (round 2)
       an evidence clause after the question read as a request; a file name ends the object of an open verb.
+  test_each_reason_is_reported_alone (round 4)
+      "list the" always an evidence clause; evidence only checked when a Negative: label leaves nothing before
+      it; apostrophes read as quotes.
   test_each_reason_is_reported_alone (round 3)
       parenthetical requests dropped; report/list not request verbs; no_question before the "(Quote ...)" clause
       is taken out; acceptance_no_evidence off; inconclusive outcomes off.
@@ -81,7 +84,15 @@ def test_a_narrow_goal_is_ready(q, p, a):
     ({"q": Q + " (List all callers.)"}, "several_questions", 'a request after the question: "List"'),
     ({"q": "(Quote the assignment line of PAD_LEN, or say it is not defined.) ", "a": ""}, "no_question", "the goal asks nothing but its acceptance"),
     ({"a": "Negative: PAD_LEN is not defined."}, "acceptance_no_evidence",
-     "it names only the negative: say which output answers the question"),
+     "it names no output that answers the question (quote, cite, show ...)"),
+    ({"a": "No setter exists."}, "acceptance_no_evidence",
+     "it names no output that answers the question (quote, cite, show ...)"),
+    ({"a": "OK. Negative: no setter exists."}, "acceptance_no_evidence",
+     "it names no output that answers the question (quote, cite, show ...)"),
+    ({"a": "Quote the line. Negative: if it isn't found report unverified or don't answer."}, "acceptance_no_negative",
+     "it allows an inconclusive result (unverified, not reached ...): name a definite negative"),
+    ({"q": Q + " List the callers."}, "several_questions", 'a request after the question: "List"'),
+    ({"q": Q + " (List the callers.)"}, "several_questions", 'a request after the question: "List"'),
     ({"a": "Quote the line or report unverified if not reached."}, "acceptance_no_negative",
      "it allows an inconclusive result (unverified, not reached ...): name a definite negative"),
     ({"q": Q + " Then describe its users."}, "several_questions", 'a request after the question: "describe"'),

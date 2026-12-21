@@ -10,7 +10,10 @@ Proving mutations (each run on its own, each turned the named test red, each rev
   test_a_rewrite_links_only_within_its_lane_and_file   lane check off; place check off; an unknown lane counts as
                                                        the same.
   test_contradicting_evidence_never_links              first place only; marker anywhere in the text; authored
-                                                       anchor ignored.
+                                                       anchor ignored; an ambiguous authored anchor taken as
+                                                       none; the first of two label keys taken.
+  test_a_rewrite_links_only_within_its_lane_and_file   an intent counted as an original.
+  test_a_source_in_the_acceptance_is_acceptance_text   every "Source:" read as a place.
   test_only_a_rewrite_next_slate_would_take_links      staging manifest not given to problems().
   test_recall_names_the_goal_a_rewrite_came_from       rewrite_of never set; rewrite_of left out of the inconclusive
                                                        branch; rewrite_of on every goal.
@@ -96,6 +99,11 @@ def test_a_rewrite_links_only_within_its_lane_and_file():
     assert of(9, GOOD["question"] + " Source: road.c:next") is None
     assert of(11, GOOD["question"]) is None                                    # lane of the goal not known
     assert W.Links([r], {9: "fw"}.get).of(9, GOOD["question"]) is None          # nor of the original
+    nodes = [{"id": 3, "exploration_id": 70, "kind": "intent"}, {"id": 9, "exploration_id": 70, "kind": "goal"}]
+    lanes = W.lanes_by_node(nodes, [{"id": 7, "exploration_id": 70}], {})
+    assert (lanes, W.Links([r], lanes.get).of(9, GOOD["question"])) == ({9: "task-7"}, None)   # 3 is no goal
+    nodes[0]["kind"] = "goal"
+    assert W.Links([r], W.lanes_by_node(nodes, [{"id": 7, "exploration_id": 70}], {}).get).of(9, GOOD["question"]) == r
 
 
 @pytest.mark.parametrize("text", [
@@ -108,8 +116,20 @@ def test_contradicting_evidence_never_links(text):
     of = W.Links([r], lane).of
     assert of(9, text.format(ck=r.claim_key)) is None
     assert of(9, GOOD["question"] + " Source: lane.c:next. Path: lane.c:next.") == r      # one place, said twice
-    assert of(9, GOOD["question"], place="other.c:foo") is None                           # an authored anchor
-    assert of(9, GOOD["question"], place="lane.c:next") == r
+    assert of(9, f"[ck:{r.claim_key}] G1 | [ck:12345678] reworded") is None                # two keys at the label
+    assert of(9, f"[ck:{r.claim_key}] G1 | [ck:{r.claim_key}] reworded") == r
+    # an authored anchor, as next-slate resolves it for all three consumers
+    for authored, linked in (("other.c:foo", None), (W.AMBIGUOUS, None), ("lane.c:next", r), ("", r)):
+        assert W.Links([r], lane, authored=lambda ln, text: authored).of(9, GOOD["question"]) == linked
+
+
+def test_a_source_in_the_acceptance_is_acceptance_text():
+    """next-slate renders a rewrite whose acceptance mentions "Source:"; its own slate line must still link."""
+    r = rw(3, GOOD["question"], acceptance="Quote the line. Source: recorded output. Negative: no line sets it.")
+    assert W.problems(r) == []
+    line = f"G1 | [ck:{r.claim_key}] {r.question} | Path: {r.path} | Acceptance: {r.acceptance}"
+    assert W.stated_place(line) == "lane.c:next"
+    assert W.Links([r], lane).of(9, line) == r
 
 
 def test_recall_names_the_goal_a_rewrite_came_from():

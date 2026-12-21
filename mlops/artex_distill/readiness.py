@@ -12,7 +12,7 @@ which result is a clear negative. ``assess`` returns every reason a goal falls s
   several_questions             two questions, or one question that asks for several things
   no_acceptance                 no Acceptance (a "(Cite ...)" or "(Quote ...)" clause in the question counts as one)
   acceptance_restates_question  it adds no output, place or value to the question
-  acceptance_no_evidence        it names only the negative, not the output that answers the question
+  acceptance_no_evidence        it names no output that answers the question, only the negative or nothing
   acceptance_no_negative        it does not say which result is a clear negative; "Negative: none" names no result,
                                 and "unverified", "not reached" and the like allow an inconclusive one (a literal in
                                 capitals or quotes, such as UNKNOWN, is a value and counts)
@@ -77,9 +77,15 @@ _NO_RESULT = re.compile(r"^\W*(?:none|n/?a|nothing|tbd|-+)?\W*$", re.I)
 # an outcome that is no answer; in capitals or quotes it is a literal value under test ("UNKNOWN") and counts
 _INCONCLUSIVE = re.compile(r"\b(?:unverified|not (?:reached|verified|checked)|inconclusive|unknown|undetermined|"
                            r"cannot be (?:determined|answered))\b", re.I)
-_QUOTED = re.compile(r"'[^']*'|\"[^\"]*\"|`[^`]*`")
+# what an acceptance asks to see when the answer is there
+_EVIDENCE = re.compile(r"\b(?:quote|cite|show|produce|trace|match|list|give|report|name|state|print|copy|paste|"
+                       r"identify|return|point|record|extract|dump|compare)\w*\b|\bbytes?\b|\bvalues?\b", re.I)
+# a quote opens and closes outside a word: the apostrophes of "isn't ... don't" quote nothing
+_QUOTED = re.compile(r"(?<!\w)'[^']*'(?!\w)|\"[^\"]*\"|`[^`]*`")
 # a request after the question mark, or in a parenthesis, that is no evidence clause ("List the line." is one)
-_TAIL_ASK = re.compile(r"(?:^\s*|[.;:(]\s*)(?:(?:then|also|and)\s+)?(?!(?:list|give) the\b)"
+_TAIL_ASK = re.compile(r"(?:^\s*|[.;:(]\s*)(?:(?:then|also|and)\s+)?"
+                       r"(?!(?:list|give) the (?:\w+ )?(?:line|byte|value|offset|address|instruction|declaration|"
+                       r"definition|assignment)s?\b)"
                        r"(list|identify|describe|report|determine|confirm|verify|extract|enumerate|disassemble|explain|"
                        r"find|give|analy[sz]e)\b", re.I)
 _NEGATIVE = re.compile(
@@ -206,8 +212,9 @@ def assess(question: str, place: str, acceptance: str, staged: Collection[str] |
         if _restates(asked, acceptance):
             out["acceptance_restates_question"] = "it names no output, place or value the question does not"
         label = _NEGATIVE_LABEL.search(acceptance)
-        if label and not re.sub(r"[\W_]+", "", acceptance[:label.start()]):
-            out["acceptance_no_evidence"] = "it names only the negative: say which output answers the question"
+        positive = acceptance[:label.start()] if label else acceptance
+        if not (_EVIDENCE.search(positive) or _PLACE_WORD.search(positive) or has_symbol(positive)):
+            out["acceptance_no_evidence"] = "it names no output that answers the question (quote, cite, show ...)"
         why = _negative(acceptance)
         if why:
             out["acceptance_no_negative"] = why

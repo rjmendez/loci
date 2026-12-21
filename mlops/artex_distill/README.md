@@ -120,15 +120,20 @@ The problems are written to a new file, `<manifest>.problems.N.jsonl` (or `--rep
 outside the staged folder); stdout carries counts only. Run it where ARTEX will read the folder: inside WSL for a WSL
 folder. Containment is decided by file identity (device and file number), never by path text.
 
-Without `--snapshot`, stage-check is an integrity check only: it reports what the folder held while it was read. It
-does not stop a concurrent writer, and a writer that keeps size and time can change a file unseen. To hand ARTEX
-exactly what was checked:
+What stage-check guarantees: at check time it detects accidental corruption, a wrong, truncated or stub file, a
+missing or unlisted file, and links or hard links that leave the folder. With `--snapshot` it also hands ARTEX exactly
+the bytes it hashed:
 
 ```
 python -m mlops.artex_distill stage-check --staged STAGE_DIR --manifest MANIFEST.jsonl --snapshot NEW_DIR
 ```
 
-Each listed file is copied to `NEW_DIR` from the same reads that are hashed, so the snapshot holds the checked bytes.
-`NEW_DIR` must not exist; it is made read-only when accepted and removed when refused. A file system that keeps it
-writable (a Windows drive seen from WSL ignores modes) refuses it: `snapshot_not_read_only`. ARTEX consumes `NEW_DIR`, never
-`STAGE_DIR`. Run stage-check as a user the agents are not, so nothing they run can write the snapshot.
+Each listed file is copied to `NEW_DIR` from the same reads that are hashed, written in full (a failed or short
+write refuses the snapshot, `snapshot_write_failed`). `NEW_DIR` must not exist; it is made read-only when accepted
+and removed when refused or on any error. A file system that keeps it writable (a Windows drive seen from WSL ignores
+modes), or a part of it that cannot be read, refuses it: `snapshot_not_read_only`.
+
+What it does not guarantee: it is no defense against a writer who can write `STAGE_DIR`, `NEW_DIR` or the parent of
+`NEW_DIR`, during the check or after it. No check inside one process can close that. Requirement: the stager that
+runs stage-check is trusted, the untrusted worker cannot write any of those folders, and ARTEX consumes `NEW_DIR`
+from a folder only the trusted stager can write. Never point ARTEX at `STAGE_DIR`.
