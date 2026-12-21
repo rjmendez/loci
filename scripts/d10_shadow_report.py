@@ -34,8 +34,8 @@ import os
 import re
 import sys
 from collections import Counter, defaultdict
+from collections.abc import Iterable, Iterator
 from pathlib import Path
-from typing import Iterable, Iterator
 
 JUDGED_VERDICTS = ("agree", "contradict", "same_topic_no_conflict")
 _SAFE_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
@@ -74,7 +74,7 @@ def _pct(values: list[float], q: float) -> float | None:
     if not values:
         return None
     s = sorted(values)
-    return s[min(len(s) - 1, int(round(q * (len(s) - 1))))]
+    return s[min(len(s) - 1, round(q * (len(s) - 1)))]
 
 
 def _two_by_two(rows: list[dict], a: str, b: str) -> dict:
@@ -86,22 +86,49 @@ def _two_by_two(rows: list[dict], a: str, b: str) -> dict:
             "agreement": round(agree / n, 4) if n else None}
 
 
+def _valid_shadow_row(row: dict) -> bool:
+    """Check the fields used by the report before any counting or joining."""
+    if not all(isinstance(row.get(k), str) and row[k].strip()
+               for k in ("call_id", "investigation_id", "finding_id")):
+        return False
+    if not all(isinstance(row.get(k), bool)
+               for k in ("cos_keep", "mlp_keep", "cos_in_context", "mlp_in_context")):
+        return False
+    if not all(type(row.get(k)) is int and row[k] >= 0
+               for k in ("n_logged", "n_pairs", "shadow_errors_total")):
+        return False
+    if not 0 < row["n_logged"] <= row["n_pairs"]:
+        return False
+    latency = row.get("latency_us_per_pair")
+    if isinstance(latency, bool) or not isinstance(latency, (int, float)):
+        return False
+    # Bound integers before float conversion. The comparison also rejects NaN and infinity.
+    return 0 <= latency <= sys.float_info.max
+
+
 def report(shadow_log: Path, memory_dir: Path) -> dict:
-    rows = [r for r in read_jsonl(generations(shadow_log)) if r.get("event") == "d10_shadow"]
-    calls: dict[str, list[dict]] = defaultdict(list)
-    for r in rows:
-        calls[str(r.get("call_id"))].append(r)
-    invs = sorted({str(r.get("investigation_id")) for r in rows})
-    per_pair = [float(r["latency_us_per_pair"]) for r in rows
-                if isinstance(r.get("latency_us_per_pair"), (int, float))]
+    rows: list[dict] = []
+    invalid = 0
+    calls: dict[tuple[str, str], list[dict]] = defaultdict(list)
+    for r in read_jsonl(generations(shadow_log)):
+        if r.get("event") != "d10_shadow":
+            continue
+        if not _valid_shadow_row(r):
+            invalid += 1
+            continue
+        rows.append(r)
+        calls[r["investigation_id"], r["call_id"]].append(r)
+    invs = sorted({inv for inv, _ in calls})
+    per_pair = [float(r["latency_us_per_pair"]) for r in rows]
     out: dict = {
         "shadow_log": str(shadow_log),
         "n_rows": len(rows),
+        "invalid_shadow_rows": invalid,
         "n_calls": len(calls),
         "n_investigations": len(invs),
         "gate_versions": dict(Counter(str(r.get("gate_version")) for r in rows)),
-        "calls_truncated": sum(1 for c in calls.values() if c and c[0].get("n_logged", 0) < c[0].get("n_pairs", 0)),
-        "shadow_errors_total_max": max((int(r.get("shadow_errors_total") or 0) for r in rows), default=0),
+        "calls_truncated": sum(1 for c in calls.values() if c[0]["n_logged"] < c[0]["n_pairs"]),
+        "shadow_errors_total_max": max((r["shadow_errors_total"] for r in rows), default=0),
         "keep_vs_keep": _two_by_two(rows, "cos_keep", "mlp_keep"),
         "prompt_vs_prompt": _two_by_two(rows, "cos_in_context", "mlp_in_context"),
         "latency_us_per_pair": {"p50": _pct(per_pair, 0.5), "p95": _pct(per_pair, 0.95),
@@ -115,11 +142,10 @@ def report(shadow_log: Path, memory_dir: Path) -> dict:
         if not _SAFE_ID.match(inv):
             skipped_ids += 1
             continue
-        decisions = [{str(r.get("finding_id")): r for r in c} for c in calls.values()
-                     if c and str(c[0].get("investigation_id")) == inv]
+        decisions = [{r["finding_id"]: r for r in c} for (owner, _), c in calls.items() if owner == inv]
         for v in read_jsonl(generations(memory_dir / inv / "judge_verdicts.jsonl")):
             judged_rows += 1
-            verdict = v.get("verdict") if v.get("judge_ok") else None
+            verdict = v.get("verdict") if v.get("judge_ok") is True else None
             key = str(verdict) if verdict in JUDGED_VERDICTS else "no_verdict"
             a, b = str(v.get("new_finding_id")), str(v.get("neighbor_id"))
             joined = [(d[a], d[b]) for d in decisions if a in d and b in d]

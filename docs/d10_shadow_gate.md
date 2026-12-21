@@ -173,6 +173,12 @@ python3 scripts/d10_shadow_report.py --memory-dir ~/.loci/memory-sessions
 
 The report opens files read-only and prints JSON aggregates to stdout:
 
+- `n_rows` counts usable shadow records. `invalid_shadow_rows` counts decoded
+  `d10_shadow` objects excluded for missing identifiers, non-boolean decisions,
+  invalid counts or invalid latency. Unparseable lines and unrelated events
+  remain outside both counts. A nonzero rejection count means the sample is partial.
+- Calls are grouped by investigation and call ID. Only a JSON boolean `true` for
+  `judge_ok` qualifies a verdict for coherence calculations.
 - `keep_vs_keep` and `prompt_vs_prompt`: 2×2 counts of cosine against MLP (both keep,
   both drop, cosine only, MLP only) and the agreement rate;
 - `latency_us_per_pair` p50/p95/max, `shadow_errors_total_max`, `calls_truncated`,
