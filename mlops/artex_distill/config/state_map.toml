@@ -1,0 +1,4 @@
+# Goal node states. A state in neither list is non-terminal: the goal has no outcome label yet.
+schema = "artex-distill/state-map/v1"
+met = ["met"]
+not_met = ["unmet", "failed", "abandoned", "infeasible", "refuted"]
