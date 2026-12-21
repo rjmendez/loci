@@ -5,7 +5,16 @@ Proving mutations (each run, each turned the named test red, each reverted):
   * compute: tier always "warm"                                  -> test_fact_tier_and_confidence_follow_provenance
   * compute: drop the settled check                              -> test_task_summary_only_when_settled
   * _record: cut before redacting                                -> test_redaction_runs_before_the_cut
-  * plan: settled_keys = keys of live findings only              -> test_a_finding_a_person_removed_is_not_stored_again
+  * compute: STRONG without "negative"                           -> test_a_negative_result_is_a_strong_proof
+  * compute: keep dismissed facts as proof                       -> test_a_dismissed_fact_is_closed_and_comes_back
+  * plan: held = keys of live findings only                      -> test_a_finding_a_person_removed_is_not_stored_again
+  * _replaced: every superseded finding counts                   -> test_a_finding_a_person_removed_is_not_stored_again
+  * plan: live without the TAG filter                            -> test_findings_of_other_sources_are_left_alone
+  * slot: drop created_epoch                                     -> test_a_reused_node_id_is_a_new_record
+  * write: tier "warm" / confidence "high" for all               -> test_store_arguments_by_kind
+  * write: task records sent as deterministic_derived            -> test_store_arguments_by_kind
+  * write: do not close dismissed records                        -> test_a_dismissed_fact_is_closed_and_comes_back
+  * write: never reset the failure streak                        -> test_one_rejected_record_does_not_block_the_rest
   * plan: unfinished = []                                        -> test_cut_short_supersede_is_finished
   * write: drop the resolve after a superseding store            -> test_rerun_is_noop_and_a_change_supersedes
   * write: ignore limit                                          -> test_limit_bounds_a_run_and_the_next_run_continues
@@ -68,12 +77,14 @@ def by_node(records, kind, i):
 
 
 class Loci(FakeLoci):
-    """FakeLoci whose store rejects records of the listed nodes with the client's own error type."""
+    """FakeLoci whose store rejects the listed nodes, and any provenance tier the real server refuses
+    (mcp/server.py _resolve_write_provenance), with the client's own error type."""
 
     reject: tuple = ()
 
     def store(self, **kw):
-        if kw["metadata"]["node"] in self.reject:
+        needs_citation = kw["evidence_provenance_tier"] != "model_asserted" and not kw.get("derived_from")
+        if kw["metadata"]["node"] in self.reject or needs_citation:
             self.calls.append(("rejected", kw["metadata"]["node"]))
             raise LociError("loci investigation_store: not stored")
         return super().store(**kw)
@@ -134,6 +145,15 @@ def test_node_without_a_task_is_an_error():
     ("root:$6$saltsalt$hashhashhash:1", "root:[REDACTED:password_hash]:1", "password_hash"),
     ("http://bob:hunter22@host/x", "http://[REDACTED:url_credentials]@host/x", "url_credentials"),
     ("password = 'correct horse'", "[REDACTED:credential]", "credential"),
+    ("password = hunter2", "[REDACTED:credential]", "credential"),
+    ("password=correct(horse)battery x", "[REDACTED:credential] x", "credential"),
+    ("the password is hunter22 now", "the [REDACTED:credential] now", "credential"),
+    ("PGPASSWORD=abcdef12 psql", "[REDACTED:credential] psql", "credential"),
+    ("AWS_SECRET_ACCESS_KEY=wJalrXUtnFEMI/K7MDENG", "[REDACTED:credential]", "credential"),
+    ("X-Auth-Token: 0a1b2c3d4e5f6a7b8c9d", "[REDACTED:credential]", "credential"),
+    ("CF_API_TOKEN=abcDEF1234567890xyz", "[REDACTED:credential]", "credential"),
+    ("Authorization: Basic dXNlcjpwYXNzd29yZA==", "Authorization: [REDACTED:basic_auth]", "basic_auth"),
+    ("hook xoxb-1234567890-abcdef", "hook [REDACTED:api_key]", "api_key"),
 ])
 def test_redaction_patterns(text, want, name):
     assert R.redact(text) == (want, {name: 1})
@@ -141,7 +161,9 @@ def test_redaction_patterns(text, want, name):
 
 @pytest.mark.parametrize("text", [
     "add keyword-only param confirm_token: str|None=None", "loop with no token: bma_routed runs",
-    "sha256 " + "ab" * 32, "http://host:3000/x@y", "password: none"])
+    "sha256 " + "ab" * 32, "http://host:3000/x@y", "password: none",
+    "claim_key: str = row_key_for(goal)", "key=0x1c6470aabbccddee0011", "a basic understanding of it",
+    "std::token::kind", "the password is stored", "secret: null"])
 def test_ordinary_text_is_not_redacted(text):
     assert R.redact(text) == (text, {})
 
@@ -161,13 +183,13 @@ def test_redaction_runs_before_the_cut():
 def test_rerun_is_noop_and_a_change_supersedes():
     fake, tb = Loci(), tables()
     assert R.write(fake, R.compute(tb), INV) == {
-        "planned": {"store": 9, "supersede": 0, "skip": 0, "reconcile": 0}, "stored": 9, "failed": 0, "remaining": 0}
+        "planned": {"store": 9, "supersede": 0, "close": 0, "skip": 0, "reconcile": 0}, "stored": 9, "failed": 0, "remaining": 0}
     a = fake.stores[0]
     assert {k: a[k] for k in ("investigation_id", "source", "code_refs", "tier", "evidence_provenance_tier")} == {
         "investigation_id": INV, "source": "artex-recall-v1", "code_refs": [], "tier": "warm",
         "evidence_provenance_tier": "model_asserted"}
     fake.reset_calls()
-    assert R.write(fake, R.compute(tb), INV)["planned"] == {"store": 0, "supersede": 0, "skip": 9, "reconcile": 0}
+    assert R.write(fake, R.compute(tb), INV)["planned"] == {"store": 0, "supersede": 0, "close": 0, "skip": 9, "reconcile": 0}
     assert fake.calls == [("export", INV)]
 
     old = next(f["id"] for f in fake.findings if (f["metadata"]["kind"], f["metadata"]["node"]) == ("goal", 3))
@@ -175,22 +197,82 @@ def test_rerun_is_noop_and_a_change_supersedes():
     tb["exploration_edges"].append({"src_id": 6, "dst_id": 3, "rel": "proves"})
     tb["recall_tasks"][1]["settled"] = False                    # the run statistics are out of this comparison
     fake.reset_calls()
-    assert R.write(fake, R.compute(tb), INV)["planned"] == {"store": 0, "supersede": 1, "skip": 7, "reconcile": 0}
+    assert R.write(fake, R.compute(tb), INV)["planned"] == {"store": 0, "supersede": 1, "close": 0, "skip": 7, "reconcile": 0}
     assert [s["derived_from"] for s in fake.stores] == [[old]]
     assert fake.resolves == [(old, "superseded", "fid-010")]
 
 
-@pytest.mark.parametrize("how", ["retracted", "wontfix"])
+@pytest.mark.parametrize("how", ["retracted", "wontfix", "superseded"])
 def test_a_finding_a_person_removed_is_not_stored_again(how):
     fake, recs = Loci(), R.compute(tables())
     R.write(fake, recs, INV)
     if how == "retracted":
         fake.retractions.append({"finding_id": "fid-001", "active": True})
     else:
-        fake.updates.append({"record_type": "resolution", "finding_id": "fid-001", "resolution": how})
+        fake.updates.append({"record_type": "resolution", "finding_id": "fid-001", "resolution": how,
+                             "note": "replaced by my own note"})
     fake.reset_calls()
-    assert R.write(fake, recs, INV)["planned"] == {"store": 0, "supersede": 0, "skip": 9, "reconcile": 0}
+    assert R.write(fake, recs, INV)["planned"] == {"store": 0, "supersede": 0, "close": 0, "skip": 9, "reconcile": 0}
     assert fake.stores == []
+
+
+def test_a_negative_result_is_a_strong_proof():
+    tb = tables()
+    tb["recall_nodes"][6]["outcome"] = "negative"               # fact 7, the only proof of goal 2
+    recs = R.compute(tb)
+    assert (by_node(recs, "goal", 2)["metadata"]["weak_proof"], by_node(recs, "goal", 2)["confidence"]) == (False, "medium")
+    assert by_node(recs, "fact", 7)["confidence"] == "medium"
+    assert by_node(R.compute(tables()), "goal", 2)["metadata"]["weak_proof"] is True
+
+
+def test_store_arguments_by_kind():
+    fake = Loci()
+    assert R.write(fake, R.compute(tables()), INV)["failed"] == 0
+    got = {(s["metadata"]["kind"], s["metadata"]["node"]): (s["tier"], s["confidence"], s["evidence_provenance_tier"])
+           for s in fake.stores}
+    assert got == {("goal", 1): ("warm", "medium", "model_asserted"), ("goal", 2): ("warm", "low", "model_asserted"),
+                   ("goal", 3): ("warm", "medium", "model_asserted"), ("goal", 10): ("warm", "medium", "model_asserted"),
+                   ("fact", 6): ("warm", "medium", "model_asserted"), ("fact", 7): ("warm", "low", "model_asserted"),
+                   ("fact", 8): ("cold", "low", "model_asserted"), ("finding", 9): ("warm", "low", "model_asserted"),
+                   ("task", 7): ("warm", "high", "model_asserted")}
+    finding = next(s for s in fake.stores if s["metadata"]["kind"] == "finding")["metadata"]
+    assert (finding["name"], finding["summary"], finding["severity"]) == ("no token gate", "write path", "low")
+
+
+def test_a_dismissed_fact_is_closed_and_comes_back():
+    fake, tb = Loci(), tables()
+    tb["recall_tasks"][1]["settled"] = False                    # leave the run statistics out
+    R.write(fake, R.compute(tb), INV)
+    fact, goal = (next(f["id"] for f in fake.findings if f["metadata"]["node"] == n) for n in (6, 1))
+    tb["recall_nodes"][5]["state"] = "dismissed"
+    recs = R.compute(tb)
+    assert by_node(recs, "goal", 1)["metadata"]["proof_facts"] == []
+    fake.reset_calls()
+    assert R.write(fake, recs, INV)["planned"] == {"store": 0, "supersede": 1, "close": 1, "skip": 6, "reconcile": 0}
+    assert fake.resolves == [(fact, "superseded", "artex-dismissed"), (goal, "superseded", "fid-009")]
+    fake.reset_calls()
+    assert R.write(fake, recs, INV)["planned"] == {"store": 0, "supersede": 0, "close": 0, "skip": 8, "reconcile": 0}
+    tb["recall_nodes"][5]["state"] = "confirmed"
+    assert R.write(fake, R.compute(tb), INV)["planned"] == {"store": 1, "supersede": 1, "close": 0, "skip": 6,
+                                                            "reconcile": 0}
+
+
+def test_findings_of_other_sources_are_left_alone():
+    fake, recs = Loci(), R.compute(tables())
+    other = {k: recs[0]["metadata"][k] for k in ("artex_task", "kind", "node", "created_epoch")}
+    fake.findings.append({"id": "other-1", "ts": "2026-12-20", "tags": ["artex"], "metadata": other})
+    assert R.write(fake, recs, INV)["planned"] == {"store": 9, "supersede": 0, "close": 0, "skip": 0, "reconcile": 0}
+    assert fake.resolves == []
+
+
+def test_a_reused_node_id_is_a_new_record():
+    fake, tb = Loci(), tables()
+    R.write(fake, R.compute(tb), INV)
+    tb["recall_nodes"][2]["created_epoch"] = 999999             # goal 3 of a rebuilt database
+    fake.reset_calls()
+    assert R.write(fake, R.compute(tb), INV)["planned"] == {"store": 1, "supersede": 0, "close": 0, "skip": 8,
+                                                            "reconcile": 0}
+    assert fake.resolves == []
 
 
 def test_a_superseded_version_that_comes_back_is_stored():
@@ -200,7 +282,7 @@ def test_a_superseded_version_that_comes_back_is_stored():
     tb["recall_nodes"][2]["title"] = "is the lane mapped now"
     R.write(fake, R.compute(tb), INV)
     fake.reset_calls()
-    assert R.write(fake, first, INV)["planned"] == {"store": 0, "supersede": 1, "skip": 8, "reconcile": 0}
+    assert R.write(fake, first, INV)["planned"] == {"store": 0, "supersede": 1, "close": 0, "skip": 8, "reconcile": 0}
     assert fake.resolves == [("fid-010", "superseded", "fid-011")]
 
 
@@ -213,7 +295,7 @@ def test_cut_short_supersede_is_finished():
     R.write(fake, R.compute(tb), INV)
     fake.drop_resolves = False
     fake.reset_calls()
-    assert R.write(fake, R.compute(tb), INV)["planned"] == {"store": 0, "supersede": 0, "skip": 9, "reconcile": 1}
+    assert R.write(fake, R.compute(tb), INV)["planned"] == {"store": 0, "supersede": 0, "close": 0, "skip": 9, "reconcile": 1}
     assert fake.calls == [("export", INV), ("resolve", old, "superseded", "fid-010")]
 
 
@@ -230,6 +312,11 @@ def test_one_rejected_record_does_not_block_the_rest():
     fake.reject = (1,)
     got = R.write(fake, recs, INV)
     assert (got["stored"], got["failed"], got["remaining"]) == (8, 1, 1)
+    # five rejections that are not in a row do not stop the run
+    spread = Loci()
+    spread.reject = tuple(r["metadata"]["node"] for r in recs)[::2]
+    got = R.write(spread, recs, INV)
+    assert (got["stored"], got["failed"]) == (3, 6)             # node 7 is both a fact and the task
     # five rejections in a row stop the run: Loci is down, not the record
     down = Loci()
     down.reject = tuple(r["metadata"]["node"] for r in recs)
@@ -255,8 +342,8 @@ def test_cli_dry_run_stores_nothing(monkeypatch, capsys):
     text = capsys.readouterr().out
     out = json.loads(text)
     assert fake.calls == [("export", INV)]
-    assert out["plan"] == {"store": 9, "supersede": 0, "skip": 0, "reconcile": 0}
-    assert out["computed"] == {"records": 9, "by_kind": {"fact": 3, "finding": 1, "goal": 4, "task": 1},
+    assert out["plan"] == {"store": 9, "supersede": 0, "close": 0, "skip": 0, "reconcile": 0}
+    assert out["computed"] == {"records": 9, "dismissed": 0, "by_kind": {"fact": 3, "finding": 1, "goal": 4, "task": 1},
                                "by_tier": {"cold": 1, "warm": 8}, "weak_proof": 1, "tasks": 2, "redactions": {}}
     assert "ring" not in text                                   # aggregates only, no ARTEX text
     assert _cli(monkeypatch, fake, "--write") == 0
