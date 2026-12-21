@@ -1,0 +1,17 @@
+schema = "artex-distill/splits/v1"
+seed = 20261220
+validation = 0.15
+test = 0.15
+force_test = []          # e.g. ["task:12"]: these groups always land in test
+
+[min_test_rows]          # the gate holds while a row type with emitted rows has fewer test rows
+goal_next_action = 50
+coverage_triage = 5
+"operator_decision.intercept" = 5
+"operator_decision.ledger" = 5
+
+[criteria]               # written to eval/criteria.json for the student promotion decision
+metric = "accuracy"
+mutation_false_skip_rate_max = 0.0
+positive_twin_recall_min = 1.0
+min_margin_over_incumbent = 0.02

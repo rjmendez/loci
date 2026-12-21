@@ -3,3 +3,5 @@
 # no longer matches the pin, and the shadow gate silently refuses to load.
 mcp/models/d10_pair_gate/* -text
 deep_think_loci/grounding/grounding_dataset.jsonl -text
+# The vendored slate gate is pinned by sha256 (mlops/artex_distill/gate.py); keep its bytes exact.
+mlops/artex_distill/gate_vendor/slate_gate.py -text

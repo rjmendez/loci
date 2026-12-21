@@ -1,0 +1,6 @@
+# Slate registry name (file stem without -registry) -> split group of the ARTEX task it fed.
+schema = "artex-distill/slate-task-map/v1"
+
+[registries]
+"T-FW-D" = "task:10"
+"T-FW-E" = "task:12"

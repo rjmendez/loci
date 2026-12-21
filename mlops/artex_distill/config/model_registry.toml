@@ -1,0 +1,18 @@
+# One entry per exact model string that appears in ARTEX llm_usage.model.
+# Give `model = "<exact string>"` or `model_sha256 = "<hex of the exact string>"`.
+# class: local_open_weight (open weights served locally -> rows admissible)
+#        provider          (hosted API model -> excluded, provider_model)
+#        router_mixed      (an alias whose deployments mix the two -> excluded, ambiguous_router_alias)
+# A model string missing here resolves to unknown (unknown_model:unregistered).
+# Register a local deployment only with the route evidence that shows its api_base is local.
+schema = "artex-distill/model-registry/v1"
+
+[[model]]
+model_sha256 = "3ac43d1b03e8e92230f41c5c5412928323e60f29e23544fd13b5538a26b7b6dd"
+class = "router_mixed"
+attested_by = "artex-distill design probe 2026-12-20 (name matched by sha256 only)"
+[model.evidence]
+route_file = "development/openclaw-container/litellm-auto-router.yaml"
+route_sha256 = "d12d3d50f829dd2c2634dd837cb379be1367f7f1d863b7b6fbce1e3352c8a3f9"
+deployment_lines = [49, 56, 66]
+note = "model_name alias with 3 deployments; targets mix open-weight-named and provider-named models; none has a local api_base"
