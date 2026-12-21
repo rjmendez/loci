@@ -70,3 +70,33 @@ evidence = "docker inspect: started 01:08:49.25Z, tag artex-local:batch-20261220
 at = 2026-12-21T16:49:50Z
 image = "sha256:1f7de0bdebfd"
 evidence = "docker inspect at 16:50:28Z: started 16:49:50.84Z on this image"
+
+# The panel also logged a start at 16:58:01.41Z. Its container was replaced at 16:58:26Z and nothing recorded
+# shows its image, so that start stays unknown; no task ran in between.
+[[start]]
+at = 2026-12-21T16:58:30Z
+image = "sha256:65b933161e7a"
+evidence = "docker inspect: started 16:58:29.61Z on this image, listening 16:58:30.59Z"
+
+# What a build is expected to move, written down before its look is filled. `expect` is lower or higher (every
+# measure is better when lower). An entry never makes a verdict: the JSON section `loop` sets it beside one.
+[[change]]
+build = "batch-cdc3a88"
+measure = "facts_unrecorded"
+expect = "lower"
+registered = 2026-12-21T17:19:24Z
+source = "fact provenance fix in batch cdc3a88: a fact is tied to the tool result it was read from"
+
+[[change]]
+build = "batch-cdc3a88"
+measure = "intents_repeat"
+expect = "lower"
+registered = 2026-12-21T17:19:24Z
+source = "same fix: a goal need not be worked again only to get a recorded fact"
+
+[[change]]
+build = "batch-cdc3a88"
+measure = "prove_goal_refused"
+expect = "lower"
+registered = 2026-12-21T17:19:24Z
+source = "same fix: prove_goal refuses an unverified fact"

@@ -3,6 +3,7 @@
 Every measure is a ratio where lower is better, kept per finished task as (bad, of). A group of tasks is
 always pooled (sum of bad / sum of of), never averaged.
 
+  tasks_dead               finished tasks that failed or have no goal at all / finished tasks
   goals_not_met            goals not met / goals
   goals_weak_proof         met goals with no proving fact of outcome verified or negative / met goals
   facts_unrecorded         confirmed facts not tied to a recorded tool output / confirmed facts
@@ -14,6 +15,9 @@ always pooled (sum of bad / sum of of), never averaged.
   tokens_per_proven_goal   input + output tokens from llm_usage / goals met with a strong proof
   guard_denied             tool calls the guard denied / tool results
 
+A task counts for a measure unless both numbers are 0: tokens spent with no goal proven are the worst case,
+not a missing one.
+
 Repeat work. An intent repeats an earlier one when, in the same task, that earlier intent serves a goal in
 common, had finished before this one was created, produced a confirmed fact, and either
   (a) every source file this intent names was named by that earlier intent, or
@@ -23,23 +27,39 @@ doing less work, and many repeats never use such a word. (b) covers intents that
 as work on one binary image. A retry of an intent that produced nothing is not a repeat.
 
 Finished task: a finished status and no activity for ``settle_seconds``. ARTEX can delete a task, so each
-finished one is appended once to ``<data-dir>/scorecard/history.jsonl`` (counts only) and is read from there
-once the database no longer has it.
+finished one is kept in ``<data-dir>/scorecard/history.jsonl`` (counts only; the last line of a task counts,
+and a line is added only when its counts changed) and is read from there once the database no longer has it.
+
+Outage: a task with more than ``outage_llm_failed`` of its LLM calls failed. It is listed, and it counts only
+for tasks_dead and llm_failed.
 
 Build: the panel image running while the task ran. server_logs gives every panel start; the image of a start
 comes from ``docker inspect`` of the running panel, remembered in ``build_starts.jsonl``, or from
 ``scorecard_builds.toml``. Two known images in one run is ``mixed``; a start of unknown image makes the task
 ``unattributed``. Neither is credited to a build.
 
-Comparison: each build against the one before it, on attributed tasks of one kind. Under ``min_tasks`` tasks
-or ``min_samples`` on either side the verdict is ``not_enough_data``. Otherwise a permutation test over whole
-tasks, Holm-corrected across the measures, must reach ``alpha``; the rest is ``no_difference_shown``.
+Comparison: a build against the latest earlier build that has ``tasks_per_build`` tasks of the kind. The kind
+comes from the task text the operator wrote, never from the goals, which the build under test writes. There
+is one look per build and kind: when both sides have ``tasks_per_build`` attributed tasks, the first that
+many of each are tested once and the result is kept in ``verdicts.jsonl``; later tasks never change it.
+tasks_dead and llm_failed are tested in a look of their own across all kinds. Each look may use ``alpha`` /
+``looks``, Holm-corrected across its measures, and a build gets no more than ``looks`` of them, so ``alpha``
+bounds the chance of any false verdict per new build. The test is a permutation over whole tasks. In a
+simulation of equal builds with tasks of very unequal size it gave a false verdict for 3 to 4% of new builds.
+
+A verdict is an association, not a cause: it covers everything that differed between the two groups of tasks:
+the panel image, the worker image, the prompts and models in the ARTEX database, and the work itself.
+
+Loop (JSON ``loop``): per build, the measures its ``[[change]]`` entries in ``scorecard_builds.toml`` expect
+to move, what the looks showed, and what is still over its threshold. An expectation alone proves nothing: with
+no look the answer is ``not_enough_data``, and one registered after the look was filled is not credited.
 
 Loci (``--write``): at most one open finding per measure. The value is pooled over the last ``window_tasks``
 finished tasks. It opens above the threshold, is superseded only when the window holds different tasks and
 the value moved by ``material_change``, and is resolved ``fixed`` once the last ``resolve_after`` windows are
-all at or under the threshold. A measure a person closed (wontfix, intentional) or retracted is never stored
-again. A dry run, the default, writes nothing: no history, no remembered start, no Loci.
+each at or under the threshold or hold no use at all (a tool nobody calls any more). A measure a person closed
+(wontfix, intentional, or superseded by something that is not this command's own replacement) or retracted is
+never stored again. A dry run, the default, writes nothing: no history, no start, no verdict, no Loci.
 """
 from __future__ import annotations
 
@@ -61,13 +81,20 @@ from .extract_artex import fetch, psql_argv
 from .ingest import _int
 from .loci_write import LociClient, LociError, _meta, fold
 
-INVESTIGATION = "artex-results"
+INVESTIGATION = "artex-purple-team-2026-12"
 SOURCE = "artex-scorecard-v1"
 TAG = "scorecard-v1"
-SCHEMA = "artex-scorecard/v1"          # bump when a measure changes meaning: old history rows are then ignored
+SCHEMA = "artex-scorecard/v2"          # bump when a measure changes meaning: old history rows are then ignored
 TABLES = ("scorecard_tasks", "scorecard_nodes", "exploration_edges", "scorecard_tools", "scorecard_starts")
-MEASURES = ("goals_not_met", "goals_weak_proof", "facts_unrecorded", "intents_repeat", "tool_errors",
-            "prove_goal_refused", "planning_wait_refused", "llm_failed", "tokens_per_proven_goal", "guard_denied")
+MEASURES = ("tasks_dead", "goals_not_met", "goals_weak_proof", "facts_unrecorded", "intents_repeat",
+            "tool_errors", "prove_goal_refused", "planning_wait_refused", "llm_failed", "tokens_per_proven_goal",
+            "guard_denied")
+ACROSS = ("tasks_dead", "llm_failed")           # tested over all kinds together, outage tasks included
+COST = "tokens_per_proven_goal"                 # the one measure whose first number can grow without the second
+ALL_KINDS = "all"
+NO_DATA, NO_DIFF = "not_enough_data", "no_difference_shown"
+BETTER, WORSE = "better_with_new_build", "worse_with_new_build"
+VERDICTS = (NO_DATA, NO_DIFF, BETTER, WORSE)
 STRONG = ("verified", "negative")
 REFUSING = {"prove_goal": "prove_goal_refused", "report_planning_wait": "planning_wait_refused"}
 CLOSED = ("wontfix", "intentional")
@@ -116,8 +143,10 @@ def load_config(path: Path) -> dict:
     if not isinstance(c["statuses"], list) or not c["statuses"]:
         raise ArtexDistillError(f"{w}: finished_statuses must be a non-empty list")
     comp, loci = d.get("compare") or {}, d.get("loci") or {}
-    c["min_tasks"] = _num(comp, "min_tasks", f"{w} [compare]", 2, whole=True)
+    c["tasks_per_build"] = _num(comp, "tasks_per_build", f"{w} [compare]", 2, whole=True)
+    c["looks"] = _num(comp, "looks", f"{w} [compare]", 1, whole=True)
     c["alpha"] = _num(comp, "alpha", f"{w} [compare]", 0, 1)
+    c["outage"] = _num(comp, "outage_llm_failed", f"{w} [compare]", 0, 1)
     c["window_tasks"] = _num(loci, "window_tasks", f"{w} [loci]", 1, whole=True)
     c["window_min_tasks"] = _num(loci, "window_min_tasks", f"{w} [loci]", 1, c["window_tasks"], whole=True)
     c["resolve_after"] = _num(loci, "resolve_after", f"{w} [loci]", 1, whole=True)
@@ -154,6 +183,24 @@ def load_builds(path: Path) -> tuple[list[tuple[float, str]], dict[str, str]]:
     return starts, {_image(k, f"{w} [images]"): str(v) for k, v in (d.get("images") or {}).items()}
 
 
+def load_changes(path: Path) -> list[dict]:
+    """The [[change]] table: which measure a build is expected to move, which way, and who said so when."""
+    d, _ = _load(Path(path))
+    images = {str(v): _image(k, "[images]") for k, v in (d.get("images") or {}).items()}
+    out = []
+    for n, c in enumerate(d.get("change") or [], start=1):
+        where, at = f"{Path(path).name} change {n}", c.get("registered")
+        if c.get("build") not in images:
+            raise ArtexDistillError(f"{where}: build must be a name from [images]")
+        if c.get("measure") not in MEASURES or c.get("expect") not in ("lower", "higher"):
+            raise ArtexDistillError(f"{where}: measure must be a scorecard measure and expect lower or higher")
+        if not isinstance(at, datetime) or at.tzinfo is None or not c.get("source"):
+            raise ArtexDistillError(f"{where}: registered (a time with an offset) and source are required")
+        out.append({"build": images[c["build"]], "measure": c["measure"], "expect": c["expect"],
+                    "source": str(c["source"]), "registered": at.timestamp()})
+    return out
+
+
 # ------------------------------------------------------------------ builds
 
 def inspect_panel(runner: Callable, distro: str, container: str, timeout_s: float) -> tuple[float, str] | None:
@@ -165,6 +212,16 @@ def inspect_panel(runner: Callable, distro: str, container: str, timeout_s: floa
             return None
         at, image = r.stdout.decode("utf-8").split()
         return datetime.fromisoformat(at).timestamp(), _image(image, "docker inspect")
+    except (ArtexDistillError, ValueError):
+        return None
+
+
+def inspect_worker(runner: Callable, distro: str, image: str, timeout_s: float) -> str | None:
+    """The image the worker tag points at now, or None. Read-only."""
+    try:
+        r = runner(["wsl", "-d", distro, "-e", "docker", "image", "inspect", "--format", "{{.Id}}", image],
+                   b"", timeout_s)
+        return _image(r.stdout.decode("utf-8").strip(), "docker image inspect") if r.returncode == 0 else None
     except (ArtexDistillError, ValueError):
         return None
 
@@ -231,11 +288,16 @@ def repeats(intents: Sequence[Mapping], goals: set[int], yielded: set[int]) -> s
     return out
 
 
-def task_kind(task: Mapping, goal_texts: Sequence[str]) -> str:
-    """mode, what the most goals name (a binary image, a source file, neither), coverage run or not."""
-    c = Counter("binary" if BINARY.search(t) else "source" if SOURCE_FILE.search(t) else "free" for t in goal_texts)
-    top = c.most_common(2)
-    about = "no-goals" if not top else top[0][0] if len(top) == 1 or top[0][1] > top[1][1] else "varied"
+def task_kind(task: Mapping) -> str:
+    """mode, what the operator's task text names (binary images, source files, neither), coverage run or not.
+
+    Lines are counted, and one stray file name in a long text does not decide it: under a fifth is ``free``.
+    """
+    lines = [ln for ln in str(task.get("goal") or "").splitlines() if ln.strip()]
+    c = Counter("binary" if BINARY.search(ln) else "source" if SOURCE_FILE.search(ln) else "free" for ln in lines)
+    top = max(c["binary"], c["source"])
+    about = "free" if not top or top * 5 < len(lines) else "varied" if c["binary"] == c["source"] else \
+        "binary" if c["binary"] == top else "source"
     mode = str(task.get("task_mode") or "")
     return ":".join([mode if TOOL_NAME.fullmatch(mode) else "other", about,
                      "coverage" if task.get("coverage_enabled") is True else "plain"])
@@ -288,7 +350,8 @@ def compute(tables: Mapping[str, list[Mapping]], cfg: Mapping, starts: Sequence[
             if r["is_error"] and tool in refused:
                 refused[tool][refusal_class(r.get("refusal"))] += r["n"]
         calls = sum(n for _, n in by_tool.values())
-        m = {"goals_not_met": [len(goals) - len(met), len(goals)],
+        m = {"tasks_dead": [int(t["status"] == "failed" or not goals), 1],
+             "goals_not_met": [len(goals) - len(met), len(goals)],
              "goals_weak_proof": [len(met - proven), len(met)],
              "facts_unrecorded": [sum(f.get("provenance") != "recorded_activity" for f in facts), len(facts)],
              "intents_repeat": [len(repeats(intents, {_int(g["id"]) for g in goals}, yielded)), len(intents)],
@@ -300,7 +363,7 @@ def compute(tables: Mapping[str, list[Mapping]], cfg: Mapping, starts: Sequence[
         build_state, image = attribute(t["first_epoch"], end, starts, log_since)
         rows.append({"schema": SCHEMA, "task": _int(t["id"]), "created": _int(t["created_epoch"]),
                      "finished": round(end, 3), "status": t["status"],
-                     "kind": task_kind(t, [g.get("title") or "" for g in goals]),
+                     "kind": task_kind(t),
                      "build_state": build_state, "build": image,
                      "restarts": sum(t["first_epoch"] < s <= end for s, _ in starts), "m": m,
                      "tools": dict(sorted(by_tool.items())),
@@ -310,9 +373,44 @@ def compute(tables: Mapping[str, list[Mapping]], cfg: Mapping, starts: Sequence[
 
 # ------------------------------------------------------------------ files
 
-def _read_jsonl(path: Path) -> tuple[list[dict], int]:
+def _is_pair(p) -> bool:
+    return isinstance(p, list) and len(p) == 2 and all(type(n) is int and n >= 0 for n in p)
+
+
+def _is_number(v) -> bool:
+    return type(v) in (int, float) and math.isfinite(v)
+
+
+def _good_row(h: Mapping) -> bool:
+    m, tools, refused = h.get("m"), h.get("tools"), h.get("refused")
+    return (type(h.get("task")) is int and type(h.get("created")) is int and _is_number(h.get("finished"))
+            and isinstance(h.get("kind"), str) and h.get("build_state") in ("attributed", "mixed", "unattributed")
+            and isinstance(h.get("build"), str) == (h["build_state"] == "attributed")
+            and isinstance(m, dict) and set(m) == set(MEASURES) and all(map(_is_pair, m.values()))
+            and isinstance(tools, dict) and all(map(_is_pair, tools.values()))
+            and isinstance(refused, dict) and set(refused) <= set(REFUSING)
+            and all(isinstance(c, dict) and all(type(n) is int for n in c.values()) for c in refused.values()))
+
+
+def _good_start(s: Mapping) -> bool:
     try:
-        lines = path.read_text(encoding="utf-8").split("\n")
+        return _is_number(s.get("at")) and _image(s.get("image"), "") == s["image"] and (
+            s.get("worker") is None or _image(s["worker"], "") == s["worker"])
+    except ArtexDistillError:
+        return False
+
+
+def _good_verdict(v: Mapping) -> bool:
+    ms = v.get("measures")
+    return (all(isinstance(v.get(k), str) for k in ("old", "new", "kind")) and _is_number(v.get("filled"))
+            and isinstance(ms, dict) and set(ms) <= set(MEASURES)
+            and all(isinstance(r, dict) and r.get("verdict") in VERDICTS for r in ms.values()))
+
+
+def _read_jsonl(path: Path, good: Callable[[Mapping], bool]) -> tuple[list[dict], int]:
+    """(usable lines of this schema, how many lines are damaged). A line of another schema is neither."""
+    try:
+        lines = path.read_text(encoding="utf-8", errors="replace").split("\n")
     except FileNotFoundError:
         return [], 0
     out, bad = [], 0
@@ -320,12 +418,12 @@ def _read_jsonl(path: Path) -> tuple[list[dict], int]:
         if ln.strip():
             try:
                 row = json.loads(ln)
-            except ValueError:
+            except (ValueError, RecursionError):
                 row = None
-            if isinstance(row, dict):
-                out.append(row)
-            else:
+            if not isinstance(row, dict) or "schema" not in row or (row["schema"] == SCHEMA and not good(row)):
                 bad += 1
+            elif row["schema"] == SCHEMA:
+                out.append(row)
     return out, bad
 
 
@@ -343,25 +441,33 @@ def _key(row: Mapping) -> tuple:
 
 
 def merge(rows: Sequence[dict], tasks: Sequence[Mapping], history: Sequence[dict]) -> tuple[list[dict], list[dict]]:
-    """(every finished task in finish order, rows the history lacks).
+    """(every finished task in finish order, rows to append to the history).
 
-    The database wins while it holds the task. The history is used for a task that is gone, archived or
-    deleted (its activity may be purged), and for the build when its start is no longer known.
+    The database wins while it holds the task. The history is used for a task that is gone or whose activity
+    was purged (archived or deleted, or it now seems to end earlier), and for a build whose start left the log.
     """
-    old: dict[tuple, dict] = {}
-    for h in history:
-        if h.get("schema") == SCHEMA:
-            old.setdefault(_key(h), h)
+    old = {_key(h): h for h in history}                         # the last line of a task counts
     live = {(_int(t["id"]), _int(t["created_epoch"])): t for t in tasks}
-    pool = [h for k, h in old.items() if k not in live or live[k].get("removed") is True]
-    held = {_key(h) for h in pool}
-    for r in rows:
-        if _key(r) not in held:
-            h = old.get(_key(r))
+    now = {_key(r): r for r in rows}
+
+    def kept(k: tuple, h: Mapping) -> bool:
+        if k not in live:
+            return True
+        if k not in now:                                        # purged, or running again
+            return live[k].get("removed") is True
+        lost = h["finished"] - now[k]["finished"]
+        return lost > 0 or (lost == 0 and live[k].get("removed") is True)
+    held = {k: h for k, h in old.items() if kept(k, h)}
+    pool, fresh = list(held.values()), []
+    for k, r in now.items():
+        if k not in held:
+            h = old.get(k)
             if h and r["build_state"] == "unattributed" != h["build_state"]:
                 r = dict(r, build_state=h["build_state"], build=h["build"])
             pool.append(r)
-    return sorted(pool, key=lambda r: (r["finished"], r["task"])), [r for r in rows if _key(r) not in old]
+            if r != h:
+                fresh.append(r)
+    return sorted(pool, key=lambda r: (r["finished"], r["task"])), fresh
 
 
 # ------------------------------------------------------------------ aggregates and comparison
@@ -377,6 +483,20 @@ def pooled(pairs: Sequence[Sequence[int]]) -> tuple[int, int, float | None]:
     return bad, of, (round(bad / of, 4) if of else None)
 
 
+def outage(row: Mapping, cfg: Mapping) -> bool:
+    failed, calls = row["m"]["llm_failed"]
+    return failed > cfg["outage"] * calls
+
+
+def usable(rows: Sequence[Mapping], measure: str, cfg: Mapping) -> list[Mapping]:
+    """The tasks a measure is read from: an outage says nothing about the other measures."""
+    return [r for r in rows if measure in ACROSS or not outage(r, cfg)]
+
+
+def _ratio(bad: int, of: int) -> float:
+    return bad / of if of else math.inf if bad else 0.0
+
+
 def aggregate(rows: Sequence[Mapping]) -> dict:
     out = {"tasks": len(rows), "measures": {}}
     for m in MEASURES:
@@ -386,58 +506,139 @@ def aggregate(rows: Sequence[Mapping]) -> dict:
 
 
 def permutation_p(a: Sequence[Sequence[int]], b: Sequence[Sequence[int]]) -> float:
-    """Two-sided p for the difference of pooled ratios when whole tasks swap builds. Exact when small."""
-    everyone, k = [*a, *b], len(a)
-    bad, of = sum(p[0] for p in everyone), sum(p[1] for p in everyone)
+    """Two-sided p for a different pooled ratio when whole tasks swap builds. Exact when small.
 
-    def gap(idx) -> float:
-        x, n = sum(everyone[i][0] for i in idx), sum(everyone[i][1] for i in idx)
-        return abs((bad - x) / (of - n) - x / n)
-    seen = gap(range(k)) * (1 - 1e-9)           # a split equal to the real one must count despite rounding
+    Each task becomes its excess, bad - (overall ratio) * of, so a task with tokens and no proven goal counts in
+    full. The statistic is the summed excess of one side (the other side has the same with the other sign). With
+    the difference of the two ratios instead, builds whose tasks are merely three times larger were called
+    changed 13% of the time, with this one 3%. The price: the more the sizes differ, the less a change shows.
+    """
+    everyone, k = [*a, *b], len(a)
+    overall = sum(p[0] for p in everyone) / sum(p[1] for p in everyone)
+    excess = [p[0] - overall * p[1] for p in everyone]
+    margin = 1e-9 * sum(map(abs, excess))       # a split equal to the real one must count despite rounding
+    seen = abs(sum(excess[:k])) - margin
     if math.comb(len(everyone), k) <= MAX_SPLITS:
-        hits = [gap(c) >= seen for c in itertools.combinations(range(len(everyone)), k)]
+        hits = [abs(sum(c)) >= seen for c in itertools.combinations(excess, k)]
         return sum(hits) / len(hits)
     rng = random.Random(0)
-    return (1 + sum(gap(rng.sample(range(len(everyone)), k)) >= seen for _ in range(MAX_SPLITS))) / (1 + MAX_SPLITS)
+    return (1 + sum(abs(sum(rng.sample(excess, k))) >= seen for _ in range(MAX_SPLITS))) / (1 + MAX_SPLITS)
 
 
-def compare(rows: Sequence[Mapping], cfg: Mapping, order: Sequence[str]) -> list[dict]:
-    """Each build against the previous one, per task kind. ``order``: images by first start."""
+def judge(sides: Sequence[Sequence[Mapping]], kind: str, cfg: Mapping, test: bool) -> dict[str, dict]:
+    """{measure: verdict and counts} for the old and the new tasks. Without ``test``: the counts only."""
+    res, ps = {}, {}
+    for m in ACROSS if kind == ALL_KINDS else [m for m in MEASURES if m not in ACROSS]:
+        a, b = ([p for p in (samples(r, m) for r in s) if p[0] or p[1]] for s in sides)
+        (_, na, va), (_, nb, vb) = pooled(a), pooled(b)
+        res[m] = {"verdict": NO_DATA, "tasks": [len(a), len(b)], "samples": [na, nb]}
+        # a build that proves no goal at all has no sample of the cost, and must still be judged
+        if test and min(len(a), len(b)) > 1 and (max if m == COST else min)(na, nb) >= cfg["measures"][m]["min_samples"]:
+            ps[m] = permutation_p(a, b)
+            res[m].update(old=va, new=vb, p=round(ps[m], 6), verdict=NO_DIFF)
+    for rank, m in enumerate(sorted(ps, key=ps.get)):           # Holm: stop at the first miss
+        if ps[m] > cfg["alpha"] / cfg["looks"] / (len(ps) - rank):
+            break
+        old, new = (_ratio(*pooled([samples(r, m) for r in s])[:2]) for s in sides)
+        res[m]["verdict"] = BETTER if new < old else WORSE
+    return res
+
+
+def compare(rows: Sequence[Mapping], cfg: Mapping, order: Sequence[str],
+            records: Sequence[Mapping] = ()) -> list[dict]:
+    """The looks of every build, oldest build first. ``order``: images by first start; ``records``: looks
+    already taken, which are repeated as they are. state: judged, waiting (too few tasks), no_look_left."""
+    ok, n = [r for r in rows if r["build_state"] == "attributed"], cfg["tasks_per_build"]
+    seen: dict[str, float] = {}
+    for r in ok:
+        seen.setdefault(r["build"], r["finished"])
+    builds = sorted(seen, key=lambda b: (1, order.index(b)) if b in order else (0, seen[b]))
+    done: dict[tuple, Mapping] = {}
+    for v in records:
+        done.setdefault((v["new"], v["kind"]), v)
+    out = [dict(v, state="judged", recorded=True) for v in done.values()]
+    for i, new in enumerate(builds[1:], start=1):
+        filled = []
+        for kind in [ALL_KINDS, *sorted({r["kind"] for r in ok if r["build"] in (builds[i - 1], new)})]:
+            if (new, kind) in done:
+                continue
+            by = {b: [r for r in ok if r["build"] == b and (
+                kind == ALL_KINDS or (r["kind"] == kind and not outage(r, cfg)))] for b in builds[:i + 1]}
+            old = next((b for b in reversed(builds[:i]) if len(by[b]) >= n), builds[i - 1])
+            look = {"schema": SCHEMA, "kind": kind, "old": old, "new": new, "recorded": False}
+            if min(len(by[old]), len(by[new])) >= n:
+                sides = [by[old][:n], by[new][:n]]
+                filled.append((sides[1][-1]["finished"], look, sides))
+            else:
+                sides = [by[old], by[new]]
+                out.append(dict(look, state="waiting", tasks=[[r["task"] for r in s] for s in sides],
+                                measures=judge(sides, kind, cfg, False)))
+        left = cfg["looks"] - 1 - sum(b == new and k != ALL_KINDS for b, k in done)
+        for at, look, sides in sorted(filled, key=lambda f: (f[0], f[1]["kind"])):
+            may = look["kind"] == ALL_KINDS or left > 0
+            left -= look["kind"] != ALL_KINDS
+            out.append(dict(look, state="judged" if may else "no_look_left", filled=at,
+                            alpha=cfg["alpha"] / cfg["looks"], tasks=[[r["task"] for r in s] for s in sides],
+                            measures=judge(sides, look["kind"], cfg, may)))
+    rank = {b: i for i, b in enumerate(builds)}
+    return sorted(out, key=lambda c: (rank.get(c["new"], -1), c["new"], c["kind"] != ALL_KINDS, c["kind"]))
+
+
+def loop(rows: Sequence[Mapping], cfg: Mapping, looks: Sequence[Mapping], changes: Sequence[Mapping],
+         order: Sequence[str]) -> list[dict]:
+    """Per build that replaced another or carries a [[change]]: expected to move, moved, still over."""
     ok = [r for r in rows if r["build_state"] == "attributed"]
-    builds = [b for b in order if any(r["build"] == b for r in ok)]
-    builds = sorted({r["build"] for r in ok} - set(builds)) + builds       # known from the history only: oldest
+    planned = {c["build"] for c in changes}
+    builds = [b for b in dict.fromkeys([*order, *(r["build"] for r in ok), *(c["build"] for c in changes)])
+              if b in planned or (b not in order[:1] and any(r["build"] == b for r in ok))]
     out = []
-    for old, new in zip(builds, builds[1:]):
-        for kind in sorted({r["kind"] for r in ok if r["build"] in (old, new)}):
-            side = [[r for r in ok if (r["build"], r["kind"]) == (b, kind)] for b in (old, new)]
-            res, tested = {}, []
-            for m in MEASURES:
-                a, b = ([p for p in (samples(r, m) for r in s) if p[1]] for s in side)
-                (_, na, va), (_, nb, vb) = pooled(a), pooled(b)
-                res[m] = {"verdict": "not_enough_data", "tasks": [len(a), len(b)], "samples": [na, nb]}
-                if min(len(a), len(b)) >= cfg["min_tasks"] and \
-                        min(na, nb) >= cfg["measures"][m]["min_samples"]:
-                    res[m].update(old=va, new=vb, p=round(permutation_p(a, b), 5), verdict="no_difference_shown")
-                    tested.append(m)
-            for rank, m in enumerate(sorted(tested, key=lambda m: res[m]["p"])):      # Holm: stop at the first miss
-                if res[m]["p"] > cfg["alpha"] / (len(tested) - rank):
-                    break
-                res[m]["verdict"] = "helped" if res[m]["new"] < res[m]["old"] else "hurt"
-            out.append({"kind": kind, "old": old, "new": new, "tasks": [len(s) for s in side], "measures": res})
+    for b in builds:
+        mine = [r for r in ok if r["build"] == b]
+        judged = [k for k in looks if k["new"] == b and k["state"] == "judged"]
+        expected, named = [], set()
+        for c in (c for c in changes if c["build"] == b):
+            m, by_kind = c["measure"], {}
+            named.add(m)
+            want, against = (BETTER, WORSE) if c["expect"] == "lower" else (WORSE, BETTER)
+            for k in (k for k in judged if m in k["measures"]):
+                v = k["measures"][m]["verdict"]
+                by_kind[k["kind"]] = {want: "as_expected", against: "opposite"}.get(v, v) \
+                    if c["registered"] < k["filled"] else "registered_too_late"
+            moved = next((v for v in ("opposite", "as_expected", NO_DIFF, "registered_too_late")
+                          if v in by_kind.values()), NO_DATA)
+            expected.append({"measure": m, "expect": c["expect"], "source": c["source"], "moved": moved,
+                             "by_kind": by_kind, "tasks_finished_before_registration": sum(
+                                 r["finished"] <= c["registered"] for r in mine)})
+        over, unknown = {}, []
+        for m, rule in rules(mine, cfg).items():
+            w = windows(mine, m, cfg, rule)
+            if not w or w[-1]["value"] is None:
+                unknown.append(m)
+            elif w[-1]["value"] > rule["threshold"]:
+                over[m] = {"value": w[-1]["value"], "threshold": rule["threshold"]}
+        out.append({"build": b, "tasks": len(mine), "expected": expected, "still_over": over, NO_DATA: unknown,
+                    "moved_unexpectedly": [
+                        {"measure": m, "kind": k["kind"], "verdict": v["verdict"]} for k in judged
+                        for m, v in k["measures"].items() if m not in named and v["verdict"] in (BETTER, WORSE)]})
     return out
 
 
 # ------------------------------------------------------------------ Loci
 
 def windows(rows: Sequence[Mapping], measure: str, cfg: Mapping, rule: Mapping) -> list[dict]:
-    """The last ``resolve_after`` trailing windows, newest last. value None: not enough data."""
-    have = [r for r in rows if samples(r, measure)[1]]
+    """The last ``resolve_after`` windows of ``window_tasks`` finished tasks, newest last. A task that did not
+    use a tool still counts as a task. value None: not enough data. Tokens with no goal proven count as one."""
+    have = usable(rows, measure, cfg)
     out = []
     for end in range(max(1, len(have) - cfg["resolve_after"] + 1), len(have) + 1):
         w = have[max(0, end - cfg["window_tasks"]):end]
         bad, of, v = pooled([samples(r, measure) for r in w])
-        if len(w) < cfg["window_min_tasks"] or of < rule["min_samples"]:
+        # too few goals proven to average, yet over the threshold even if that many had been proven
+        costly = measure == COST and bad > rule["threshold"] * rule["min_samples"]
+        if len(w) < cfg["window_min_tasks"] or (of < rule["min_samples"] and not costly):
             v = None
+        elif not of:
+            v = float(bad)
         out.append({"value": v, "bad": bad, "of": of, "tasks": [r["task"] for r in w],
                     "builds": dict(sorted(Counter(r["build"] or r["build_state"] for r in w).items()))})
     return out
@@ -458,15 +659,28 @@ def _epoch(ts) -> float | None:
     return (d if d.tzinfo else d.replace(tzinfo=timezone.utc)).timestamp()
 
 
+def _ours(bundle: Mapping) -> list[dict]:
+    """The findings this command stored, oldest first. A hand-written one may carry the tag, or odd fields."""
+    return sorted((f for f in bundle.get("findings") or [] if isinstance(f, dict) and f.get("id")
+                   and f.get("source") == SOURCE and isinstance(f.get("tags"), list) and TAG in f["tags"]
+                   and isinstance(_meta(f).get("measure"), str)), key=lambda f: str(f.get("ts") or ""))
+
+
 def plan(rows: Sequence[Mapping], cfg: Mapping, bundle: Mapping) -> tuple[list[dict], dict[str, str]]:
     """(actions, what happens to each measure that is over its threshold or has an open finding)."""
-    folded = fold(bundle)
+    mine = _ours(bundle)
+    folded, measure_of = fold(dict(bundle, findings=mine)), {str(f["id"]): _meta(f)["measure"] for f in mine}
     ours: dict[str, list[dict]] = {}
-    for f in sorted(bundle.get("findings") or [], key=lambda f: str(f.get("ts") or "")):
-        if TAG in (f.get("tags") or []) and _meta(f).get("measure"):
-            ours.setdefault(_meta(f)["measure"], []).append(f)
+    for f in mine:
+        ours.setdefault(_meta(f)["measure"], []).append(f)
     last_update = {str(u.get("finding_id")): u for u in bundle.get("finding_updates") or []
-                   if u.get("record_type") == "resolution"}
+                   if isinstance(u, dict) and u.get("record_type") == "resolution"}
+
+    def closed(fid: str) -> bool:
+        """By a person: retracted, wontfix, intentional, or superseded by anything but our own replacement."""
+        res = folded.resolution.get(fid)                        # fold() drops retracted findings
+        return res is None or res in CLOSED or (res == "superseded" and measure_of.get(
+            str((last_update.get(fid) or {}).get("note"))) != measure_of[fid])
 
     acts, state, known = [], {}, rules(rows, cfg)
     for m in sorted({*known, *ours}):
@@ -474,13 +688,12 @@ def plan(rows: Sequence[Mapping], cfg: Mapping, bundle: Mapping) -> tuple[list[d
         live = [f for f in found if folded.is_open(f)]
         for f in live[:-1]:                     # a supersede cut short, or two runs at once
             acts.append({"do": "reconcile", "measure": m, "old": f, "new": live[-1]})
-        if m not in known:
+        rule = known.get(m) or (cfg["measures"]["tool_errors_one_tool"] if m.startswith("tool_errors.") else None)
+        if rule is None:
             if live:
                 state[m] = "no_longer_measured"
             continue
-        # fold() drops retracted findings
-        removed = any(f not in folded.findings or folded.resolution[f] in CLOSED for f in found)
-        rule, use = known[m], rows
+        removed, use = any(map(closed, found)), rows
         if found and not live and not removed and folded.resolution[found[-1]] == "fixed":
             u = last_update.get(found[-1]) or {}
             at = _epoch(u.get("ts"))
@@ -496,14 +709,17 @@ def plan(rows: Sequence[Mapping], cfg: Mapping, bundle: Mapping) -> tuple[list[d
                     acts.append({"do": "open", "measure": m, "rule": rule, "now": now, "old": None})
             continue
         was = _meta(folded.findings[live[-1]])
+        before = was["value"] if _is_number(was.get("value")) else math.inf        # odd: never "moved"
+        unused = [not w["bad"] and not w["of"] and len(w["tasks"]) >= cfg["window_tasks"] for w in ws]
         if len(ws) == cfg["resolve_after"] and all(
-                w["value"] is not None and w["value"] <= rule["threshold"] for w in ws):
+                u or (w["value"] is not None and w["value"] <= rule["threshold"]) for u, w in zip(unused, ws)):
             state[m] = "resolve"
-            acts.append({"do": "resolve", "measure": m, "rule": rule, "now": now, "old": live[-1]})
+            acts.append({"do": "resolve", "measure": m, "rule": rule, "now": now, "old": live[-1],
+                         "unused": unused[-1]})
         elif removed:
             state[m] = "closed_by_a_person"
         elif over and now["tasks"] != was.get("tasks") and \
-                abs(now["value"] - was["value"]) >= cfg["material_change"] * was["value"]:
+                before < math.inf and abs(now["value"] - before) >= cfg["material_change"] * before:
             state[m] = "supersede"
             acts.append({"do": "supersede", "measure": m, "rule": rule, "now": now, "old": live[-1]})
         else:
@@ -524,8 +740,8 @@ def store_args(a: Mapping, inv: str, names: Mapping[str, str]) -> dict:
             "evidence_provenance_tier": "model_asserted",
             "metadata": {"kind": "scorecard", "schema": SCHEMA, "measure": a["measure"],
                          "threshold": rule["threshold"], **now}}
-    if a["old"]:
-        args["derived_from"] = [a["old"]]
+    if a["old"]:            # not derived_from: retracting the old one would then taint the new one
+        args["metadata"]["replaces"] = a["old"]
     return args
 
 
@@ -537,8 +753,10 @@ def write(client: LociClient, acts: Sequence[Mapping], cfg: Mapping, inv: str, n
             if a["do"] == "reconcile":
                 client.resolve(inv, a["old"], "superseded", a["new"])
             elif a["do"] == "resolve":
-                client.resolve(inv, a["old"], "fixed", f"{NOTE}{a['now']['value']}, at or under "
-                               f"{a['rule']['threshold']} for the last {cfg['resolve_after']} finished tasks")
+                why = f"no use in the last {len(a['now']['tasks'])} finished tasks" if a["unused"] else \
+                    f"{a['now']['value']}, at or under {a['rule']['threshold']} for the last " \
+                    f"{cfg['resolve_after']} finished tasks"
+                client.resolve(inv, a["old"], "fixed", NOTE + why)
             else:
                 fid = client.store(**store_args(a, inv, names))
                 if a["old"]:
@@ -563,11 +781,17 @@ def add_parser(sub) -> None:
     p.add_argument("--distro", default="Debian")
     p.add_argument("--container", default="artex-postgres-1")
     p.add_argument("--panel-container", default="artex-artex-1", help="its image and start time are read each run")
+    p.add_argument("--worker-image", default="artex-worker:local", help="its image id is reported and remembered")
     p.add_argument("--timeout", type=float, default=120.0, help="seconds per extract query")
 
 
+def _order(starts: Sequence[tuple[float, str | None]]) -> list[str]:
+    """Images by first start."""
+    return list(dict.fromkeys(i for _, i in starts if i))
+
+
 def report(pool: Sequence[Mapping], cfg: Mapping, starts: Sequence[tuple[float, str | None]],
-           names: Mapping[str, str]) -> dict:
+           names: Mapping[str, str], looks: Sequence[Mapping], changes: Sequence[Mapping]) -> dict:
     """The aggregates that go to stdout: counts, rates, task ids, tool names and build names."""
     def name(b):
         return names.get(b, b)
@@ -589,41 +813,62 @@ def report(pool: Sequence[Mapping], cfg: Mapping, starts: Sequence[tuple[float, 
     kinds: dict[str, list] = {}
     for r in pool:
         kinds.setdefault(r["kind"], []).append(r["task"])
-    order = list(dict.fromkeys(i for _, i in starts if i))
+    order = _order(starts)
     return {"all": aggregate(pool), "kinds": dict(sorted(kinds.items())),
             "by_build": {b: dict(aggregate(rs), task_ids=[r["task"] for r in rs]) for b, rs in sorted(groups.items())},
             "tool_errors": {t: {"bad": b, "of": n, "value": v} for t, (b, n, v) in per_tool.items()},
             "refused": {tool: dict(sorted(c.items())) for tool, c in refused.items()}, "latest": latest,
-            "compare": {"min_tasks": cfg["min_tasks"], "alpha": cfg["alpha"],
-                        "results": [dict(c, old=name(c["old"]), new=name(c["new"]))
-                                    for c in compare(pool, cfg, order)]}}
+            "outage_tasks": [r["task"] for r in pool if outage(r, cfg)],
+            "loop": [dict(b, build=name(b["build"])) for b in loop(pool, cfg, looks, changes, order)],
+            "compare": {"tasks_per_build": cfg["tasks_per_build"], "alpha": cfg["alpha"], "looks": cfg["looks"],
+                        "means": "an association with everything that differed between the two groups of tasks",
+                        "results": [dict(c, old=name(c["old"]), new=name(c["new"])) for c in looks]}}
 
 
 def run(a: argparse.Namespace, runner: Callable, make_client: Callable[[], LociClient]) -> int:
     cfg = load_config(a.config)
     labels, names = load_builds(a.builds)
+    changes = load_changes(a.builds)
     psql = psql_argv(a.distro, a.container)
     tables = {t: fetch(runner, psql, a.timeout, t)[0] for t in TABLES}
-    folder = Path(a.data_dir) / "scorecard"
-    seen, bad_starts = _read_jsonl(folder / "build_starts.jsonl")
-    seen = [(float(s["at"]), _image(s["image"], "build_starts.jsonl")) for s in seen]
+    folder, bad = Path(a.data_dir) / "scorecard", {}
+    seen, bad["build_starts.jsonl"] = _read_jsonl(folder / "build_starts.jsonl", _good_start)
+    history, bad["history.jsonl"] = _read_jsonl(folder / "history.jsonl", _good_row)
+    records, bad["verdicts.jsonl"] = _read_jsonl(folder / "verdicts.jsonl", _good_verdict)
+    warnings = [f"{n} damaged line(s) skipped in {name}" for name, n in bad.items() if n]
     panel = inspect_panel(runner, a.distro, a.panel_container, a.timeout)
+    worker = inspect_worker(runner, a.distro, a.worker_image, a.timeout)
+    if panel is None:
+        warnings.append(f"panel container {a.panel_container} cannot be read: tasks of a new build get no build")
+    if worker is None:
+        warnings.append(f"worker image {a.worker_image} cannot be read")
     starts = timeline([s["at"] for s in tables["scorecard_starts"] if s["kind"] == "start"],
-                      [*labels, *seen, *([panel] if panel else [])])
+                      [*labels, *((s["at"], s["image"]) for s in seen), *([panel] if panel else [])])
     since = next((s["at"] for s in tables["scorecard_starts"] if s["kind"] == "since"), None)
     rows, states = compute(tables, cfg, starts, since)
-    history, bad_rows = _read_jsonl(folder / "history.jsonl")
     pool, fresh = merge(rows, tables["scorecard_tasks"], history)
+    looks = compare(pool, cfg, _order(starts), records)
+    new_looks = [{k: v for k, v in c.items() if k not in ("state", "recorded")}
+                 for c in looks if c["state"] == "judged" and not c["recorded"]]
+    here = {"schema": SCHEMA, "at": round(panel[0], 3), "image": panel[1], "worker": worker} if panel else None
+    workers: dict[str, set] = {}
+    for s in [*seen, *([here] if here else [])]:
+        workers.setdefault(names.get(s["image"], s["image"]), set()).add(s.get("worker") or "unknown")
     out = {"schema": SCHEMA, "mode": "write" if a.write else "dry_run", "investigation": a.investigation,
-           "tasks": dict(sorted(states.items())),
+           "tasks": dict(sorted(states.items())), "warnings": warnings,
            "builds": {"starts": len(starts), "starts_without_image": sum(i is None for _, i in starts),
-                      "panel_now": names.get(panel[1], panel[1]) if panel else None},
-           **report(pool, cfg, starts, names),
-           "history": {"rows": len(history), "append": len(fresh), "bad_lines": bad_rows + bad_starts}}
+                      "panel_now": names.get(panel[1], panel[1]) if panel else None, "worker_now": worker,
+                      "workers_seen": {b: sorted(w) for b, w in sorted(workers.items())}},
+           **report(pool, cfg, starts, names, looks, changes),
+           "history": {"rows": len(history), "append": len(fresh)},
+           "verdicts": {"rows": len(records), "append": len(new_looks)}}
+    for w in warnings:
+        sys.stderr.write(f"artex_distill: warning: {w}\n")
     if a.write:
-        if panel and not any(abs(at - panel[0]) < 1 and image == panel[1] for at, image in seen):
-            _append_jsonl(folder / "build_starts.jsonl", [{"at": round(panel[0], 3), "image": panel[1]}])
+        if here and here not in seen:
+            _append_jsonl(folder / "build_starts.jsonl", [here])
         _append_jsonl(folder / "history.jsonl", fresh)
+        _append_jsonl(folder / "verdicts.jsonl", new_looks)
     client, failed = make_client(), 0
     try:
         acts, state = plan(pool, cfg, client.export(a.investigation))

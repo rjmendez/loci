@@ -1,9 +1,10 @@
 -- extract: scorecard_tasks
 -- One row per task for scorecard.py: when it ran and its call totals. Token totals come from llm_usage only:
 -- activity.input_tokens is a running total within a session, so summing it overstates the cost.
+-- k.goal, the text the operator wrote, is read only to classify the task; it is never printed or kept.
 -- llm_usage.task_id and intercept_pending.task_id are text, tasks.id is bigint.
 SELECT row_to_json(t)::text FROM (
-  SELECT k.id, k.exploration_id, k.status, k.task_mode, k.coverage_enabled,
+  SELECT k.id, k.exploration_id, k.status, k.task_mode, k.coverage_enabled, k.goal,
          k.archived_at IS NOT NULL OR k.deleted_at IS NOT NULL AS removed,
          extract(epoch FROM k.created_at)::bigint AS created_epoch,
          extract(epoch FROM k.completed_at)::float8 AS completed_epoch,
