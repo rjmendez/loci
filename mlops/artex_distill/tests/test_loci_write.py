@@ -24,7 +24,6 @@ import pytest
 from mlops.artex_distill import cli
 from mlops.artex_distill import fixtures as F
 from mlops.artex_distill import loci_write as W
-from mlops.artex_distill.config import CONFIG_DIR
 from mlops.artex_distill.export import tree_digest
 
 from . import _ingest_fx as X
@@ -304,6 +303,14 @@ def _snapshot(root):
     return {p.relative_to(root).as_posix(): p.read_bytes() for p in sorted(root.rglob("*")) if p.is_file()}
 
 
+def _goal_map(tmp_path):
+    """Fixture goal map (T-FW-E is not part of these runs), so no test reads the shipped config/goal_map.toml."""
+    gm = tmp_path / "fixture_goal_map.toml"
+    gm.write_text('schema = "artex-distill/goal-map/v1"\n[[goal]]\nregistry = "T-FW-E"\nnode = 1201\n'
+                  'gid = "G1"\nwhy = "fixture"\n', encoding="utf-8")
+    return gm
+
+
 def _run(monkeypatch, sc, fake, data, m, *mode):
     run = F.RecordingRun(sc.tables)
     monkeypatch.setattr(cli, "subprocess_runner", run)
@@ -314,9 +321,10 @@ def _run(monkeypatch, sc, fake, data, m, *mode):
 
 def test_dry_run_writes_nothing(tmp_path, monkeypatch, capsys):
     sc, data, m = _data_dir(tmp_path)
+    gm = _goal_map(tmp_path)
     fake = X.FakeLoci()
     before = _snapshot(tmp_path)
-    rc, run = _run(monkeypatch, sc, fake, data, m)
+    rc, run = _run(monkeypatch, sc, fake, data, m, "--goal-map", str(gm))
     out, err = capsys.readouterr()
     assert (rc, err) == (0, "")
     assert _snapshot(tmp_path) == before
@@ -329,7 +337,7 @@ def test_dry_run_writes_nothing(tmp_path, monkeypatch, capsys):
     assert o == {
         "schema": "artex-ingest-run/v1", "mode": "dry_run", "investigation": INV,
         "map_sha256": hashlib.sha256(m.read_bytes()).hexdigest(), "extract_sha256": ex_sha,
-        "goal_map_sha256": hashlib.sha256((CONFIG_DIR / "goal_map.toml").read_bytes()).hexdigest(),
+        "goal_map_sha256": hashlib.sha256(gm.read_bytes()).hexdigest(),
         "extract_rows": {"tasks": 2, "ingest_nodes": 10, "activity_links": 3},
         "plan": {"store": 3, "skip_noop": 0, "supersede": 0, "reconcile": 0},
         "registries": {"T-FW-D": {
@@ -342,7 +350,7 @@ def test_dry_run_writes_nothing(tmp_path, monkeypatch, capsys):
                        "tree_digest": tree_digest(data / "inputs" / "trees" / "15"), "source_commit": X.COMMIT}}}}
 
     # twin: --write on the same inputs stores and appends the ledger
-    rc, _ = _run(monkeypatch, sc, fake, data, m, "--write")
+    rc, _ = _run(monkeypatch, sc, fake, data, m, "--goal-map", str(gm), "--write")
     o = json.loads(capsys.readouterr().out)
     assert (rc, o["mode"], o["write"]) == (0, "write", {"store": 3, "skip_noop": 0, "supersede": 0, "reconciled": 0})
     assert len(fake.stores) == 3

@@ -401,10 +401,12 @@ class SlateResult:
 
 
 def _image_check(row: Mapping, facts: list[int], ev: Evidence) -> tuple[bool, list[int]]:
-    """(reproduced, divergent fact ids). The hypothesis is the first two hex tokens of the registry
-    acceptance (else question): an address and its value, compared lowercase as whole tokens."""
+    """(reproduced, divergent fact ids). The hypothesis is the first two DISTINCT hex tokens of the registry
+    acceptance (else question): an address and its value, compared lowercase as whole tokens. A text that
+    names one distinct token (even twice, e.g. a default that is also the address) has no address/value
+    pair to reproduce: recall-only."""
     hyp = str(row.get("acceptance") or row.get("question") or "").lower()
-    toks = HEX.findall(hyp)
+    toks = list(dict.fromkeys(HEX.findall(hyp)))
     if len(toks) < 2:
         return False, []
     addr, val = toks[0], toks[1]
