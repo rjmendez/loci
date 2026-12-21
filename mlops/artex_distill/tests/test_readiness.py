@@ -13,6 +13,8 @@ Proving mutations (each run on its own, each turned the named test red, each rev
       parentheses with a question dropped; tail after the question mark not read.
   test_a_narrow_goal_is_ready (round 2)
       an evidence clause after the question read as a request; a file name ends the object of an open verb.
+  test_each_reason_is_reported_alone (round 5)
+      the nouns of the negative clause counted as asked-for evidence.
   test_each_reason_is_reported_alone (round 4)
       "list the" always an evidence clause; evidence only checked when a Negative: label leaves nothing before
       it; apostrophes read as quotes.
@@ -59,6 +61,10 @@ def codes(q=Q, p=P, a=A, staged=None):
     (Q + " List the line.", P, A),
     (Q, P, "Quote the line. Negative: the value is UNKNOWN."),                 # a literal value under test
     (Q, P, "Quote the line. Negative: it reads 'unknown'."),
+    (Q, P, "Quote the assignment. Negative: no assignment exists."),            # twin of "No assignment exists."
+    (Q, P, "Quote the assignment, or no assignment exists."),
+    (Q, P, "If none exists, say so; otherwise quote the assignment."),          # the negative clause ends at ";"
+    (Q, P, "The assignment line; none if absent."),                              # a place in its own clause
 ])
 def test_a_narrow_goal_is_ready(q, p, a):
     assert R.assess(q, p, a) == []
@@ -84,6 +90,8 @@ def test_a_narrow_goal_is_ready(q, p, a):
     ({"q": Q + " (List all callers.)"}, "several_questions", 'a request after the question: "List"'),
     ({"q": "(Quote the assignment line of PAD_LEN, or say it is not defined.) ", "a": ""}, "no_question", "the goal asks nothing but its acceptance"),
     ({"a": "Negative: PAD_LEN is not defined."}, "acceptance_no_evidence",
+     "it names no output that answers the question (quote, cite, show ...)"),
+    ({"a": "No assignment exists."}, "acceptance_no_evidence",              # an evidence noun inside the negative
      "it names no output that answers the question (quote, cite, show ...)"),
     ({"a": "No setter exists."}, "acceptance_no_evidence",
      "it names no output that answers the question (quote, cite, show ...)"),

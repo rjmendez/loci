@@ -79,7 +79,8 @@ _INCONCLUSIVE = re.compile(r"\b(?:unverified|not (?:reached|verified|checked)|in
                            r"cannot be (?:determined|answered))\b", re.I)
 # what an acceptance asks to see when the answer is there
 _EVIDENCE = re.compile(r"\b(?:quote|cite|show|produce|trace|match|list|give|report|name|state|print|copy|paste|"
-                       r"identify|return|point|record|extract|dump|compare)\w*\b|\bbytes?\b|\bvalues?\b", re.I)
+                       r"identify|return|point|record|extract|dump|compare)\w*\b", re.I)
+_EVIDENCE_NOUN = re.compile(r"\b(?:bytes?|values?)\b", re.I)
 # a quote opens and closes outside a word: the apostrophes of "isn't ... don't" quote nothing
 _QUOTED = re.compile(r"(?<!\w)'[^']*'(?!\w)|\"[^\"]*\"|`[^`]*`")
 # a request after the question mark, or in a parenthesis, that is no evidence clause ("List the line." is one)
@@ -161,6 +162,18 @@ def _inconclusive(text: str) -> bool:
     return any(not m.group(0).isupper() for m in _INCONCLUSIVE.finditer(_QUOTED.sub(" ", text)))
 
 
+def _asks_evidence(text: str) -> bool:
+    """A clause of it asks for output: an evidence verb, or a place or symbol in a clause that states no negative
+    outcome. The nouns of "No assignment exists." name what is absent, not what to show."""
+    for clause in re.split(r"[.;,]", text):
+        if _EVIDENCE.search(clause):
+            return True
+        if not _NEGATIVE.search(clause) and (_PLACE_WORD.search(clause) or _EVIDENCE_NOUN.search(clause)
+                                             or has_symbol(clause)):
+            return True
+    return False
+
+
 def _negative(acceptance: str) -> str:
     """'' when the acceptance names a clear negative result, else why not."""
     if _inconclusive(acceptance):
@@ -212,8 +225,7 @@ def assess(question: str, place: str, acceptance: str, staged: Collection[str] |
         if _restates(asked, acceptance):
             out["acceptance_restates_question"] = "it names no output, place or value the question does not"
         label = _NEGATIVE_LABEL.search(acceptance)
-        positive = acceptance[:label.start()] if label else acceptance
-        if not (_EVIDENCE.search(positive) or _PLACE_WORD.search(positive) or has_symbol(positive)):
+        if not _asks_evidence(acceptance[:label.start()] if label else acceptance):
             out["acceptance_no_evidence"] = "it names no output that answers the question (quote, cite, show ...)"
         why = _negative(acceptance)
         if why:

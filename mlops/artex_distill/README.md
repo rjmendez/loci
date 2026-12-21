@@ -128,8 +128,9 @@ the bytes it hashed:
 python -m mlops.artex_distill stage-check --staged STAGE_DIR --manifest MANIFEST.jsonl --snapshot NEW_DIR
 ```
 
-Each listed file is copied to `NEW_DIR` from the same reads that are hashed, written in full (a failed or short
-write refuses the snapshot, `snapshot_write_failed`). `NEW_DIR` must not exist; it is made read-only when accepted
+Each listed file is copied to `NEW_DIR` from the same reads that are hashed, written in full: a short write is
+completed with further writes, and only a write that fails or makes no progress refuses the snapshot
+(`snapshot_write_failed`). `NEW_DIR` must not exist; it is made read-only when accepted
 and removed when refused or on any error. A file system that keeps it writable (a Windows drive seen from WSL ignores
 modes), or a part of it that cannot be read, refuses it: `snapshot_not_read_only`.
 

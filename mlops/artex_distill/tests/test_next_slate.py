@@ -151,6 +151,8 @@ Proving mutations (each run on its own, each turned the test above it red, each 
       authored slates.
   test_linking_applies_the_staging_manifest_in_the_graph
       read_graph links without the staging manifest.
+  test_a_negative_only_acceptance_is_in_no_slate
+      the nouns of the negative clause counted as asked-for evidence.
   test_only_what_is_rendered_is_judged_ready
       judged on the goal's own place and uncut text; no too_long; no no_question; Path: without a symbol judged
       as no file; an empty rendered Path: allowed.
@@ -911,6 +913,18 @@ def with_rewrites(ax, pol, *rws, staged=None):
     graph = S.read_graph(ax.tables(), pol, {}, rws)
     items, pairs = S.decide(graph, pol, staged or {})
     return ({it.goal.id: it for it in items}, *S.render(items, pairs, graph, pol, staged or {}))
+
+
+@pytest.mark.parametrize("acceptance, ready", [
+    ("No assignment exists.", False),
+    ("Quote the assignment. Negative: no assignment exists.", True),
+])
+def test_a_negative_only_acceptance_is_in_no_slate(tmp_path, acceptance, ready):
+    title = "Who sets the lamp? Path: road.c:lamp. Acceptance: " + acceptance
+    _, files, agg = with_rewrites(Artex().goal(11, 1, title), policy(tmp_path))
+    lines = goal_lines(files) if "slate_repo.txt" in files else []
+    assert (len(lines), agg["slate"]["ready"], agg["not_ready_by_reason"]) == (
+        (1, 1, {}) if ready else (0, 0, {"acceptance_no_evidence": 1}))
 
 
 def test_a_goal_that_is_not_ready_is_a_rewrite_request_and_in_no_slate(tmp_path):
