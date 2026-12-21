@@ -14,9 +14,11 @@ no span_shas and no pre_close_eligible. Zero LLM.
   * task        -> observed. Run statistics, once the task has been quiet for an hour.
 
 Idempotence needs no ledger. A record's slot is (task, kind, node, creation time) and its key hashes its
-content. A key Loci already holds is skipped, including when a person retracted or closed that finding:
-the pipeline never re-adds what someone removed. A changed record supersedes the older one, and a
-supersede cut short by a crash shows up as two open findings in one slot and is finished on the next run.
+content. A key Loci already holds is skipped, including when a person retracted or closed that finding: the
+same content is never re-added. Content that changed after that is a new record and is stored. A changed
+record supersedes the older one, and a supersede cut short by a crash shows up as two open findings in one
+slot and is finished on the next run. A fact or finding dismissed in ARTEX is closed in Loci (resolution
+superseded, note ``artex-dismissed``) and stored again only if ARTEX reinstates it.
 
 ARTEX text is model output quoting target data. It is stored as data, with credentials redacted.
 """
@@ -36,7 +38,10 @@ INVESTIGATION = "artex-results"
 SOURCE = "artex-recall-v1"
 TAG = "recall-v1"
 KEY_SCHEMA = "artex-recall/v1"
-TABLES = ("recall_tasks", "recall_nodes", "exploration_edges")
+# Tasks last: a task created between two extracts is then an extra task, not a node without one.
+TABLES = ("recall_nodes", "exploration_edges", "recall_tasks")
+DISMISSED_NOTE = "artex-dismissed"
+REVERTED_NOTE = "artex-reverted"
 STRONG = ("verified", "negative")
 TEXT_CHARS = 1800
 MAX_CONSECUTIVE_FAILURES = 5
@@ -48,8 +53,16 @@ REDACTIONS = (
     ("api_key", re.compile(r"\b(?:AKIA[0-9A-Z]{16}|gh[pousr]_\w{20,}|github_pat_\w{20,}|sk-[\w-]{16,})")),
     ("password_hash", re.compile(r"\$(?:1|5|6|y|2[aby])\$[./\w$]{10,}")),
     ("url_credentials", re.compile(r"(?<=://)[^\s/:@]+:[^\s/@]+(?=@)")),
-    ("credential", re.compile(r"(?i)(?<![a-z])(?:password|passwd|secret|api_?key|psk)[\"']?\s*[:=]\s*"
-                              r"(?:\"[^\"\n]{6,}\"|'[^'\n]{6,}'|[^\s\"',;(){}\[\]]{8,})")),
+    ("basic_auth", re.compile(r"(?i)\bbasic (?=[a-z+/]*[\d=])[a-z0-9+/]{12,}={0,2}(?![\w-])")),
+    ("api_key", re.compile(r"\b(?:xox[abeprs]-[\w-]{10,}|AIza[\w-]{30,})")),
+    # NAME = value, where NAME ends in a password or secret word: PGPASSWORD, client_secret, psk
+    ("credential", re.compile(r"(?i)(?<![\w-])[\w-]*(?:password|passwd|passphrase|secret|psk)[\"']?\s*(?:=|:(?!:))\s*"
+                              r"(?:\"[^\"\n]{4,}\"|'[^'\n]{4,}'|(?!none\b|null\b|true\b|false\b|str\b|\[REDACTED)"
+                              r"[^\s\"',;]{6,})")),
+    ("credential", re.compile(r"(?i)\b(?:password|passphrase) is [\"']?(?=\S*\d)[^\s\"',;]{6,}")),
+    # NAME = value, where NAME ends in key or token: only a long opaque value holding a digit
+    ("credential", re.compile(r"(?i)(?<![\w-])[\w-]*(?:key|token)[\"']?\s*(?:=|:(?!:))\s*[\"']?"
+                              r"(?=[\w+/.~-]*\d)(?!0x)[\w+/.~-]{16,}=*[\"']?")),
 )
 
 
@@ -116,17 +129,24 @@ def compute(tables: Mapping[str, list[Mapping]]) -> list[dict]:
         elif e["rel"] == "yields" and (sk, dk) == ("intent", "fact"):
             intent_of[d] = s
 
+    dismissed = {i for i, n in nodes.items() if n["kind"] in ("fact", "finding") and n["state"] == "dismissed"}
+
     out, stats = [], {}
     for i, n in sorted(nodes.items(), key=lambda kv: (_int(tasks[_int(kv[1]["exploration_id"])]["id"]), kv[0])):
         x = _int(n["exploration_id"])
         task, kind = tasks[x], n["kind"]
         st = stats.setdefault(x, Counter())
         head = f"[ARTEX t{task['id']} {kind} {i}"
+        if i in dismissed:
+            st[f"{kind}s_dismissed"] += 1
+            out.append({"dismissed": True, "metadata": {"artex_task": _int(task["id"]), "kind": kind, "node": i,
+                                                        "created_epoch": n["created_epoch"]}})
+            continue
         if kind == "intent":
             st[f"intents_{n['state']}"] += 1
         elif kind == "goal":
             if n["state"] == "met":
-                facts = [nodes[f] for f in sorted(set(proofs.get(i, [])))]
+                facts = [nodes[f] for f in sorted(set(proofs.get(i, [])) - dismissed)]
                 weak = not any(f.get("outcome") in STRONG for f in facts)
                 st["goals_met"] += 1
                 st["goals_weak_proof"] += weak
@@ -175,25 +195,33 @@ def compute(tables: Mapping[str, list[Mapping]]) -> list[dict]:
 
 def summary(records: list[dict]) -> dict:
     """Aggregates only: no ARTEX text."""
+    gone = sum(r.get("dismissed") is True for r in records)
+    records = [r for r in records if not r.get("dismissed")]
     red: Counter = Counter()
     for r in records:
         red.update(r["redactions"])
     kinds = Counter(r["metadata"]["kind"] for r in records)
-    return {"records": len(records), "by_kind": dict(sorted(kinds.items())),
+    return {"records": len(records), "dismissed": gone, "by_kind": dict(sorted(kinds.items())),
             "by_tier": dict(sorted(Counter(r["tier"] for r in records).items())),
             "weak_proof": sum(r["metadata"].get("weak_proof") is True for r in records),
             "tasks": len({r["metadata"]["artex_task"] for r in records}), "redactions": dict(sorted(red.items()))}
 
 
+def _replaced(bundle: Mapping) -> set[str]:
+    """Superseded findings this pipeline itself replaced or closed: the last resolution's note names a
+    recall finding of the same slot, or is DISMISSED_NOTE or REVERTED_NOTE. One superseded by a person is not in here."""
+    slots = {str(f.get("id")): slot(_meta(f)) for f in bundle.get("findings") or [] if TAG in (f.get("tags") or [])}
+    last = {str(u.get("finding_id")): u for u in bundle.get("finding_updates") or []
+            if isinstance(u, dict) and u.get("record_type") == "resolution"}
+    return {fid for fid, u in last.items() if fid in slots and str(u.get("resolution")).lower() == "superseded"
+            and (u.get("note") in (DISMISSED_NOTE, REVERTED_NOTE) or slots.get(str(u.get("note"))) == slots[fid])}
+
+
 def plan(records: list[dict], bundle: Mapping) -> tuple[list[tuple[str, dict, list[str]]], list[tuple[str, str]]]:
-    """([(store | supersede | skip, record, old ids)], [(old, new) supersedes a crash left unfinished])."""
-    folded = fold(bundle)
-    settled_keys = set()                    # keys Loci holds, except ones a newer version replaced
-    for f in bundle.get("findings") or []:
-        m = _meta(f)
-        if TAG in (f.get("tags") or []) and m.get("ingest_key") and \
-                folded.resolution.get(str(f.get("id"))) != "superseded":
-            settled_keys.add(m["ingest_key"])
+    """([(store | supersede | skip | close, record, old ids)], [(old, new) supersedes a crash left unfinished])."""
+    folded, replaced = fold(bundle), _replaced(bundle)
+    held = {_meta(f).get("ingest_key") for f in bundle.get("findings") or []
+            if TAG in (f.get("tags") or []) and str(f.get("id")) not in replaced}
     live: dict[tuple, list[dict]] = {}
     for f in sorted(folded.live(), key=lambda f: str(f.get("ts") or "")):
         if TAG in (f.get("tags") or []):
@@ -202,35 +230,41 @@ def plan(records: list[dict], bundle: Mapping) -> tuple[list[tuple[str, dict, li
     acts = []
     for r in records:
         m = r["metadata"]
-        old = live.get(slot(m), [])
-        if m["ingest_key"] in settled_keys:
-            acts.append(("skip", r, []))
-        elif old:
-            acts.append(("supersede", r, [str(old[-1]["id"])]))
+        old = [str(f["id"]) for f in live.get(slot(m), [])[-1:]]
+        if r.get("dismissed"):
+            acts.append(("close" if old else "skip", r, old))
+        elif m["ingest_key"] in held:
+            # held by a finding a person closed, while another version is live: ARTEX went back to what the
+            # person removed, so the live version is no longer what ARTEX says
+            stale = old and _meta(folded.findings[old[0]]).get("ingest_key") != m["ingest_key"]
+            acts.append(("close", r, old) if stale else ("skip", r, []))
         else:
-            acts.append(("store", r, []))
+            acts.append(("supersede" if old else "store", r, old))
     return acts, unfinished
 
 
 def plan_counts(acts: list, unfinished: list) -> dict:
     c = Counter(a[0] for a in acts)
-    return {"store": c["store"], "supersede": c["supersede"], "skip": c["skip"], "reconcile": len(unfinished)}
+    return {"store": c["store"], "supersede": c["supersede"], "close": c["close"], "skip": c["skip"],
+            "reconcile": len(unfinished)}
 
 
 def write(client: LociClient, records: list[dict], inv: str = INVESTIGATION, limit: int = 500) -> dict:
     """Finish cut-short supersedes, then store at most ``limit`` records. One rejected record does not
     block the rest; five failures in a row stop the run. ``failed`` > 0 must fail the run at the caller."""
     acts, unfinished = plan(records, client.export(inv))
-    done = Counter(plan_counts(acts, unfinished))
     for old, new in unfinished:
         client.resolve(inv, old, "superseded", new)
-    todo = [a for a in acts if a[0] != "skip"]
+    for kind, r, old in acts:
+        if kind == "close":
+            client.resolve(inv, old[0], "superseded", DISMISSED_NOTE if r.get("dismissed") else REVERTED_NOTE)
+    todo = [a for a in acts if a[0] in ("store", "supersede")]
     stored = failed = streak = 0
     for _, r, old in todo[:limit]:
         args = {"investigation_id": inv, "finding_type": r["finding_type"], "text": r["text"], "source": SOURCE,
                 "confidence": r["confidence"], "tier": r["tier"], "tags": ",".join(r["tags"]), "code_refs": [],
-                "metadata": r["metadata"], "evidence_provenance_tier":
-                    "deterministic_derived" if r["metadata"]["kind"] == "task" else "model_asserted"}
+                # the server refuses a stronger tier without a cited finding or receipt, and there is none here
+                "metadata": r["metadata"], "evidence_provenance_tier": "model_asserted"}
         if old:
             args["derived_from"] = old
         try:
@@ -242,4 +276,4 @@ def write(client: LociClient, records: list[dict], inv: str = INVESTIGATION, lim
             failed, streak = failed + 1, streak + 1
             if streak == MAX_CONSECUTIVE_FAILURES:
                 break
-    return {"planned": dict(done), "stored": stored, "failed": failed, "remaining": len(todo) - stored}
+    return {"planned": plan_counts(acts, unfinished), "stored": stored, "failed": failed, "remaining": len(todo) - stored}
