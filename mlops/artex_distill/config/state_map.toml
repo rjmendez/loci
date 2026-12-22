@@ -1,4 +1,5 @@
-# Goal node states. A state in neither list is non-terminal: the goal has no outcome label yet.
+# Goal node states. A state in neither list gives the goal no outcome label: it is not finished, or it ended
+# "inconclusive", which is neither met nor not met.
 schema = "artex-distill/state-map/v1"
 met = ["met"]
 not_met = ["unmet", "failed", "abandoned", "infeasible", "refuted"]

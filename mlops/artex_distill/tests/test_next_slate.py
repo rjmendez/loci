@@ -117,6 +117,49 @@ Proving mutations (each run on its own, each turned the test above it red, each 
       source symbol check; authored acceptance wins.
   test_an_intent_that_numbers_its_goals_serves_all_of_them
       goal numbers with labels not read.
+  test_a_goal_that_is_not_ready_is_a_rewrite_request_and_in_no_slate
+      not-ready goal rendered into the slate; worker scratch paths kept as candidate files; unrecorded facts
+      read for candidate files; staging manifest ignored for candidate files.
+  test_rewrites_replace_the_original_for_good
+      rewrites ignored; one proven rewrite answers the original; asked rewrites proposed again.
+  test_a_rewrite_that_is_not_ready_is_returned
+      redacted or marker-carrying text accepted.
+  test_a_goal_and_its_rewrites_are_different_questions
+      parent and siblings paired; one rewrite asked twice not the same question.
+  test_an_inconclusive_goal_is_held_until_a_change_lifts_its_reason
+      ending ignored; change lanes ignored; change time ignored; change class ignored; only the newest attempt
+      looked at.
+  test_a_blocker_may_not_take_the_name_of_an_ending
+      name clash accepted.
+  test_plain_lookups_are_marked_and_still_proposed
+      plain-lookup mark dropped.
+  test_cli_reads_rewrites_and_the_staging_manifest
+      --stage-manifest not read; <data-dir>/inputs/staging not read.
+  test_rewrites_lift_the_repeat_cap_but_not_a_blocker
+      a merged rewrite takes the id of the goal it merged into; returned rewrites lose their original; the
+      returned template names the merged goal; with two merged originals, each template names the merged goal.
+  test_a_proof_elsewhere_never_closes_a_rewrite
+      an unlinked match found by relation() only; "check" not counted.
+  test_a_proof_where_the_rewrite_asks_closes_it
+      any goal with the same question counts as asked; links blind to lanes.
+  test_a_claim_marker_in_the_prose_links_nothing / test_an_authored_anchor_elsewhere_keeps_the_goal_unlinked
+      authored anchor not given to Links.
+  test_a_literal_cut_mark_is_no_cut
+      a text ending in " [cut]" counted as cut.
+  test_all_three_consumers_resolve_the_authored_anchor_alike
+      authored anchor not given to Links; ambiguous authored lines read as none; recall and scorecard read no
+      authored slates.
+  test_linking_applies_the_staging_manifest_in_the_graph
+      read_graph links without the staging manifest.
+  test_a_negative_only_acceptance_is_in_no_slate
+      the nouns of the negative clause counted as asked-for evidence.
+  test_only_what_is_rendered_is_judged_ready
+      judged on the goal's own place and uncut text; no too_long; no no_question; Path: without a symbol judged
+      as no file; an empty rendered Path: allowed.
+  test_the_self_check_refuses_a_malformed_goal
+      malformed goals accepted.
+  test_stdout_names_only_the_known_redactions
+      any [REDACTED:name] counted under its own name.
 """
 import json
 import shutil
@@ -128,6 +171,7 @@ import pytest
 from mlops.artex_distill import cli, next_slate as S
 from mlops.artex_distill.errors import ArtexDistillError
 from mlops.artex_distill.extract_artex import RunResult
+from mlops.artex_distill.rewrites import Rewrite
 
 from .test_recall import _node, _task
 
@@ -195,6 +239,9 @@ class Artex:
         return {"recall_tasks": list(self.tasks.values()), "recall_nodes": self.nodes, "exploration_edges": self.edges}
 
 
+READY = "Who sets the lamp? Path: road.c:lamp. Acceptance: Quote the line that sets it. Negative: no line sets it."
+
+
 def policy(tmp_path, extra=""):
     p = tmp_path / "next_slate.toml"
     p.write_text(CONFIG + extra, encoding="utf-8")
@@ -221,7 +268,12 @@ def rendered(ax, pol, sources=()):
 
 
 def goal_lines(files, name="slate_repo.txt"):
-    return [ln for ln in files[name].decode("utf-8").splitlines() if ln.startswith("G")]
+    """The goal lines of a slate, or of a not_ready file (N1, N2 ...)."""
+    return [ln for ln in files[name].decode("utf-8").splitlines() if ln[:1] in "GN" and ln[1:2].isdigit()]
+
+
+def broad(files, lane="repo"):
+    return files[f"not_ready_{lane}.txt"].decode("utf-8")
 
 
 def rows(files, name):
@@ -315,7 +367,7 @@ def test_a_later_proven_goal_with_the_same_sentence_is_checked_first(tmp_path, a
     assert (got[10].disposition, got[10].checks, pairs) == ("check", [(20, why)], [(10, 20, why)])
     files, agg = rendered(ax, policy(tmp_path))
     assert [g["artex_goal"] for g in rows(files, "goals.jsonl")] == [11]                 # not in the slate
-    assert "launches" not in files["slate_repo.txt"].decode("utf-8")
+    assert "launches" not in broad(files) and "slate_repo.txt" not in files
     assert (agg["dispositions"]["check"], agg["dispositions"]["run"]) == (1, 1)
     got, _ = decided(ax, policy(tmp_path, pair(10, 20, True)))
     assert (got[10].disposition, got[10].by) == ("answered", 20)
@@ -381,9 +433,9 @@ def test_uncertain_pairs_are_listed_and_kept(tmp_path, a, b, task_b, why):
     ax, pol = Artex().goal(10, 1, a).proven(20, task_b, b), policy(tmp_path)
     got, pairs = decided(ax, pol)
     assert (got[10].disposition, pairs) == ("run", [(10, 20, why)])
-    text = rendered(ax, pol)[0]["slate_repo.txt"].decode("utf-8")
+    text = broad(rendered(ax, pol)[0])
     assert [ln for ln in text.splitlines() if "CHECK FIRST" in ln] == [
-        f"# G1 CHECK FIRST: goal 20 (task {task_b}, proven) may be the same question: {why}"]
+        f"# N1 CHECK FIRST: goal 20 (task {task_b}, proven) may be the same question: {why}"]
 
 
 @pytest.mark.parametrize("a, b", [
@@ -402,11 +454,11 @@ def test_a_listed_pair_says_when_the_other_goal_waits_for_a_label(tmp_path):
           .goal(11, 1, "Is it off?").goal(21, 2, "Is it off? Path: a.c:b"))
 
     def marks(extra=""):
-        text = rendered(ax, policy(tmp_path, extra))[0]["slate_repo.txt"].decode("utf-8")
+        text = broad(rendered(ax, policy(tmp_path, extra))[0])
         return [ln.split(" may ")[0] for ln in text.splitlines() if "CHECK FIRST" in ln]
-    tail = ["# G2 CHECK FIRST: goal 21 (task 2, not proven)", "# G3 CHECK FIRST: goal 11 (task 1, not proven)"]
-    assert marks() == ["# G1 CHECK FIRST: goal 20 (task 2, see label.jsonl)", *tail]
-    assert marks(verdict(20, "answered")) == ["# G1 CHECK FIRST: goal 20 (task 2, proven)", *tail]
+    tail = ["# N2 CHECK FIRST: goal 21 (task 2, not proven)", "# N3 CHECK FIRST: goal 11 (task 1, not proven)"]
+    assert marks() == ["# N1 CHECK FIRST: goal 20 (task 2, see label.jsonl)", *tail]
+    assert marks(verdict(20, "answered")) == ["# N1 CHECK FIRST: goal 20 (task 2, proven)", *tail]
 
 
 def test_pairs_of_a_labelled_goal_are_listed(tmp_path):
@@ -617,10 +669,11 @@ def test_dismissed_facts_are_gone(tmp_path):
                 n["state"] = state
         got, _ = decided(ax, policy(tmp_path))
         files = rendered(ax, policy(tmp_path))[0]
-        known = [k["finding_id"] for k in rows(files, "known_repo.jsonl")] if "known_repo.jsonl" in files else None
+        known = {r["original"]: [k["finding_id"] for k in r["known_facts"]] for r in rows(files, "rewrite.jsonl")}
         return {i: (it.disposition, it.cls) for i, it in got.items()}, known
-    assert build("confirmed") == ({11: ("held", "target_unreachable")}, None)
-    assert build("dismissed") == ({10: ("run", "no_proving_fact"), 11: ("run", "unknown")}, ["artex-t1-fact-52"])
+    assert build("confirmed") == ({11: ("held", "target_unreachable")}, {})
+    assert build("dismissed") == ({10: ("run", "no_proving_fact"), 11: ("run", "unknown")},
+                                  {10: [], 11: ["artex-t1-fact-52"]})
 
 
 # ------------------------------------------------------------------ why it failed, and may it run again
@@ -731,7 +784,7 @@ def test_shipped_config_loads():
 def test_slate_line_format_and_claim_key(tmp_path):
     # question and claim key as in SLATE_TEMPLATE_v1's rendered T-FW-D G1
     ax = Artex().goal(10, 1, "G7: What establishes the PL TX ring record layout and the per-word byte stride? "
-                             "Path: core/ring.h:rec. Acceptance: quote Source: and stride (core/ring.h:1-2).")
+                             "Path: core/ring.h:rec. Acceptance: quote Source: and stride (core/ring.h:1-2). Negative: no stride.")
     files, agg = rendered(ax, policy(tmp_path))
     text = files["slate_repo.txt"].decode("utf-8")
     assert text.startswith("TITLE: Repo goals\n[targetless] audit of the fixture\nSUBSYSTEM: repo\n"
@@ -739,7 +792,7 @@ def test_slate_line_format_and_claim_key(tmp_path):
     assert text.split("\n\n")[0].endswith("\n# Anchors below are not checked against the pinned tree.")
     assert goal_lines(files) == [
         "G1 | [ck:2f342816] What establishes the PL TX ring record layout and the per-word byte stride? | "
-        "Path: core/ring.h:rec | Acceptance: quote Source: and stride (core/ring.h:1-2)."]
+        "Path: core/ring.h:rec | Acceptance: quote Source: and stride (core/ring.h:1-2). Negative: no stride."]
     assert "NEEDS" not in text
     assert (agg["slate"]["ready"], agg["slate"]["needs_anchor"]) == (1, 0)
     assert agg["anchors"] == "not checked against the pinned tree"
@@ -748,13 +801,13 @@ def test_slate_line_format_and_claim_key(tmp_path):
 def test_missing_anchor_is_marked_not_invented(tmp_path):
     slate = tmp_path / "old-rendered.txt"
     slate.write_text("TITLE: x\n"
-                     "G1 | [ck:00000000] Is the gap 76500 long? | Path: flow/img.py:GAP | Acceptance: Quote GAP.\n"
+                     "G1 | [ck:00000000] Is the gap 76500 long? | Path: flow/img.py:GAP | Acceptance: Quote the GAP line. Negative: GAP differs.\n"
                      "V2 | [ck:00000001] What does a.tar hold? | Path: a.tar:list | Acceptance: Tools only. Quote 'tar -tvf' (a.tar:image).\n"
                      "G3 | [ck:00000002] Is bit 1 set? | Path: a.c:one | Acceptance: Quote it.\n"
                      "G4 | [ck:00000003] Is bit 1 set? | Path: b.c:two | Acceptance: Quote it.\n"
                      "G5 | [ck:00000004] Is the pad 0xFF? | Path: flow/img.py:PAD | Acceptance: Quote PAD.\n"
                      "G6 | [ck:00000005] Who pets the dog? Name every pet. | Path: dog.c:pet | Acceptance: Quote 'it'.\n"
-                     "G7 | [ck:00000006] Who mows? | Path: lawn.c:mow | Acceptance: Quote mow and mower.\n", encoding="utf-8")
+                     "G7 | [ck:00000006] Who mows? | Path: lawn.c:mow | Acceptance: Quote mow and mower. Negative: neither is defined.\n", encoding="utf-8")
     ax = (Artex().goal(10, 1, "Is the gap 76500 long?")
           .goal(11, 1, "What does a.tar hold? Quote 'tar -tvf'.")
           .goal(12, 1, "Is bit 1 set?")
@@ -763,7 +816,7 @@ def test_missing_anchor_is_marked_not_invented(tmp_path):
     ax.goal(21, 2, "What does a.tar hold? Only count the links.")
     ax.goal(22, 2, "Who pets the dog?").goal(23, 2, "Who mows? Quote mow and").goal(24, 2, "Who mows? mow and mow")
     web, stray = tmp_path / "web-rendered.txt", tmp_path / "stray-rendered.txt"
-    web.write_text("G1 | Which unit is used? | Path: hub/frames.py:UNIT | Acceptance: Quote it.\n", encoding="utf-8")
+    web.write_text("G1 | Which unit is used? | Path: hub/frames.py:UNIT | Acceptance: Quote the line of UNIT. Negative: UNIT is not defined.\n", encoding="utf-8")
     stray.write_text("G1 | Who paints? | Path: other.c:paint | Acceptance: Quote it.\n", encoding="utf-8")
     ax.goal(40, 4, "Which unit is used?")
     files, agg = rendered(ax, policy(tmp_path), [slate, web])
@@ -772,37 +825,42 @@ def test_missing_anchor_is_marked_not_invented(tmp_path):
                                       "Which unit is used?", "What does a.tar hold? Only count the links.",
                                       "Who pets the dog?", "Who mows?", "Who mows? mow and mow")}
     assert ["Read the commit once." in files[f"slate_{n}.txt"].decode("utf-8") for n in ("repo", "web")] == [True, False]
-    # the web lane has an authored line for this question; goal 13 of the repo lane must not take it (G4 below)
+    assert goal_lines(files) == [
+        f"G1 | [ck:{ck['Is the gap 76500 long?']}] Is the gap 76500 long? | Path: flow/img.py:GAP | "
+        "Acceptance: Quote the GAP line. Negative: GAP differs.",
+        f"G2 | [ck:{ck['Who mows?']}] Who mows? | Path: lawn.c:mow | "
+        "Acceptance: Quote mow and mower. Negative: neither is defined."]
+    # the web lane has an authored line for this question; goal 13 of the repo lane must not take it (N3 below)
     assert goal_lines(files, "slate_web.txt") == [
-        f"G1 | [ck:{ck['Which unit is used?']}] Which unit is used? | Path: hub/frames.py:UNIT | Acceptance: Quote it."]
-    assert [ln for ln in files["slate_repo.txt"].decode("utf-8").split("\n\n", 1)[1].splitlines()
-            if "CHECK FIRST" not in ln] == [
-        f"G1 | [ck:{ck['Is the gap 76500 long?']}] Is the gap 76500 long? | Path: flow/img.py:GAP | Acceptance: Quote GAP.",
-        f"G2 | [ck:{ck['What does a.tar hold?']}] What does a.tar hold? | Path: a.tar:list | "
+        f"G1 | [ck:{ck['Which unit is used?']}] Which unit is used? | Path: hub/frames.py:UNIT | "
+        "Acceptance: Quote the line of UNIT. Negative: UNIT is not defined."]
+    assert [ln for ln in broad(files).splitlines()[1:] if "CHECK FIRST" not in ln and "NOT READY" not in ln] == [
+        f"N1 | [ck:{ck['What does a.tar hold?']}] What does a.tar hold? | Path: a.tar:list | "
         "Acceptance: Tools only. Quote 'tar -tvf' (a.tar:image).",
-        "# G3 NEEDS ANCHOR AND ACCEPTANCE before submitting",         # two authored lines disagree
-        f"G3 | [ck:{ck['Is bit 1 set?']}] Is bit 1 set? | Path:  | Acceptance: ",
-        "# G4 NEEDS ANCHOR before submitting (the goal names only hub/frames.py)",
-        f"G4 | [ck:{ck['Which unit is used?']}] Which unit is used? | Path:  | Acceptance: quote the units.",
-        "# G5 NEEDS ANCHOR before submitting (the goal names only other/img.py)",      # the authored file differs
-        f"G5 | [ck:{ck['Is the pad 0xFF?']}] Is the pad 0xFF? | Path:  | Acceptance: quote it.",
-        "# G6 NEEDS ANCHOR AND ACCEPTANCE before submitting",         # asks something the authored line does not
-        f"G6 | [ck:{ck['What does a.tar hold? Only count the links.']}] What does a.tar hold? Only count the links. | "
+        "# N2 NEEDS ANCHOR AND ACCEPTANCE before submitting",         # two authored lines disagree
+        f"N2 | [ck:{ck['Is bit 1 set?']}] Is bit 1 set? | Path:  | Acceptance: ",
+        "# N3 NEEDS ANCHOR before submitting (the goal names only hub/frames.py)",
+        f"N3 | [ck:{ck['Which unit is used?']}] Which unit is used? | Path:  | Acceptance: quote the units.",
+        "# N4 NEEDS ANCHOR before submitting (the goal names only other/img.py)",      # the authored file differs
+        f"N4 | [ck:{ck['Is the pad 0xFF?']}] Is the pad 0xFF? | Path:  | Acceptance: quote it.",
+        "# N5 NEEDS ANCHOR AND ACCEPTANCE before submitting",         # asks something the authored line does not
+        f"N5 | [ck:{ck['What does a.tar hold? Only count the links.']}] What does a.tar hold? Only count the links. | "
         "Path:  | Acceptance: ",
-        "# G7 NEEDS ANCHOR AND ACCEPTANCE before submitting",         # the authored line asks for more
-        f"G7 | [ck:{ck['Who pets the dog?']}] Who pets the dog? | Path:  | Acceptance: ",
-        f"G8 | [ck:{ck['Who mows?']}] Who mows? | Path: lawn.c:mow | Acceptance: Quote mow and mower.",
-        "# G9 NEEDS ANCHOR AND ACCEPTANCE before submitting",         # half a word is not the same words
-        f"G9 | [ck:{ck['Who mows? mow and mow']}] Who mows? mow and mow | Path:  | Acceptance: "]
-    assert [r["anchor_from"] for r in rows(files, "goals.jsonl") if r["slate"] == "slate_repo.txt"] == [
-        "source_slate", "source_slate", "", "", "", "", "", "source_slate", ""]
-    assert {k: agg["slate"][k] for k in ("ready", "needs_anchor", "needs_acceptance")} == {
-        "ready": 4, "needs_anchor": 6, "needs_acceptance": 4}
-    # the gate leaves an unanchored goal live and never matches it
+        "# N6 NEEDS ANCHOR AND ACCEPTANCE before submitting",         # the authored line asks for more
+        f"N6 | [ck:{ck['Who pets the dog?']}] Who pets the dog? | Path:  | Acceptance: ",
+        "# N7 NEEDS ANCHOR AND ACCEPTANCE before submitting",         # half a word is not the same words
+        f"N7 | [ck:{ck['Who mows? mow and mow']}] Who mows? mow and mow | Path:  | Acceptance: "]
+    assert [(r["gid"], r["anchor_from"]) for r in rows(files, "goals.jsonl") if r["slate"].endswith("_repo.txt")] == [
+        ("G1", "source_slate"), ("N1", "source_slate"), ("N2", ""), ("N3", ""), ("N4", ""), ("N5", ""), ("N6", ""),
+        ("G2", "source_slate"), ("N7", "")]
+    assert {k: agg["slate"][k] for k in ("ready", "needs_rewrite", "needs_anchor", "needs_acceptance")} == {
+        "ready": 3, "needs_rewrite": 7, "needs_anchor": 6, "needs_acceptance": 4}
+    # the gate takes no goal from a not_ready file, and the ready ones are well formed
     p = tmp_path / "out.txt"
+    p.write_bytes(files["not_ready_repo.txt"])
+    assert S.load_gate().parse_slate(p) == []
     p.write_bytes(files["slate_repo.txt"])
-    assert [g["malformed"] for g in S.load_gate().parse_slate(p)] == [
-        False, False, True, True, True, True, True, False, True]
+    assert [g["malformed"] for g in S.load_gate().parse_slate(p)] == [False, False]
 
 
 def test_a_goals_own_words_win_over_the_authored_line(tmp_path):
@@ -813,14 +871,14 @@ def test_a_goals_own_words_win_over_the_authored_line(tmp_path):
           .goal(11, 1, "Is it off? Path: a.c:other. Acceptance: its own.").goal(12, 1, "Is it off? Path: a.c.")
           .goal(13, 1, "Is it off? Path: a.c:other."))
     files, _ = rendered(ax, policy(tmp_path), [slate])
-    assert [ln.split("? | ")[1] for ln in goal_lines(files)] == [
+    assert [ln.split("? | ")[1] for ln in goal_lines(files, "not_ready_repo.txt")] == [
         "Path: a.c:on | Acceptance: its own.", "Path: a.c:other | Acceptance: its own.",
         "Path: a.c:off | Acceptance: Authored.", "Path: a.c:other | Acceptance: "]
     assert [r["anchor_from"] for r in rows(files, "goals.jsonl")] == ["goal", "goal", "source_slate", "goal"]
 
 
 def test_render_runs_the_self_check(tmp_path):
-    ax, pol = Artex().goal(10, 1, "Is it on?"), policy(tmp_path)
+    ax, pol = Artex().goal(10, 1, READY), policy(tmp_path)
     assert len(goal_lines(rendered(ax, pol)[0])) == 1
     pol.lanes["repo"]["target"] = "G9 | a header line the gate would read as a goal"
     with pytest.raises(ArtexDistillError, match=r"does not read back through slate_gate \(2 of 1 goals\)"):
@@ -835,18 +893,363 @@ def test_self_check_refuses_a_line_the_gate_reads_differently():
 
 
 def test_unknown_task_gets_its_own_lane_and_no_target(tmp_path):
-    files, _ = rendered(Artex().goal(10, 77, "Who owns this?"), policy(tmp_path))
+    files, _ = rendered(Artex().goal(10, 77, READY), policy(tmp_path))
     assert files["slate_task-77.txt"].decode("utf-8").splitlines()[1] == \
         "# NEEDS TARGET LINE: state the target and the pinned commit"
+
+
+# ------------------------------------------------------------------ not ready, rewritten, inconclusive
+
+BROAD = "Analyze the lamp, and who feeds it?"
+
+
+def rewrite(original, question, path="road.c:lamp", acceptance="Quote the line. Negative: no line sets it.",
+            duplicate=False):
+    return Rewrite(original, question, path, acceptance, duplicate)
+
+
+def with_rewrites(ax, pol, *rws, staged=None):
+    """(items by goal, files, aggregates)"""
+    graph = S.read_graph(ax.tables(), pol, {}, rws)
+    items, pairs = S.decide(graph, pol, staged or {})
+    return ({it.goal.id: it for it in items}, *S.render(items, pairs, graph, pol, staged or {}))
+
+
+@pytest.mark.parametrize("acceptance, ready", [
+    ("No assignment exists.", False),
+    ("Quote the assignment. Negative: no assignment exists.", True),
+])
+def test_a_negative_only_acceptance_is_in_no_slate(tmp_path, acceptance, ready):
+    title = "Who sets the lamp? Path: road.c:lamp. Acceptance: " + acceptance
+    _, files, agg = with_rewrites(Artex().goal(11, 1, title), policy(tmp_path))
+    lines = goal_lines(files) if "slate_repo.txt" in files else []
+    assert (len(lines), agg["slate"]["ready"], agg["not_ready_by_reason"]) == (
+        (1, 1, {}) if ready else (0, 0, {"acceptance_no_evidence": 1}))
+
+
+def test_a_goal_that_is_not_ready_is_a_rewrite_request_and_in_no_slate(tmp_path):
+    ax = (Artex().goal(10, 1, BROAD).fact(50, 10, "incomplete", "read /workspace/main/fixture-fw/src/road.c and side.c",
+                                          detail="src/road.c:4, /workspace/i7/dump.py; also src/side.c")
+          .fact(51, 10, "verified", "guess in other.c", recorded=False).goal(11, 1, READY))
+    _, files, agg = with_rewrites(ax, policy(tmp_path))
+    assert [ln.split("] ")[1].split(" |")[0] for ln in goal_lines(files)] == ["Who sets the lamp?"]
+    assert "N1 | [ck:" + S.claim_key(BROAD) + "] " + BROAD in broad(files)
+    row, = rows(files, "rewrite.jsonl")
+    known = row.pop("known_facts")
+    assert [k["finding_id"] for k in known] == ["artex-t1-fact-50"]
+    assert row == {
+        "original": 10, "artex_task": 1, "lane": "repo", "gid": "N1", "claim_key": S.claim_key(BROAD),
+        "attempts": [10], "reason_unproven": "evidence_refused", "question": BROAD, "place": "", "acceptance": "",
+        "not_ready": [{"code": "no_staged_file", "why": "Path names no single file"},
+                      {"code": "several_questions", "why": 'a second request: "and who"'},
+                      {"code": "no_acceptance", "why": "none"},
+                      {"code": "open_ended_verb", "why": '"analyze" of something with no name or address'}],
+        "candidate_files": [{"file": "src/road.c", "facts": [50]}, {"file": "src/side.c", "facts": [50]}],
+        "returned": [], "write": {
+            "to": "<data-dir>/inputs/rewrites/<name>.jsonl, one line per narrow goal",
+            "line": {"original": 10, "question": "", "path": "", "acceptance": ""},
+            "rules": row["write"]["rules"]}}
+    assert (agg["slate"]["ready"], agg["slate"]["needs_rewrite"]) == (1, 1)
+    assert agg["not_ready_by_reason"] == {"no_acceptance": 1, "no_staged_file": 1, "open_ended_verb": 1,
+                                          "several_questions": 1}
+    # a staging manifest limits both the goals and the candidate files
+    _, files, _ = with_rewrites(ax, policy(tmp_path), staged={"repo": frozenset(["src/side.c"])})
+    assert [(r["original"], [c["file"] for c in r["candidate_files"]], r["not_ready"][0]["code"])
+            for r in rows(files, "rewrite.jsonl")] == [(10, ["src/side.c"], "no_staged_file"),
+                                                       (11, [], "file_not_staged")]
+
+
+def test_rewrites_replace_the_original_for_good(tmp_path):
+    ax, pol = Artex().goal(10, 1, BROAD), policy(tmp_path)
+    parts = rewrite(10, "Who sets the lamp?"), rewrite(10, "Who feeds the lamp?", path="power.c:feed")
+    got, files, agg = with_rewrites(ax, pol, *parts)
+    assert (got[10].disposition, [p.state for p in got[10].parts]) == ("split", ["new", "new"])
+    assert [ln.split("] ")[1] for ln in goal_lines(files)] == [
+        "Who sets the lamp? | Path: road.c:lamp | Acceptance: Quote the line. Negative: no line sets it.",
+        "Who feeds the lamp? | Path: power.c:feed | Acceptance: Quote the line. Negative: no line sets it."]
+    assert "# G2 is a rewrite of goal 10" in files["slate_repo.txt"].decode("utf-8")
+    assert [(g["artex_goal"], g["rewrite_of"], g["ready"], g["anchor_from"]) for g in rows(files, "goals.jsonl")] == [
+        (10, 10, True, "rewrite")] * 2
+    assert "not_ready_repo.txt" not in files and rows(files, "rewrite.jsonl") == []
+    assert agg["rewrites"] == {"read": 2, "new": 2, "check": 0, "returned": 0, "asked": 0, "answered": 0, "waiting": 0}
+
+    # asked in ARTEX: one proven, one open. The broad goal stays away; the open one is a candidate of its own.
+    ax.proven(20, 2, f"G1: [ck:{parts[0].claim_key}] Who sets the lamp?").goal(21, 2, "G2: Who feeds the lamp?")
+    got, files, _ = with_rewrites(ax, pol, *parts)
+    assert {i: it.disposition for i, it in got.items()} == {10: "split", 21: "run"}
+    assert [(p.state, p.by) for p in got[10].parts] == [("answered", 20), ("asked", 21)]
+    assert [ln.split("] ")[1].split(" | Acc")[0] for ln in goal_lines(files)] == [
+        "Who feeds the lamp? | Path: power.c:feed"]
+    assert [g["rewrite_of"] for g in rows(files, "goals.jsonl")] == [10]          # read back from the rewrite
+
+    # all proven: the original is answered
+    ax.proven(30, 3, "Who feeds the lamp?")
+    got, files, _ = with_rewrites(ax, pol, *parts)
+    assert (got[10].disposition, got[10].by, "slate_repo.txt" in files) == ("answered", 30, False)
+    assert got[21].disposition == "answered"
+
+
+def test_a_rewrite_that_is_not_ready_is_returned(tmp_path):
+    ax, pol = Artex().goal(10, 1, BROAD), policy(tmp_path)
+    bad = [rewrite(10, "Who sets the lamp?", path=""), rewrite(10, "Who feeds it?", duplicate=True),
+           rewrite(10, "Who dims it?", acceptance="Quote the line. Negative: none. sk-" + "a" * 40)]
+    got, files, agg = with_rewrites(ax, pol, *bad)
+    assert got[10].disposition == "split" and "slate_repo.txt" not in files
+    row, = rows(files, "rewrite.jsonl")
+    assert (row["original"], row["not_ready"]) == (10, [])
+    assert [(r["question"], [x["code"] for x in r["not_ready"]]) for r in row["returned"]] == [
+        ("Who sets the lamp?", ["no_staged_file"]), ("Who feeds it?", ["duplicate_question"]),
+        ("Who dims it?", ["not_plain_text"])]
+    assert (agg["rewrites"]["returned"], agg["rewrites"]["new"]) == (3, 0)
+    good = with_rewrites(ax, pol, rewrite(10, "Who sets the lamp?"))[1]
+    assert len(goal_lines(good)) == 1 and rows(good, "rewrite.jsonl") == []
+
+
+def test_a_goal_and_its_rewrites_are_different_questions(tmp_path):
+    pol = policy(tmp_path)
+    ax = (Artex().goal(10, 1, "Who first writes reg_a or reg_b?").goal(20, 2, "Who writes reg_a, reg_b?")
+          .goal(21, 3, "Who reads reg_a, reg_b?"))
+    assert [(p[0], p[1]) for p in decided(ax, pol)[1]] == [(10, 20), (10, 21), (20, 21)]
+    parts = rewrite(10, "Who writes reg_a, reg_b?"), rewrite(10, "Who reads reg_a, reg_b?")
+    graph = S.read_graph(ax.tables(), pol, {}, parts)
+    assert S.decide(graph, pol)[1] == []
+    # one rewrite asked twice is one question, whatever ARTEX made of its words
+    ax.goal(30, 3, f"[ck:{parts[0].claim_key}] shorter now")
+    graph = S.read_graph(ax.tables(), pol, {}, parts)
+    assert S.relation(graph.goals[20], graph.goals[30], pol) == ("same", "rewrite")
+
+
+def test_rewrites_lift_the_repeat_cap_but_not_a_blocker(tmp_path):
+    ax = Artex().goal(10, 1, BROAD).goal(20, 2, BROAD)
+    assert decided(ax, policy(tmp_path))[0][20].disposition == "held"
+    part = rewrite(10, "Who sets the lamp?")                                 # written for the first attempt
+    assert with_rewrites(ax, policy(tmp_path), part)[0][20].disposition == "split"
+    _, files, _ = with_rewrites(ax, policy(tmp_path), part)
+    # goal 20 stands for both attempts; the rewrite still came from goal 10
+    assert "# G1 is a rewrite of goal 10" in files["slate_repo.txt"].decode("utf-8").splitlines()
+    assert [(g["artex_goal"], g["rewrite_of"]) for g in rows(files, "goals.jsonl")] == [(20, 10)]
+    returned = rows(with_rewrites(ax, policy(tmp_path), rewrite(10, "Who sets the lamp?", path=""))[1],
+                    "rewrite.jsonl")
+    assert [(r["original"], [x["original"] for x in r["returned"]], r["write"]["line"]["original"])
+            for r in returned] == [(20, [10], 10)]          # written again for goal 10, not the goal it merged into
+    # two originals merged into a third: each returned rewrite is written again for its own original
+    ax3 = Artex().goal(10, 1, BROAD).goal(20, 2, BROAD).goal(30, 3, BROAD)
+    back = [rewrite(10, "Who sets the lamp?", path=""), rewrite(20, "Who feeds the lamp?", path="")]
+    request, = rows(with_rewrites(ax3, policy(tmp_path), *back)[1], "rewrite.jsonl")
+    assert (request["original"], [(x["original"], x["write"]["original"]) for x in request["returned"]]) == (
+        30, [(10, 10), (20, 20)])
+    ax.fact(50, 20, "blocked", "connection refused")
+    got, files, agg = with_rewrites(ax, policy(tmp_path), part)
+    assert (got[20].disposition, "slate_repo.txt" in files, agg["rewrites"]["waiting"]) == ("held", False, 1)
+
+
+@pytest.mark.parametrize("task, title", [
+    (4, "Who sets the lamp? Path: other.c:foo."),                              # another lane, another place
+    (4, "Who sets the lamp? Path: road.c:lamp."),                              # another lane
+    (2, "Who sets the lamp? Path: other.c:foo."),                              # another place
+    (2, "Who sets the lamp? Source: road.c:lamp. Path: other.c:foo."),         # two places
+    (2, "Who sets the lamp? Path: road.c:lamp. Source: other.c:foo."),
+])
+def test_a_proof_elsewhere_never_closes_a_rewrite(tmp_path, task, title):
+    """A same-question proof that is not linked goes to a person (CHECK FIRST); the original stays open."""
+    part = rewrite(10, "Who sets the lamp?")
+    ax = Artex().goal(10, 1, BROAD).proven(40, task, title)
+    got, files, agg = with_rewrites(ax, policy(tmp_path), part)
+    assert (got[10].disposition, [(p.state, p.by) for p in got[10].parts]) == ("split", [("check", 40)])
+    text = files["slate_repo.txt"].decode("utf-8").splitlines()
+    assert f"# G1 CHECK FIRST: goal 40 (task {task}, proven) asks the same question and is not linked to this " \
+           "rewrite" in text
+    assert (agg["rewrites"]["check"], agg["rewrites"]["answered"]) == (1, 0)
+
+
+def test_a_claim_marker_in_the_prose_links_nothing(tmp_path):
+    part = rewrite(10, "Who sets the lamp?")
+    ax = Artex().goal(10, 1, BROAD).proven(40, 2, f"Who drives another circuit? Acceptance: Compare [ck:{part.claim_key}]")
+    got, _, agg = with_rewrites(ax, policy(tmp_path), part)
+    assert ([(p.state, p.by) for p in got[10].parts], agg["rewrites"]["answered"]) == ([("new", None)], 0)
+    ax = Artex().goal(10, 1, BROAD).proven(40, 2, f"G1 | [ck:{part.claim_key}] Who drives another circuit?")
+    assert with_rewrites(ax, policy(tmp_path), part)[0][10].disposition == "answered"   # where a slate puts it
+
+
+def test_an_authored_anchor_elsewhere_keeps_the_goal_unlinked(tmp_path):
+    slate = tmp_path / "old-rendered.txt"
+    slate.write_text("G1 | Who sets the lamp? | Path: other.c:foo | Acceptance: Quote it.\n", encoding="utf-8")
+    part = rewrite(10, "Who sets the lamp?")
+    ax = Artex().goal(10, 1, BROAD).proven(40, 2, "Who sets the lamp?")
+    pol = policy(tmp_path)
+    graph = S.read_graph(ax.tables(), pol, S.source_index([slate], pol), [part])
+    assert (graph.goals[40].anchor, graph.goals[40].origin) == ("other.c:foo", 0)
+    slate.write_text("G1 | Who sets the lamp? | Path: road.c:lamp | Acceptance: Quote it.\n", encoding="utf-8")
+    graph = S.read_graph(ax.tables(), pol, S.source_index([slate], pol), [part])
+    assert (graph.goals[40].anchor, graph.goals[40].origin) == ("road.c:lamp", 10)
+
+
+@pytest.mark.parametrize("lines, linked", [
+    (["G1 | Who sets the lamp? | Path: other.c:foo | Acceptance: Quote it."], False),
+    (["G1 | Who sets the lamp? | Path: other.c:foo | Acceptance: Quote it.",
+      "G2 | Who sets the lamp? | Path: third.c:bar | Acceptance: Quote it."], False),        # ambiguous: refused
+    (["G1 | Who sets the lamp? | Path: road.c:lamp | Acceptance: Quote it."], True),
+])
+def test_all_three_consumers_resolve_the_authored_anchor_alike(tmp_path, lines, linked):
+    from mlops.artex_distill import recall, scorecard
+    (tmp_path / "inputs" / "slates").mkdir(parents=True)
+    (tmp_path / "inputs" / "slates" / "old-rendered.txt").write_text("\n".join(lines) + "\n", encoding="utf-8")
+    part, pol = rewrite(10, "Who sets the lamp?"), policy(tmp_path)
+    ax = Artex().goal(10, 1, BROAD).proven(40, 2, "Who sets the lamp?")
+    tb = ax.tables()
+    graph = S.read_graph(tb, pol, S.source_index(sorted((tmp_path / "inputs" / "slates").glob("*")), pol), [part])
+    links = S.shared_links([part], tb["recall_nodes"], tb["recall_tasks"], tmp_path / "inputs", pol)
+    rec = {r["metadata"]["node"]: r["metadata"].get("rewrite_of") for r in recall.compute(tb, links)
+           if r["metadata"]["kind"] == "goal"}
+    card = scorecard.rewritten({"scorecard_nodes": tb["recall_nodes"], "exploration_edges": tb["exploration_edges"]},
+                               [part], links=links)
+    assert (graph.goals[40].origin, rec[40], card["originals_proven"]) == ((10, 10, 1) if linked else (0, None, 0))
+
+
+def test_linking_applies_the_staging_manifest_in_the_graph(tmp_path):
+    part, pol = rewrite(10, "Who sets the lamp?"), policy(tmp_path)
+    tb = Artex().goal(10, 1, BROAD).proven(40, 2, "Who sets the lamp? Path: road.c:lamp.").tables()
+    assert S.read_graph(tb, pol, {}, [part], {"repo": frozenset({"road.c"})}).goals[40].origin == 10
+    assert S.read_graph(tb, pol, {}, [part], {"repo": frozenset({"other.c"})}).goals[40].origin == 0
+
+
+def test_a_proof_where_the_rewrite_asks_closes_it(tmp_path):
+    part = rewrite(10, "Who sets the lamp?")
+    # asked after the rewrite, in its lane, at its place: linked and credited
+    ax = Artex().goal(10, 1, BROAD).proven(20, 2, "Who sets the lamp? Path: road.c:lamp.")
+    got, _, agg = with_rewrites(ax, policy(tmp_path), part)
+    assert (got[10].disposition, got[10].by, agg["rewrites"]["check"]) == ("answered", 20, 0)
+    # proven before the rewrite was written: a person checks it first
+    for older in ("Who sets the lamp? Path: road.c:lamp.",
+                  "Who sets the lamp? Path: road.c:lamp. Acceptance: Quote the line. Negative: no line sets it."):
+        ax = Artex().proven(8, 2, older).goal(10, 1, BROAD)
+        got, files, _ = with_rewrites(ax, policy(tmp_path), part)
+        assert (got[10].disposition, [(p.state, p.by) for p in got[10].parts]) == ("split", [("check", 8)])
+
+
+@pytest.mark.parametrize("text, codes", [
+    ("Who sets the lamp? Source: road.c:lamp. Acceptance: Quote the line. Negative: no line sets it.",
+     ["no_staged_file"]),
+    ("Who sets the lamp? Path: road.c: lamp. Acceptance: Quote the line. Negative: no line sets it.",
+     ["no_staged_file"]),
+    ("Path: road.c:lamp. Acceptance: Quote the line. Negative: no line sets it.", ["no_question"]),
+    ("(Quote the assignment. Negative: no assignment.) Path: road.c:lamp.", ["no_question"]),
+    ("Who sets the lamp? Path: road.c. Acceptance: Quote the line. Negative: no line sets it.", ["no_symbol"]),
+    ("Who sets the lamp? Path: road.c:lamp. Acceptance: Quote the line. " + "y" * 1100 + " Negative: no line sets it.",
+     ["acceptance_no_negative", "too_long"]),
+])
+def test_only_what_is_rendered_is_judged_ready(tmp_path, text, codes):
+    files, agg = rendered(Artex().goal(10, 1, text).goal(11, 1, READY), policy(tmp_path))
+    assert [ln.split("] ")[1].split(" |")[0] for ln in goal_lines(files)] == ["Who sets the lamp?"]     # goal 11
+    assert [x["code"] for x in rows(files, "rewrite.jsonl")[0]["not_ready"]] == codes
+    assert agg["slate"]["ready"] == 1
+
+
+def test_a_literal_cut_mark_is_no_cut(tmp_path):
+    ax = Artex().goal(10, 1, "Which value is the lamp set to [cut] Path: road.c:lamp. Acceptance: Quote the "
+                             "line that sets it. Negative: no line sets it.")
+    files, agg = rendered(ax, policy(tmp_path))
+    assert (len(goal_lines(files)), agg["slate"]["ready"]) == (1, 1)
+
+
+def test_the_self_check_refuses_a_malformed_goal(tmp_path):
+    with pytest.raises(ArtexDistillError, match="read back"):
+        S._self_check(b"G1 | [ck:00000000] Who? | Path:  | Acceptance: x\n", [("G1", "Who?", "", "00000000")])
+    S._self_check(b"G1 | [ck:00000000] Who? | Path: a.c:b | Acceptance: x\n", [("G1", "Who?", "a.c:b", "00000000")])
+
+
+def test_stdout_names_only_the_known_redactions(tmp_path):
+    ax = Artex().goal(40, 4, "Who? Path: a.c:b. Acceptance: Quote it. Negative: no line.", "inconclusive")
+    ax.nodes[0].update(ending_reason="tooling_gap", ending_needs="a decoder [REDACTED:TARGET_CANARY] sk-" + "a" * 40)
+    assert rendered(ax, policy(tmp_path))[1]["redactions"] == {"api_key": 1, "other": 1}
+
+
+def test_an_inconclusive_goal_is_held_until_a_change_lifts_its_reason(tmp_path):
+    ax = Artex().goal(40, 4, READY, "inconclusive").goal(41, 4, "Is /ftp open?")
+    ax.nodes[0].update(ending_reason="tooling_gap", ending_needs="a decoder for it", ended_epoch=5000)
+
+    def state(extra=""):
+        it = decided(ax, policy(tmp_path, extra))[0]
+        return {i: (x.disposition, x.cls, x.held_for) for i, x in it.items()}
+    held = {40: ("held", "tooling_gap", "a decoder for it"), 41: ("run", "unknown", "")}
+    assert state() == held
+    assert state(verdict(40, "rerun")) == held                               # a verdict is no change of the target
+    assert state(CHANGE.format("tooling_gap", "web", "1970-01-01T01:23:21Z"))[40][0] == "run"               # 5001
+    assert state(CHANGE.format("any", "web", "1970-01-01T01:23:21Z"))[40][0] == "run"
+    assert state(CHANGE.format("tooling_gap", "web", "1970-01-01T01:23:20Z")) == held                       # 5000
+    assert state(CHANGE.format("tooling_gap", "repo", "1970-01-01T01:23:21Z")) == held
+    assert state(CHANGE.format("data_absent", "web", "1970-01-01T01:23:21Z")) == held
+    files, agg = rendered(ax, policy(tmp_path))
+    assert [(r["artex_goal"], r["reason"], r["fix_first"]) for r in rows(files, "held.jsonl")] == [
+        (40, "tooling_gap", "a decoder for it")]
+    assert agg["candidates"] == {"open": 1, "weak_proof": 0, "inconclusive": 1}
+    # asked again later and left open: the ending of the first attempt still holds it
+    ax.goal(42, 4, READY)
+    assert state()[42] == held[40]
+    # ARTEX gives none of the fields
+    ax.nodes[0].update(ending_reason=None, ending_needs=None, ended_epoch=None)
+    assert state()[42] == ("held", "inconclusive_unstated", "a precondition the goal did not name")
+    assert state(CHANGE.format("inconclusive_unstated", "web", "1970-01-01T01:23:21Z"))[42][0] == "run"
+
+
+def test_a_blocker_may_not_take_the_name_of_an_ending(tmp_path):
+    with pytest.raises(ArtexDistillError, match=r"has the name of an inconclusive reason class"):
+        policy(tmp_path, '\n[[blocker]]\nclass = "data_absent"\npattern = "x"\nneeds = "y"\n')
+
+
+def test_plain_lookups_are_marked_and_still_proposed(tmp_path):
+    ax = (Artex().goal(10, 1, "What is the default lamp level? Path: road.c:LEVEL. Acceptance: Quote it. "
+                              "Negative: LEVEL is not defined.")
+          .goal(11, 1, READY))
+    _, files, agg = with_rewrites(ax, policy(tmp_path))
+    text = files["slate_repo.txt"].decode("utf-8")
+    assert [ln for ln in text.splitlines() if "LOOKUP" in ln] == [
+        "# G1 PLAIN LOOKUP, a script may do (asks for a value or a presence in one text file). Advice only."]
+    assert (len(goal_lines(files)), agg["slate"]["plain_lookup"]) == (2, 1)
+    assert [g["plain_lookup"] for g in rows(files, "goals.jsonl")] == [True, False]
+
+
+def test_cli_reads_rewrites_and_the_staging_manifest(tmp_path, monkeypatch, capsys):
+    tb = Artex().goal(10, 1, BROAD).tables()
+
+    def runner(argv, stdin, timeout_s):
+        name = stdin.decode("utf-8").split("\n", 1)[0].removeprefix("-- extract: ")
+        return RunResult(0, "".join(json.dumps(r) + "\n" for r in tb[name]).encode("utf-8"), b"")
+    monkeypatch.setattr(cli, "subprocess_runner", runner)
+    policy(tmp_path)
+    folder = tmp_path / "d" / "inputs" / "rewrites"
+    folder.mkdir(parents=True)
+    (folder / "a.jsonl").write_text(json.dumps({"original": 10, "question": "Who sets the lamp?", "path": "road.c:lamp",
+                                                "acceptance": "Quote the line. Negative: no line sets it."}) + "\nx\n",
+                                    encoding="utf-8")
+    listed = tmp_path / "m.jsonl"
+    listed.write_text(json.dumps({"path": "other.c", "sha256": "0" * 64, "size": 1, "source": "x"}) + "\n",
+                      encoding="utf-8")
+    args = ["next-slate", "--data-dir", str(tmp_path / "d"), "--config", str(tmp_path / "next_slate.toml")]
+    assert cli.main(args) == 0
+    man = json.loads(capsys.readouterr().out)
+    assert (man["slate"]["ready"], man["rewrites"]["read"], man["rewrites"]["bad_lines"]) == (1, 1, 1)
+    assert cli.main([*args, "--stage-manifest", f"repo={listed}"]) == 0
+    man = json.loads(capsys.readouterr().out)
+    assert (man["slate"]["ready"], man["rewrites"]["returned"]) == (0, 1)
+    assert cli.main([*args, "--stage-manifest", f"nowhere={listed}"]) == 2
+    assert "--stage-manifest nowhere: give a lane of the config" in capsys.readouterr().err
+    # <data-dir>/inputs/staging/<lane>.jsonl: the manifest recall and the scorecard read too
+    (tmp_path / "d" / "inputs" / "staging").mkdir()
+    shutil.copy(listed, tmp_path / "d" / "inputs" / "staging" / "repo.jsonl")
+    assert cli.main(args) == 0
+    man = json.loads(capsys.readouterr().out)
+    assert (man["slate"]["ready"], man["rewrites"]["returned"]) == (0, 1)
 
 
 # ------------------------------------------------------------------ known facts
 
 def test_known_facts_are_recorded_ones_only(tmp_path):
     q = "Is the clock right?"
-    ax = (Artex().goal(10, 1, q).fact(50, 10, "verified", "older reading").fact(51, 10, "verified", "clock is 48k", detail="a.c:4")
+    end = " Path: a.c:CLK. Acceptance: Quote the line of CLK. Negative: CLK is not defined."
+    ax = (Artex().goal(10, 1, q + end).fact(50, 10, "verified", "older reading").fact(51, 10, "verified", "clock is 48k", detail="a.c:4")
           .fact(52, 10, "verified", "guessed", recorded=False)
-          .goal(20, 2, q).fact(53, 20, "incomplete", "half read").fact(54, 20, None, "seen, no outcome"))
+          .goal(20, 2, q + end).fact(53, 20, "incomplete", "half read").fact(54, 20, None, "seen, no outcome"))
     ax.goal(11, 1, "Unrelated?").fact(55, 11, "verified", "other goal's fact", recorded=False)
     files, agg = rendered(ax, policy(tmp_path, CHANGE.format("any", "repo", "2026-12-31T00:00:00Z")))
     # with room for all: blocked ranks last although it is the newest
@@ -856,11 +1259,11 @@ def test_known_facts_are_recorded_ones_only(tmp_path):
         "51", "50", "54", "53", "70"]
     known = rows(files, "known_repo.jsonl")
     assert [(k["gid"], k["finding_id"], k["prior_answer"]) for k in known] == [
-        ("G2", "artex-t1-fact-51", "[verified] clock is 48k | a.c:4"),
-        ("G2", "artex-t1-fact-50", "[verified] older reading |"),         # newest first within an outcome
-        ("G2", "artex-t2-fact-54", "[no outcome] seen, no outcome |")]    # capped at 3: the incomplete one is out
+        ("G1", "artex-t1-fact-51", "[verified] clock is 48k | a.c:4"),
+        ("G1", "artex-t1-fact-50", "[verified] older reading |"),         # newest first within an outcome
+        ("G1", "artex-t2-fact-54", "[no outcome] seen, no outcome |")]    # capped at 3: the incomplete one is out
     assert {k: v for k, v in known[0].items() if k not in ("gid", "finding_id", "prior_answer")} == {
-        "anchor": "", "claim": q, "pre_close_eligible": False, "span_shas": [], "commit": "65e11051",
+        "anchor": "a.c:CLK", "claim": q, "pre_close_eligible": False, "span_shas": [], "commit": "65e11051",
         "repo": "fixture-fw", "subsystem": "repo", "artex_task": 1, "artex_goal": 10}
     assert set(S.KNOWN_KEYS) | {"gid"} == set(known[0])
     assert (agg["slate"]["known_facts"], agg["slate"]["goals_with_known_facts"]) == (3, 1)
@@ -871,20 +1274,23 @@ def test_known_facts_are_recorded_ones_only(tmp_path):
 def test_artex_text_is_redacted_flattened_and_bounded(tmp_path):
     key = "sk-" + "a" * 40
     ax = (Artex().goal(10, 1, f"Is\x1b[31m the\nG9 | [ck:00000000] injected | key {key}\u202e safe? "
-                             "Path: a.c:b. Acceptance: " + "y" * 3000)
+                             "Path: a.c:b. Acceptance: Negative: no line. " + "y" * 3000)
           .fact(50, 10, "verified", "z" * 5000, detail=key))
     ax.fact(51, 10, "verified", "short", detail=f"password={'q' * 12}")
     files, agg = rendered(ax, policy(tmp_path))
-    line, = goal_lines(files)
+    line, = goal_lines(files, "not_ready_repo.txt")                    # cut, so it is not ready
     head, acc = line.split(" | Acceptance: ")
-    assert head == ("G1 | [ck:" + S.claim_key("Is the G9 | [ck:00000000] injected | key [REDACTED:api_key] safe?")
+    assert head == ("N1 | [ck:" + S.claim_key("Is the G9 | [ck:00000000] injected | key [REDACTED:api_key] safe?")
                     + "] Is the G9 | [ck:00000000] injected | key [REDACTED:api_key] safe? | Path: a.c:b")
-    assert acc == "y" * (S.ACCEPTANCE_CHARS - 6) + " [cut]"
-    got = {k["finding_id"]: k["prior_answer"] for k in rows(files, "known_repo.jsonl")}
+    assert acc == "Negative: no line. " + "y" * (S.ACCEPTANCE_CHARS - 25) + " [cut]"
+    request, = rows(files, "rewrite.jsonl")
+    assert request["not_ready"][-1] == {"code": "too_long", "why": "cut to fit: acceptance; shorten it"}
+    got = {k["finding_id"]: k["prior_answer"] for k in request["known_facts"]}
     assert got["artex-t1-fact-51"] == "[verified] short | [REDACTED:credential]"
     assert got["artex-t1-fact-50"] == "[verified] " + "z" * (S.FACT_CHARS - 17) + " [cut]"
     assert b"sk-a" not in b"".join(files.values())
-    assert agg["redactions"] == {"api_key": 3, "credential": 1}          # slate line and the claim of two facts
+    # the listed line, the request's question and the claim of its two known facts
+    assert agg["redactions"] == {"api_key": 4, "credential": 1}
 
 
 @pytest.mark.parametrize("hidden", ["\u200b", "\u00ad", "\x00", "\ufe0f", "\u034f", "\u3164"])
@@ -1039,11 +1445,11 @@ def test_a_goal_of_a_task_that_never_started_says_so(tmp_path):
     ax.tasks[2]["status"] = "paused"                            # not over, but it did start
 
     def marks():
-        return [ln for ln in rendered(ax, policy(tmp_path))[0]["slate_repo.txt"].decode("utf-8").splitlines()
+        return [ln for ln in broad(rendered(ax, policy(tmp_path))[0]).splitlines()
                 if "never started" in ln]
-    # G1 also carries the attempt of task 1; G2 has nothing to cancel
-    assert marks() == ["# G1 task 1 exists but never started: cancel it first",
-                       "# G3 task 3 exists but never started: cancel it first"]
+    # N1 also carries the attempt of task 1; N2 has nothing to cancel
+    assert marks() == ["# N1 task 1 exists but never started: cancel it first",
+                       "# N3 task 3 exists but never started: cancel it first"]
     ax.tasks[1]["status"], ax.tasks[3]["status"] = "failed", "done"             # over, whatever it did
     assert marks() == []
 
@@ -1054,7 +1460,8 @@ def test_cli_prints_aggregates_and_only_selects(tmp_path, monkeypatch, capsys):
     slates = tmp_path / "d" / "inputs" / "slates"
     slates.mkdir(parents=True)
     for name in ("old-rendered.txt", "stray-rendered.txt", "old-notes.txt"):
-        (slates / name).write_text("G1 | Is the zebra crossing lit? | Path: road.c:lamp | Acceptance: Quote it.\n",
+        (slates / name).write_text("G1 | Is the zebra crossing lit? | Path: road.c:lamp | "
+                                   "Acceptance: Quote the line. Negative: no line sets it.\n",
                                    encoding="utf-8")
     tb, sent = ax.tables(), []
 
@@ -1072,9 +1479,11 @@ def test_cli_prints_aggregates_and_only_selects(tmp_path, monkeypatch, capsys):
     out, err = capsys.readouterr()
     man = json.loads(out)
     assert err == "" and "zebra" not in out and "admin" not in out
-    assert man["candidates"] == {"open": 3, "weak_proof": 0}
+    assert man["candidates"] == {"open": 3, "weak_proof": 0, "inconclusive": 0}
     assert man["dispositions"] == {"answered": 0, "merged": 0, "not_a_goal": 0, "running": 0, "label": 0, "check": 0,
-                                   "held": 1, "run": 2}
+                                   "held": 1, "split": 0, "run": 2}
+    assert (man["slate"]["ready"], man["slate"]["needs_rewrite"]) == (1, 1)
+    assert man["not_ready_by_reason"] == {"no_acceptance": 1, "no_staged_file": 1}
     assert (man["source_slates"], man["tasks_without_lane"]) == ({"read": 2, "no_lane": 1}, [77])
     assert (man["run_by_reason"], man["held_by_reason"]) == ({"unknown": 2}, {"target_unreachable": 1})
     assert [s.split("\n", 1)[0] for s, _ in sent] == ["-- extract: recall_nodes", "-- extract: exploration_edges",

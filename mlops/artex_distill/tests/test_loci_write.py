@@ -366,7 +366,7 @@ def test_dry_run_writes_nothing(tmp_path, monkeypatch, capsys):
         "extract_rows": {"tasks": 2, "ingest_nodes": 10, "activity_links": 3},
         "plan": {"store": 3, "skip_noop": 0, "supersede": 0, "reconcile": 0},
         "registries": {"T-FW-D": {
-            "task": 15, "exploration": 150, "kind": "text", "goals": 4, "met": 3, "open": 1,
+            "task": 15, "exploration": 150, "kind": "text", "goals": 4, "met": 3, "open": 1, "inconclusive": 0,
             "join": {"unique": 3, "ambiguous": 0, "none": 0}, "join_via": {"prose": 3}, "records": 3,
             "eligible": 2, "ineligible_reasons": {"anchor_unverified": 1},
             "verdict_kind": {"stamped": 3, "recall_ambiguous": 0, "evidence_unlinked": 0,

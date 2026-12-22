@@ -4,7 +4,7 @@ Skipped where the Postgres server programs are not installed (Windows). CI's Ubu
 Proving mutations, each run and each red here: drop ``WHERE status = 'denied'``, ``WHERE status <> 'ok'``,
 ``AND state = 'confirmed'``, ``WHERE kind = 'tool_result'``, the ``LIKE 'ARTEX backend listening%'`` filter;
 sum input tokens only; ``removed`` from archived_at or deleted_at alone; first or last activity from one table only;
-leave report_planning_wait out of the refusals.
+leave report_planning_wait out of the refusals; ending_* read for any state in recall_nodes.sql.
 """
 import os
 import shutil
@@ -15,6 +15,7 @@ from pathlib import Path
 import pytest
 
 from mlops.artex_distill.extract_artex import fetch, subprocess_runner
+from mlops.artex_distill.recall import ending
 
 BIN = next((p.parent for p in sorted(Path("/usr/lib/postgresql").glob("*/bin/initdb"), reverse=True)),
            Path(shutil.which("initdb") or "/nowhere/initdb").parent)
@@ -49,7 +50,12 @@ INSERT INTO exploration_nodes VALUES
   (2, 70, 'intent', 'done', '{"summary": "i"}', to_timestamp(101), to_timestamp(105)),
   (3, 70, 'fact', 'confirmed', '{"outcome": "verified", "provenance": "unverified", "text": "f"}', to_timestamp(102), NULL),
   (4, 70, 'fact', 'candidate', '{"outcome": "verified"}', to_timestamp(103), NULL),
-  (5, 70, 'finding', 'confirmed', '{}', to_timestamp(104), NULL);
+  (5, 70, 'finding', 'confirmed', '{}', to_timestamp(104), NULL),
+  (6, 70, 'goal', 'inconclusive', '{"text": "h", "reason_class": "tooling_gap", "precondition": "a decoder"}',
+   to_timestamp(105), to_timestamp(130)),
+  (7, 70, 'goal', 'inconclusive', '{"text": "old"}', to_timestamp(106), NULL),
+  (8, 70, 'goal', 'open', '{"text": "k", "reason_class": "tooling_gap", "precondition": "x"}', to_timestamp(107),
+   to_timestamp(108));
 INSERT INTO server_logs VALUES (to_timestamp(40), 'migrated'), (to_timestamp(52), 'ARTEX backend listening on :8080'),
   (to_timestamp(60), 'the ARTEX backend listening line');
 """
@@ -95,7 +101,18 @@ def test_nodes(query):
                 "title": title, "outcome": outcome, "provenance": provenance}
     assert query("scorecard_nodes") == [
         node(1, "goal", "met", "g", 100), node(2, "intent", "done", "i", 101, 105),
-        node(3, "fact", "confirmed", None, 102, outcome="verified", provenance="unverified")]
+        node(3, "fact", "confirmed", None, 102, outcome="verified", provenance="unverified"),
+        node(6, "goal", "inconclusive", "h", 105, 130), node(7, "goal", "inconclusive", "old", 106),
+        node(8, "goal", "open", "k", 107, 108)]
+
+
+def test_recall_reads_how_a_goal_ended_and_tolerates_the_absence(query):
+    goals = [n for n in query("recall_nodes") if n["kind"] == "goal"]
+    assert [(n["id"], n["ending_reason"], n["ending_needs"], n["ended_epoch"]) for n in goals] == [
+        (1, None, None, None), (6, "tooling_gap", "a decoder", 130), (7, None, None, None), (8, None, None, None)]
+    assert [ending(n) for n in goals] == [
+        None, {"reason": "tooling_gap", "needs": "a decoder", "epoch": 130},
+        {"reason": "inconclusive_unstated", "needs": "", "epoch": None}, None]
 
 
 def test_tools(query):

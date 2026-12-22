@@ -10,9 +10,12 @@
     python -m mlops.artex_distill coverage-export --data-dir D:/artex_distill [--out PATH]
     python -m mlops.artex_distill recall [--dry-run | --write] [--limit 500]            # every ARTEX task
     python -m mlops.artex_distill scorecard --data-dir D:/artex_distill [--dry-run | --write]   # build vs build
+    python -m mlops.artex_distill next-slate --data-dir D:/artex_distill [--stage-manifest LANE=FILE]   # README.md
+    python -m mlops.artex_distill stage-manifest --from SOURCE_DIR --source REPO@COMMIT --out FILE   # staging.py
+    python -m mlops.artex_distill stage-check --staged DIR --manifest FILE [--slate FILE]
 
 Exit: 0 exported and the promotion gate is satisfied; 1 exported but the gate holds (too few test
-rows, no split possible); 2 input, extract, config, accounting or gate self-check error.
+rows, no split possible), or stage-check refused the folder; 2 input, extract, config, accounting or gate self-check error.
 
 Sources default to ``<data-dir>/inputs/``: ``registries/*-registry.jsonl``, ``coverage.jsonl``,
 ``ledger.jsonl``, ``slates/*``, ``pinned/`` (the staged tree at the pinned commit).
@@ -38,14 +41,15 @@ import traceback
 from pathlib import Path
 from typing import Sequence
 
-from . import coverage_export, ingest, loci_write, recall
-from . import scorecard
+from . import coverage_export, ingest, loci_write, next_slate, recall
+from . import scorecard, staging
 from .config import CONFIG_DIR
 from .errors import ArtexDistillError
 from .export import ExportInputs, run_export
 from .extract_artex import fetch, psql_argv, subprocess_runner
 from .extract_loci import read_jsonl_counted
 from .next_slate import add_parser as add_next_slate, run as run_next_slate
+from .rewrites import load as load_rewrites
 
 make_loci_client = loci_write.McpHttpClient     # tests swap in a recording fake
 
@@ -180,11 +184,15 @@ def run_recall(a: argparse.Namespace) -> int:
         raise ArtexDistillError("recall: --limit must be at least 1")
     psql = psql_argv(a.distro, a.container)
     tables = {t: fetch(subprocess_runner, psql, a.timeout, t)[0] for t in recall.TABLES}
-    records = recall.compute(tables)
+    rewrites, bad = load_rewrites(a.rewrites)
+    # what next-slate and the scorecard read too: <data-dir>/inputs (staging, slates) beside the rewrites
+    links = next_slate.shared_links(rewrites, tables["recall_nodes"], tables["recall_tasks"],
+                                    Path(a.rewrites).parent if a.rewrites else None)
+    records = recall.compute(tables, links)
     client = make_loci_client()
     out = {"schema": "artex-recall-run/v1", "mode": "write" if a.write else "dry_run",
            "investigation": a.investigation, "extract_rows": {t: len(v) for t, v in tables.items()},
-           "computed": recall.summary(records)}
+           "computed": recall.summary(records), "rewrites": {"read": len(rewrites), "bad_lines": bad}}
     if a.write:
         out["write"] = recall.write(client, records, a.investigation, a.limit)
     else:
@@ -251,6 +259,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     qm = q.add_mutually_exclusive_group()
     qm.add_argument("--dry-run", action="store_true", help="print aggregates and the plan; write nothing (default)")
     qm.add_argument("--write", action="store_true", help="store into Loci")
+    q.add_argument("--rewrites", type=Path, help="folder of narrow goals written by hand; a goal that is one names "
+                                                 "the goal it came from (scheduled: <data-dir>/inputs/rewrites)")
     q.add_argument("--limit", type=int, default=500, help="most records stored in one run")
     q.add_argument("--investigation", default=recall.INVESTIGATION)
     q.add_argument("--distro", default="Debian")
@@ -258,6 +268,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     q.add_argument("--timeout", type=float, default=120.0, help="seconds per extract query")
     scorecard.add_parser(sub)
     add_next_slate(sub)
+    staging.add_parser(sub)
     a = ap.parse_args(argv)
     try:
         if a.check:
@@ -273,10 +284,16 @@ def main(argv: Sequence[str] | None = None) -> int:
             return scorecard.run(a, subprocess_runner, make_loci_client)
         if a.cmd == "next-slate":
             return _print(run_next_slate(a, subprocess_runner)) or 0
+        if a.cmd == "stage-manifest":
+            return _print(staging.run_manifest(a)) or 0
+        if a.cmd == "stage-check":
+            out, code = staging.run_check(a)
+            return _print(out) or code
         if a.cmd == "coverage-export":
             return run_coverage_export(a)
         if a.cmd != "export":
-            ap.error("give --check or a command (export, router, ingest, recall, coverage-export, scorecard, next-slate)")
+            ap.error("give --check or a command (export, router, ingest, recall, coverage-export, scorecard, next-slate, "
+                     "stage-manifest, stage-check)")
         manifest, _ = run_export(a.data_dir, a.run_id, _inputs(a), subprocess_runner, config_dir=a.config_dir,
                                  psql=psql_argv(a.distro, a.container), timeout_s=a.timeout)
     except ArtexDistillError as ex:

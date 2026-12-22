@@ -74,9 +74,10 @@ def test_ambiguous_join_no_stamp(tmp_path):
     recs = sc.compute()
     assert [(X.by_goal(recs, g)["join"], X.by_goal(recs, g)["claim_key"]) for g in (1501, 1505)] == [
         ("ambiguous", None), ("ambiguous", None)]
-    # an open goal counts on the reverse side too
-    sc.nodes()[-1]["state"] = "open"
-    assert X.by_goal(sc.compute(), 1501)["join"] == "ambiguous"
+    # an open or inconclusive goal counts on the reverse side too; a retired one does not
+    for state, join in (("open", "ambiguous"), ("inconclusive", "ambiguous"), ("retired", "unique")):
+        sc.nodes()[-1]["state"] = state
+        assert X.by_goal(sc.compute(), 1501)["join"] == join
 
 
 def test_ambiguous_across_registries_scoped(tmp_path):
@@ -216,7 +217,7 @@ def test_aggregates_are_exact(tmp_path):
     src = X.source("T-FW-D", sc.regs["T-FW-D"])
     agg = res.aggregates(src)
     assert agg == {
-        "task": 15, "exploration": 150, "kind": "text", "goals": 4, "met": 3, "open": 1,
+        "task": 15, "exploration": 150, "kind": "text", "goals": 4, "met": 3, "open": 1, "inconclusive": 0,
         "join": {"unique": 3, "ambiguous": 0, "none": 0}, "join_via": {"prose": 3}, "records": 3, "eligible": 2,
         "ineligible_reasons": {"anchor_unverified": 1},
         "verdict_kind": {"stamped": 3, "recall_ambiguous": 0, "evidence_unlinked": 0, "recall_unreproduced": 0,
@@ -224,6 +225,17 @@ def test_aggregates_are_exact(tmp_path):
         "inputs": {"registry_sha256": "ab" * 32, "registry_rows": 3, "registry_bad_json": 0,
                    "tree_digest": tree_digest(sc.tree),
                    "source_commit": X.COMMIT}}
+
+
+def test_an_inconclusive_goal_is_counted_on_its_own(tmp_path):
+    sc = X.build(tmp_path)
+    open_goal, = (n for n in sc.nodes() if n["kind"] == "goal" and n["state"] == "open")
+    before = sc.results()[0]
+    open_goal["state"] = "inconclusive"
+    after = sc.results()[0]
+    assert (dict(before.goals), dict(after.goals)) == (
+        {"total": 4, "met": 3, "open": 1, "inconclusive": 0}, {"total": 4, "met": 3, "open": 0, "inconclusive": 1})
+    assert after.records == before.records
 
 
 def test_unknown_task_is_a_config_error(tmp_path):
