@@ -105,7 +105,8 @@ def _router(a: argparse.Namespace) -> dict:
     pinned = a.pinned_repo if a.pinned_repo else (base / "pinned" if (base / "pinned").is_dir() else None)
     inputs = RouterInputs(ledger=a.ledger or DEFAULT_LEDGER, shadows=list(a.shadow or DEFAULT_SHADOWS),
                           governor=a.governor_audit or DEFAULT_GOVERNOR_AUDIT,
-                          coverage=a.coverage or base / "coverage.jsonl", pinned=pinned, caps_json=a.caps_json)
+                          coverage=a.coverage or base / "coverage.jsonl", pinned=pinned, caps_json=a.caps_json,
+                          ledger_max_rotations=a.ledger_max_rotations)
     manifest, _ = run_router(a.data_dir, a.run_id, inputs, subprocess_runner, config_dir=a.config_dir,
                              psql=psql_argv(a.distro, a.container), timeout_s=a.timeout, split_at=a.split_at,
                              holdout_frac=a.holdout_frac, replay=a.replay_plan, spendlogs_env=a.spendlogs_env,
@@ -221,6 +222,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     r.add_argument("--data-dir", required=True, type=Path)
     r.add_argument("--run-id", help="writes runs/<ID>/router (default runs/<UTCstamp>_<sha8>/router)")
     r.add_argument("--ledger", type=Path, help=f"default {DEFAULT_LEDGER}")
+    r.add_argument("--ledger-max-rotations", type=int, default=5,
+                  help="also read up to N numbered rotation siblings (<ledger>.1, .2, ...); 0 disables")
     r.add_argument("--shadow", action="append", type=Path, help="colony shadow rows, read in the order given")
     r.add_argument("--governor-audit", type=Path, help=f"default {DEFAULT_GOVERNOR_AUDIT}")
     r.add_argument("--coverage", type=Path, help="default <data-dir>/inputs/coverage.jsonl")

@@ -1,4 +1,5 @@
 """Router joins and labels on the synthetic fixture (router/fixtures.py): exact counts, hand-computed."""
+import hashlib
 import json
 
 import pytest
@@ -187,3 +188,65 @@ def test_deploy_note_states_snapshot_role_and_rollback_restart_rules(tmp_path):
     assert ("- Unsetting `LOCI_ROUTER_SNAPSHOT` (or setting `LOCI_ROUTER_CANARY_SHARE=0`) needs a proxy restart "
             "(owner-only), unlike the PAUSE file.") in note
     assert not any("no restart needed for PAUSE" in ln for ln in note)
+
+
+# ------------------------------------------------------------------ ledger rotation (<ledger>.1, .2, ...)
+
+def test_ledger_rotation_sibling_restores_dropped_match(tmp_path):
+    """L7 (usage 7's match) exists only in the rotated-out ledger.jsonl.1 sibling, not the current
+    ledger.jsonl; the router must still join usage 7 against it by reading the rotation file."""
+    dropped = [r for r in RF.ledger_rows() if r["call_id"] != "L7"]
+    fx = RF.build(tmp_path / "fx", ledger=dropped)
+    l7 = next(r for r in RF.ledger_rows() if r["call_id"] == "L7")
+    rotated = fx.inputs.ledger.with_name(fx.inputs.ledger.name + ".1")
+    rotated.write_text(RF._jsonl([l7]) + "{also bad\n", encoding="utf-8")
+    m, out = P.run_router(fx.data_dir, "r1", fx.inputs, fx.runner, config_dir=fx.config_dir, n_boot=0)
+    rows = [json.loads(x) for x in (out / "dataset.jsonl").read_text(encoding="utf-8").splitlines()]
+    rep = json.loads((out / "join_report.json").read_text(encoding="utf-8"))
+    assert rep["ledger"]["methods"] == {"ambiguous": 1, "error_ts": 2, "exact": 7, "none": 1, "out_ts": 1}
+    assert rep["ledger_bad_json"] == 2                          # 1 in ledger.jsonl, 1 in the rotated .1
+    assert _by_id(rows)[7]["join"]["call_id"] == "L7"
+    assert m["sources"]["ledger_rotations"] == [
+        {"file": "loci_cost_ledger.jsonl.1", "lines": 2, "rows": 1, "bad_json": 1,
+         "sha256": hashlib.sha256(rotated.read_bytes()).hexdigest()}]
+
+
+def test_ledger_rotation_second_and_third_sibling_are_both_read(tmp_path):
+    """.1 and .2 both exist (two rotations since the last run); both must be read, in order."""
+    l7 = next(r for r in RF.ledger_rows() if r["call_id"] == "L7")
+    l8 = next(r for r in RF.ledger_rows() if r["call_id"] == "L8")
+    dropped = [r for r in RF.ledger_rows() if r["call_id"] not in ("L7", "L8")]
+    fx = RF.build(tmp_path / "fx", ledger=dropped)
+    fx.inputs.ledger.with_name(fx.inputs.ledger.name + ".1").write_text(RF._jsonl([l7]), encoding="utf-8")
+    fx.inputs.ledger.with_name(fx.inputs.ledger.name + ".2").write_text(RF._jsonl([l8]), encoding="utf-8")
+    m, out = P.run_router(fx.data_dir, "r1", fx.inputs, fx.runner, config_dir=fx.config_dir, n_boot=0)
+    rows = [json.loads(x) for x in (out / "dataset.jsonl").read_text(encoding="utf-8").splitlines()]
+    rep = json.loads((out / "join_report.json").read_text(encoding="utf-8"))
+    assert rep["ledger"]["methods"] == {"ambiguous": 1, "error_ts": 2, "exact": 7, "none": 1, "out_ts": 1}
+    assert _by_id(rows)[7]["join"]["call_id"] == "L7"
+    assert _by_id(rows)[8]["join"]["call_id"] == "L8"
+    assert [s["file"] for s in m["sources"]["ledger_rotations"]] == [
+        "loci_cost_ledger.jsonl.1", "loci_cost_ledger.jsonl.2"]
+
+
+def test_ledger_rotation_absent_sibling_is_not_an_error(tmp_path):
+    """The common case: no rotation has happened since the last run. load_sources must not require
+    a .1 file to exist, and must report an empty rotation list rather than guessing or erroring."""
+    m, _, _, rep = _run(tmp_path)
+    assert m["sources"]["ledger_rotations"] == []
+    assert rep["ledger"]["methods"] == {"ambiguous": 1, "error_ts": 2, "exact": 7, "none": 1, "out_ts": 1}
+
+
+def test_ledger_max_rotations_zero_disables_rotation_reading(tmp_path):
+    """--ledger-max-rotations 0 (or any explicit cap) must be honored: a .1 sibling that exists is
+    deliberately not read, and usage 7 falls back to no_ledger_match exactly as it would with no
+    rotation support at all."""
+    dropped = [r for r in RF.ledger_rows() if r["call_id"] != "L7"]
+    fx = RF.build(tmp_path / "fx", ledger=dropped)
+    l7 = next(r for r in RF.ledger_rows() if r["call_id"] == "L7")
+    fx.inputs.ledger.with_name(fx.inputs.ledger.name + ".1").write_text(RF._jsonl([l7]), encoding="utf-8")
+    fx.inputs.ledger_max_rotations = 0
+    m, out = P.run_router(fx.data_dir, "r1", fx.inputs, fx.runner, config_dir=fx.config_dir, n_boot=0)
+    rows = [json.loads(x) for x in (out / "dataset.jsonl").read_text(encoding="utf-8").splitlines()]
+    assert m["sources"]["ledger_rotations"] == []
+    assert _by_id(rows)[7]["exclusion"] == "no_ledger_match"

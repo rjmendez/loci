@@ -36,6 +36,7 @@ class RouterInputs:
     coverage: Path | None = None
     pinned: Path | None = None
     caps_json: Path | None = None
+    ledger_max_rotations: int = 5
 
 
 def _write_json(p: Path, obj) -> None:
@@ -66,7 +67,8 @@ def run_router(data_dir: Path, run_id: str | None, inputs: RouterInputs, runner:
     raw = out / "raw"
 
     src = load_sources(raw, runner, psql, timeout_s, ledger=inputs.ledger, shadows=inputs.shadows,
-                       governor=inputs.governor, coverage=inputs.coverage)
+                       governor=inputs.governor, coverage=inputs.coverage,
+                       ledger_max_rotations=inputs.ledger_max_rotations)
     pinned = Path(inputs.pinned) if inputs.pinned and Path(inputs.pinned).is_dir() else None
     ds = DS.build(src, cfg, pinned, collapse_workers=collapse_workers)
     (out / "dataset.jsonl").write_bytes("".join(dumps(r) + "\n" for r in ds.rows).encode("utf-8"))
@@ -112,7 +114,7 @@ def run_router(data_dir: Path, run_id: str | None, inputs: RouterInputs, runner:
         (out / "replay_plan.jsonl").write_bytes("".join(dumps(p) + "\n" for p in plan).encode("utf-8"))
 
     sl_status, sl_rows = spendlogs(spendlogs_env, connector or SRC.psql_connector, timeout_s)
-    cross = spendlogs_crosscheck([r for r in (src.ledger.rows if src.ledger else [])
+    cross = spendlogs_crosscheck([r for r in src.ledger_rows()
                                   if r.get("key_alias") == SRC.SPENDLOGS_KEY_ALIAS], sl_rows) if sl_rows else None
 
     run_dir = base

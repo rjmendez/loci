@@ -52,11 +52,12 @@ def build(src: RouterSources, cfg: Config, pinned: Path | None, key_alias: str =
           collapse_workers: bool = False) -> Dataset:
     usage = src.artex["llm_usage_router"]
     acct = Accounting()
-    if src.ledger is not None and src.ledger.bad_lines:
-        acct.candidate(ROW_TYPE, "loci:cost_ledger", src.ledger.bad_lines)
-        acct.exclude(ROW_TYPE, "loci:cost_ledger", "ledger_bad_json", [], src.ledger.bad_lines)
+    ledger_bad_lines = src.ledger_bad_lines()
+    if ledger_bad_lines:
+        acct.candidate(ROW_TYPE, "loci:cost_ledger", ledger_bad_lines)
+        acct.exclude(ROW_TYPE, "loci:cost_ledger", "ledger_bad_json", [], ledger_bad_lines)
     ctx_of, ctx_stats = J.join_context(usage, src.artex["llm_context"])
-    pool, pool_stats = J.ledger_pool(src.ledger.rows if src.ledger else [], key_alias)
+    pool, pool_stats = J.ledger_pool(src.ledger_rows(), key_alias)
     led_of, led_stats = J.join_ledger(usage, pool, cfg)
     shadow_rows = [r for s in src.shadow for r in s.rows]
     shadow_of, universe = J.shadow_decisions(shadow_rows)
@@ -118,7 +119,7 @@ def build(src: RouterSources, cfg: Config, pinned: Path | None, key_alias: str =
         "context_bad_json": src.artex_meta.get("llm_context", {}).get("bad_json", 0),
         "ledger": dict(led_stats, pool=pool_stats.get("pool", 0), out_of_group=pool_stats.get("out_of_group", 0),
                        malformed=pool_stats.get("malformed", 0)),
-        "ledger_bad_json": src.ledger.bad_lines if src.ledger else 0,
+        "ledger_bad_json": ledger_bad_lines,
         "shadow": {"rows_with_decision": shadow_hit, "arm_universe": sorted(universe),
                    "bad_json": sum(s.bad_lines for s in src.shadow)},
         "governor": {"source": dict(sorted(gov_src.items())), "budget_events": len(gov.events),
