@@ -43,7 +43,7 @@ def test_input_is_structural_and_question_free(tmp_path):
     r = rows[0]
     assert r["input"] == {
         "anchor": "zynq/egress/demo_clock.c:demo_clock_rate", "claim_key": "a1b2c3d4",
-        "finding": {"finding_id": "T-FW-D#G1", "anchor": "zynq/egress/demo_clock.c:demo_clock_rate",
+        "finding": {"acceptance_matches": True, "finding_id": "T-FW-D#G1", "anchor": "zynq/egress/demo_clock.c:demo_clock_rate",
                     "claim_key": "a1b2c3d4", "pre_close_eligible": True, "evidence_unlinked": False, "n_spans": 1},
         "spans": [{"path": "zynq/egress/demo_clock.c", "range": "3-5", "expected_sha256": D1_SHA,
                    "observed_sha256": D1_SHA}]}

@@ -41,6 +41,11 @@ def norm_claim_key(ck) -> str | None:
     return None
 
 
+def acceptance_matches(goal: dict, finding: dict) -> bool:
+    current = G.load_gate().acceptance_id(goal.get("acceptance"))
+    return current is not None and current == finding.get("acceptance_id")
+
+
 def build_input(anchor_text: str, claim_key: str | None, finding_meta: dict, span_shas, repo_root: Path,
                 anchor: Anchor, source_ref: str, tree_tag: str) -> tuple[dict, dict, list[str]]:
     """(input, provenance, dropped-field reasons) for one goal/finding pair."""
@@ -49,6 +54,7 @@ def build_input(anchor_text: str, claim_key: str | None, finding_meta: dict, spa
         "/input/anchor": prov("tool", f"pinned_tree@{tree_tag}", f"file:{anchor.file}@{anchor.file_sha8}"),
         "/input/claim_key": prov("ingest", "ingest", source_ref),
         "/input/finding": prov("ingest", "ingest", source_ref),
+        "/input/finding/acceptance_matches": prov("gate", G.rule_id(), source_ref),
         "/input/finding/n_spans": prov("serializer", "serializer", source_ref),
         "/input/finding/anchor": prov("tool", f"pinned_tree@{tree_tag}", f"file:{anchor.file}@{anchor.file_sha8}"),
         "/input/spans": prov("ingest", "ingest", source_ref),
@@ -80,7 +86,8 @@ def build_input(anchor_text: str, claim_key: str | None, finding_meta: dict, spa
         pv[f"/input/spans/{i}/observed_sha256"] = prov(
             "tool", f"slate_gate.{'normalize_image' if rng == 'image' else 'normalize_span'}@{gsha8}", ref)
     inp = {"anchor": anchor_text, "claim_key": claim_key,
-           "finding": {"finding_id": finding_meta["finding_id"], "anchor": finding_meta["anchor"],
+           "finding": {"acceptance_matches": finding_meta["acceptance_matches"],
+                       "finding_id": finding_meta["finding_id"], "anchor": finding_meta["anchor"],
                        "claim_key": finding_meta["claim_key"],
                        "pre_close_eligible": bool(finding_meta["pre_close_eligible"]),
                        "evidence_unlinked": bool(finding_meta["evidence_unlinked"]),
@@ -95,30 +102,43 @@ def _target(res: dict) -> dict:
     return {"action": "submit_live", "reason": res["reason"]}
 
 
+def _criterion_key(row: dict, question: str | None) -> tuple:
+    key = norm_claim_key(row.get("claim_key"))
+    return (row.get("anchor"), key, None if key else G.load_gate().normalize_claim(question or ""))
+
+
 def _records(registries: list[JsonlSource], coverage: JsonlSource | None, cfg: Config):
     """(source, group or None, goal, finding, source_ref, k) per record; malformed -> group 'malformed'."""
     reg_groups: dict[tuple, str] = {}
+    criteria: dict[tuple, str | None] = {}
     for src in registries:
         group = cfg.registry_groups.get(src.name)
         for r in src.rows:
             gid = r.get("gid")
             ok = isinstance(gid, str) and gid and isinstance(r.get("anchor"), str)
-            goal = {"anchor": r.get("anchor"), "claim_key": r.get("claim_key"), "question": r.get("question")}
-            finding = {"finding_id": f"{src.name}#{gid}", "anchor": r.get("anchor"), "claim": r.get("question") or "",
+            goal = {"anchor": r.get("anchor"), "claim_key": r.get("claim_key"), "question": r.get("question"),
+                    "acceptance": r.get("acceptance")}
+            finding = {"finding_id": f"{src.name}#{gid}",
+                       "acceptance_id": r.get("acceptance_id"),
+                       "anchor": r.get("anchor"), "claim": r.get("question") or "",
                        "claim_key": r.get("claim_key"), "pre_close_eligible": r.get("pre_close_eligible"),
                        "evidence_unlinked": r.get("evidence_unlinked", False),
                        "span_shas": r.get("span_shas"), "commit": r.get("commit"), "repo": r.get("repo")}
             if ok and group:
-                reg_groups[(r.get("anchor"), norm_claim_key(r.get("claim_key")))] = group
+                key = _criterion_key(r, r.get("question"))
+                reg_groups[key] = group
+                value = r.get("acceptance")
+                criteria[key] = value if criteria.get(key, value) == value else None
             yield (f"registry:{src.name}", group if ok else "malformed", goal, finding,
                    f"file:{src.path.name}@{src.sha256[:8]}", f"{src.name}.{gid}")
     if coverage is not None:
         for r in coverage.rows:
             fid = r.get("finding_id")
             ok = isinstance(fid, str) and fid and isinstance(r.get("anchor"), str)
-            key = (r.get("anchor"), norm_claim_key(r.get("claim_key")))
+            key = _criterion_key(r, r.get("claim"))
             group = reg_groups.get(key, f"finding:{fid}") if ok else "malformed"
-            goal = {"anchor": r.get("anchor"), "claim_key": r.get("claim_key"), "question": r.get("claim")}
+            goal = {"anchor": r.get("anchor"), "claim_key": r.get("claim_key"), "question": r.get("claim"),
+                    "acceptance": criteria.get(key)}
             yield (COVERAGE_SOURCE, group, goal, dict(r), f"loci:bma360-firmware-coverage/{fid}", fid)
 
 
@@ -147,7 +167,8 @@ def build(registries: list[JsonlSource], coverage: JsonlSource | None, cfg: Conf
             acct.exclude(ROW_TYPE, source, "anchor_unverified", ids)
             continue
         ck = norm_claim_key(goal["claim_key"])
-        meta = {"finding_id": finding["finding_id"], "anchor": anchor.text, "claim_key": ck,
+        meta = {"acceptance_matches": acceptance_matches(goal, finding),
+                "finding_id": finding["finding_id"], "anchor": anchor.text, "claim_key": ck,
                 "pre_close_eligible": finding.get("pre_close_eligible") is True,
                 "evidence_unlinked": finding.get("evidence_unlinked") is True}
         inp, pv, dropped = build_input(anchor.text, ck, meta, finding.get("span_shas"), repo_root, anchor, ref,

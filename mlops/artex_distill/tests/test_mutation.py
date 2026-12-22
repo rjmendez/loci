@@ -24,14 +24,14 @@ def _cases(tmp_path):
 
 def test_vendored_gate_matches_its_pin():
     assert G.gate_sha256() == G.SLATE_GATE_SHA256
-    assert G.rule_id() == "slate_gate@825c5b81"
+    assert G.rule_id() == "slate_gate@cada3a0d"
 
 
 def test_every_case_kind_runs_through_the_real_gate(tmp_path):
     root, cases = _cases(tmp_path)
     rows, stats = M.build(cases, root, tmp_path / "eval", {c.row_id: "train" for c in cases}, "tree0001")
-    assert stats == {"cases": 14, "gate_selfcheck": "pass", "skipped": {"image_span": 2},
-                     "by_kind": {"anchor_rename": 2, "byte_flip_in_span": 2, "claim_key_change": 2,
+    assert stats == {"cases": 16, "gate_selfcheck": "pass", "skipped": {"image_span": 2},
+                     "by_kind": {"acceptance_changed": 2, "anchor_rename": 2, "byte_flip_in_span": 2, "claim_key_change": 2,
                                  "crlf_converted": 1, "eligible_false": 2, "spans_empty": 2,
                                  "trailing_ws_added": 1, "untouched": 2}}
     assert {(r["kind"], r["gate"]["action"]) for r in rows} == (
@@ -43,6 +43,9 @@ def test_flipped_span_byte_goes_live_and_its_untouched_twin_stays_closed(tmp_pat
     root, cases = _cases(tmp_path)
     rows, _ = M.build(cases[:1], root, tmp_path / "eval", {}, "tree0001")
     by = {r["kind"]: r for r in rows}
+    assert by["untouched"]["input"]["finding"]["acceptance_matches"] is True
+    assert by["acceptance_changed"]["input"]["finding"]["acceptance_matches"] is False
+    assert by["acceptance_changed"]["gate"] == {"action": "submit_live", "reason": "acceptance_missing_or_changed"}
     flip = by["byte_flip_in_span"]
     assert flip["gate"] == {"action": "submit_live", "reason": "span_changed_or_unverifiable"}
     assert flip["expected"] == {"action": "submit_live"}

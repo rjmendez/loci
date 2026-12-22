@@ -240,6 +240,9 @@ def registry_rows() -> dict[str, list]:
          "pre_close_eligible": True, "span_shas": [["sharc_image/demo.ldr", "image", hashlib.sha256(IMAGE).hexdigest()]],
          "commit": "65e11051aaaa", "repo": "fixture-fw"},
     ]
+    for row in d + e:
+        row["acceptance"] = "ZQX cite the fixture lines."
+        row["acceptance_id"] = "v1:" + hashlib.sha256(b"ZQX cite the fixture lines.").hexdigest()
     return {"T-FW-D": d, "T-FW-E": e}
 
 

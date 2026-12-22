@@ -81,5 +81,5 @@ def test_check_passes_on_fixtures(capsys):
     assert cli.main(["--check"]) == 0
     out = json.loads(capsys.readouterr().out)
     assert out["check"] == "pass" and out["problems"] == []
-    assert out["mutation"]["cases"] == 14
+    assert out["mutation"]["cases"] == 16
     assert F.MARKER not in json.dumps(out)

@@ -18,7 +18,7 @@ from types import ModuleType
 from .errors import ArtexDistillError
 
 GATE_PATH = Path(__file__).resolve().parent / "gate_vendor" / "slate_gate.py"
-SLATE_GATE_SHA256 = "825c5b815b298ecc22a2f733e41ba28c8bfa219a18a31f7f258041ef5fa1cc85"
+SLATE_GATE_SHA256 = "cada3a0d70a1b37a59b0e047a80cd7f0a0a09dbce3d87b922e7320a330611cf6"
 _MOD_NAME = "_artex_distill_slate_gate"
 
 
@@ -47,14 +47,17 @@ def _slate_line(goal: dict) -> str:
     q = " ".join(str(goal.get("question") or "").split()).replace(" | Path:", " Path:")
     ck = goal.get("claim_key")
     head = f"[ck:{ck}] " if ck else ""
-    return f"G1 | {head}{q} | Path: {goal.get('anchor') or ''} | Acceptance: -\n"
+    criterion = goal.get("acceptance")
+    if not load_gate().acceptance_id(criterion):
+        criterion = "-"
+    return f"G1 | {head}{q} | Path: {goal.get('anchor') or ''} | Acceptance: {criterion}\n"
 
 
 def gate_single(goal: dict, findings: list[dict], repo_root: Path, work_parent: Path) -> dict:
     """Run the real ``gate()`` on a one-goal slate against ``findings``.
 
     Returns ``{"action": "pre_close", "finding_id": ...}`` or
-    ``{"action": "submit_live", "reason": "no_anchor|no_eligible_match|span_changed_or_unverifiable"}``.
+    ``{"action": "submit_live", "reason": "no_anchor|no_eligible_match|acceptance_missing_or_changed|span_changed_or_unverifiable"}``.
     The slate and coverage files are temporary and removed on return.
     """
     g = load_gate()

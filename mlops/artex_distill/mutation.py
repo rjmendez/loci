@@ -15,9 +15,9 @@ from pathlib import Path
 from . import gate as G
 from .anchors import repo_file
 from .errors import ArtexDistillError
-from .rows_triage import GateCase, build_input
+from .rows_triage import GateCase, acceptance_matches, build_input
 
-NEGATIVE = ("byte_flip_in_span", "anchor_rename", "claim_key_change", "eligible_false", "spans_empty")
+NEGATIVE = ("byte_flip_in_span", "acceptance_changed", "anchor_rename", "claim_key_change", "eligible_false", "spans_empty")
 POSITIVE = ("trailing_ws_added", "crlf_converted", "untouched")
 _WS = b" \t\r\n\f\v"
 
@@ -118,6 +118,8 @@ def build(cases: list[GateCase], repo_root: Path, eval_dir: Path, split_of: dict
                     skip = "no_claim_key"
                 else:
                     goal["claim_key"] = _bump_hex(str(goal["claim_key"]).lower())
+            elif kind == "acceptance_changed":
+                goal["acceptance"] += " Require separate confirmation."
             elif kind == "eligible_false":
                 finding["pre_close_eligible"] = False
             elif kind == "spans_empty":
@@ -132,7 +134,8 @@ def build(cases: list[GateCase], repo_root: Path, eval_dir: Path, split_of: dict
                 raise ArtexDistillError(f"gate_selfcheck_failed: {kind} case {case_id} gave {got['action']}, "
                                         f"expected {expected}")
             ck = goal.get("claim_key")
-            meta = {"finding_id": finding["finding_id"], "anchor": finding_anchor,
+            meta = {"acceptance_matches": acceptance_matches(goal, finding),
+                    "finding_id": finding["finding_id"], "anchor": finding_anchor,
                     "claim_key": case.finding.get("claim_key") and str(case.finding["claim_key"]).lower(),
                     "pre_close_eligible": finding.get("pre_close_eligible") is True,
                     "evidence_unlinked": finding.get("evidence_unlinked") is True}
