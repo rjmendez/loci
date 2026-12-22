@@ -1,0 +1,22 @@
+# Operator decisions. Status -> decision enum; decision source -> "human" or a non-human label.
+# Only a source mapped to "human" yields a row; every other value (listed or not) is
+# non_human_decision. Map a value to "human" only after confirming the ARTEX code path that
+# writes it is an owner action. Values seen 2026-12-20: intercept_pending.decision_source
+# {rule, target}; both are automatic.
+schema = "artex-distill/decision-map/v1"
+
+[intercept_status]
+allowed = "approve"
+approved = "approve"
+denied = "deny"
+
+[pin_status]
+active = "pin"
+pinned = "pin"
+revoked = "revoke"
+
+[decision_source]
+rule = "rule"
+target = "target_gate"
+
+[pin_decided_from]

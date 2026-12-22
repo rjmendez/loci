@@ -3,8 +3,10 @@ import json
 import sys
 from pathlib import Path
 
+import pytest
+
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-import d10_shadow_report as R  # noqa: E402
+import d10_shadow_report as R
 
 
 def _row(call, inv, fid, cos_keep, mlp_keep, **kw):
@@ -86,3 +88,58 @@ def test_an_empty_log_reports_zeros(tmp_path):
     out = R.report(tmp_path / "missing.jsonl", tmp_path)
     assert out["n_rows"] == 0 and out["keep_vs_keep"]["agreement"] is None
     assert out["judge"]["cosine_coherence_on_judged_pairs"] is None
+
+
+@pytest.mark.parametrize("bad", [
+    {"shadow_errors_total": "unavailable"}, {"n_logged": None}, {"n_pairs": "4"},
+    {"n_logged": 5}, {"latency_us_per_pair": float("inf")}, {"latency_us_per_pair": True},
+    {"latency_us_per_pair": -1}, {"latency_us_per_pair": 10**400},
+    {"call_id": None}, {"cos_keep": "false"}, {"mlp_in_context": 1},
+])
+def test_bad_row_cannot_break_or_bias_a_valid_report(tmp_path, bad):
+    log = tmp_path / "shadow.jsonl"
+    good = _row("one", "demo", "first", True, False, lat=7, err=3)
+    other = _row("two", "demo", "second", False, True, lat=20, err=8)
+    _write(log, [good, other])
+    before = R.report(log, tmp_path)
+    assert before["n_rows"] == 2
+    assert before["latency_us_per_pair"]["max"] == 20
+    assert before["shadow_errors_total_max"] == 8
+    _write(log, [dict(other, **bad), good])
+    after = R.report(log, tmp_path)
+    assert after["n_rows"] == 1
+    assert after["invalid_shadow_rows"] == 1
+    assert after["keep_vs_keep"] == {"both_keep": 0, "both_drop": 0, "cosine_only_keep": 1,
+                                      "mlp_only_keep": 0, "agreement": 0.0}
+    assert after["latency_us_per_pair"] == {"p50": 7.0, "p95": 7.0, "max": 7.0}
+    assert after["shadow_errors_total_max"] == 3
+    assert json.loads(json.dumps(after, allow_nan=False))["n_calls"] == 1
+
+
+def test_reused_call_ids_preserve_investigation_boundaries(tmp_path):
+    log = tmp_path / "shadow.jsonl"
+    verdict = {"new_finding_id": "x", "neighbor_id": "y", "verdict": "agree", "judge_ok": True}
+    for inv in ("left", "right"):
+        _write(tmp_path / inv / "judge_verdicts.jsonl", [verdict])
+    rows = [_row("shared", "left", "x", True, True), _row("shared", "right", "y", True, False)]
+    _write(log, rows)
+    separate = R.report(log, tmp_path)
+    assert separate["n_calls"] == 2
+    assert separate["judge"]["by_verdict"]["agree"] == {"not_in_one_shadow_call": 2}
+    _write(log, [*rows, _row("shared", "right", "x", True, True)])
+    joined = R.report(log, tmp_path)
+    assert joined["judge"]["by_verdict"]["agree"] == {
+        "not_in_one_shadow_call": 1, "joined": 1, "cosine_both_keep": 1, "mlp_split": 1}
+
+
+def test_string_false_does_not_count_as_a_judgement(tmp_path):
+    log = tmp_path / "shadow.jsonl"
+    _write(log, [_row("a", "demo", "x", True, False), _row("a", "demo", "y", True, True)])
+    record = {"new_finding_id": "x", "neighbor_id": "y", "verdict": "agree"}
+    verdicts = tmp_path / "demo" / "judge_verdicts.jsonl"
+    _write(verdicts, [dict(record, judge_ok=True)])
+    assert R.report(log, tmp_path)["judge"]["cosine_coherence_on_judged_pairs"] == 1.0
+    _write(verdicts, [dict(record, judge_ok="false")])
+    judge = R.report(log, tmp_path)["judge"]
+    assert judge["cosine_coherence_on_judged_pairs"] is None
+    assert judge["by_verdict"] == {"no_verdict": {"joined": 1, "cosine_both_keep": 1, "mlp_split": 1}}

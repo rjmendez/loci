@@ -118,12 +118,13 @@ QDRANT      = os.environ.get("QDRANT_URL")
 QDRANT_KEY  = os.environ.get("QDRANT_API_KEY", "")
 def _embeddings_url() -> "str | None":
     """OLLAMA_BASE_URL is a bare host; MNEMOSYNE_EMBEDDING_API_URL (what the
-    Hermes profile sets) is already a full /v1 endpoint."""
-    base = os.environ.get("OLLAMA_BASE_URL")
-    if base:
-        return f"{base.rstrip('/')}/v1/embeddings"
+    Hermes profile sets) is already a full /v1 endpoint and wins when both are
+    set, as in pre_llm_grounding._embed_base_url, which searches these vectors."""
     api = os.environ.get("MNEMOSYNE_EMBEDDING_API_URL")
-    return f"{api.rstrip('/')}/embeddings" if api else None
+    if api:
+        return f"{api.rstrip('/')}/embeddings"
+    base = os.environ.get("OLLAMA_BASE_URL")
+    return f"{base.rstrip('/')}/v1/embeddings" if base else None
 
 
 OLLAMA      = _embeddings_url()
