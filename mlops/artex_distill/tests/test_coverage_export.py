@@ -43,7 +43,8 @@ def test_export_newest_live_only_and_forces_false(tmp_path):
     assert counts == {"findings": 5, "ingest_live": 3, "unstamped": 0, "divergence": 0, "emitted": 3,
                       "eligible": 1, "same_claim_dropped": 0}
     g1 = lines[0]
-    assert g1 == {"finding_id": "fid-004", "anchor": X.A1, "claim": X.QD1, "claim_key": "a1b2c3d4",
+    assert g1 == {"acceptance_id": "v1:" + hashlib.sha256(f"{X.M} cite the lines.".encode()).hexdigest(),
+                  "finding_id": "fid-004", "anchor": X.A1, "claim": X.QD1, "claim_key": "a1b2c3d4",
                   "pre_close_eligible": True, "span_shas": X.d_rows()[0]["span_shas"], "commit": X.COMMIT,
                   "repo": "fixture-fw", "subsystem": "zynq", "artex_task": 15, "artex_goal": 1501,
                   "evidence_unlinked": False, "verdict": f"{X.M} the clock divides 48000 by div"}
@@ -58,8 +59,8 @@ def test_export_newest_live_only_and_forces_false(tmp_path):
 
     # the exported file pre-closes a ck-bearing slate goal through the real slate_gate
     slate = tmp_path / "slate.txt"
-    slate.write_text(f"G1 | [ck:a1b2c3d4] {X.QD1} | Path: {X.A1} | Acceptance: -\n"
-                     f"G2 | [ck:f0f0f0f0] {X.QD2} | Path: {X.A2} | Acceptance: -\n", encoding="utf-8")
+    slate.write_text(f"G1 | [ck:a1b2c3d4] {X.QD1} | Path: {X.A1} | Acceptance: {X.M} cite the lines.\n"
+                     f"G2 | [ck:f0f0f0f0] {X.QD2} | Path: {X.A2} | Acceptance: {X.M} cite the lines.\n", encoding="utf-8")
     res = G.load_gate().gate(slate, out, sc.tree)
     assert [(c["gid"], c["finding_id"]) for c in res["covered"]] == [("G1", "fid-004")]
     assert [(lv["gid"], lv["reason"]) for lv in res["live"]] == [("G2", "no_eligible_match")]

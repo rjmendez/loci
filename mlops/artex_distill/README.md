@@ -4,6 +4,30 @@ Zero-LLM tools around ARTEX: SELECT-only extracts, recall into Loci, the scoreca
 goals left open or weakly proven into a draft slate for a person to review. Nothing here submits a goal to ARTEX.
 stdout carries counts and hashes only; text goes into files under the data dir.
 
+## When earlier evidence can close a goal
+
+An unchanged file alone cannot satisfy a revised criterion. Keep the original
+`acceptance_id` with each finding and the current `acceptance` with the goal.
+The ID is `v1:` plus SHA-256 of the trimmed, single-line UTF-8 criterion. Case,
+punctuation and internal whitespace are significant. An editor changing the
+criterion must leave the historical ID alone. Missing, placeholder, malformed,
+ambiguous or different criteria require review. A stable claim key never
+overrides that check. The triage input records only the match result.
+
+Ingest v4 reads the historical goal text and checks the registry criterion
+when present. Never backfill old findings from a newer slate. Preview changes
+before writing because the ingest key has changed. Older coverage without an
+ID remains useful for reference and cannot auto-close a goal with this gate.
+Update consumers before regenerating coverage. Check the gate digest on each
+consumer, including standalone copies. N-numbered rewrite requests stay out
+of submitted goals. The gate is a reuse check, not independent verification
+that the underlying evidence was sufficient.
+
+Run the acceptance and mutation fixtures before rollout. For each changed
+criterion, hold the artifact fixed and require review. Pair it with an
+unchanged positive control. Track false closures, missing criteria and
+unparsed goal IDs separately.
+
 ## Which tool for which work
 
 | Work | Tool |

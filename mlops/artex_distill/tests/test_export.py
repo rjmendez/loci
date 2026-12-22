@@ -39,7 +39,7 @@ def test_manifest_counts_are_exact(run):
     assert m["model_resolution"] == {
         hashlib.sha256(F.LOCAL_MODEL.encode()).hexdigest()[:16]: {"class": "local_open_weight", "calls": 4},
         hashlib.sha256(F.ROUTER_MODEL.encode()).hexdigest()[:16]: {"class": "router_mixed", "calls": 1}}
-    assert m["mutation"]["cases"] == 14 and m["mutation"]["gate_selfcheck"] == "pass"
+    assert m["mutation"]["cases"] == 16 and m["mutation"]["gate_selfcheck"] == "pass"
     assert m["gate"] == {"ready": True, "reasons": []}
     assert m["run_id"] == "r1"
 

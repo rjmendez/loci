@@ -11,7 +11,8 @@ SAFETY INVARIANT (spec 4c): a goal is pre-closed ONLY when ALL hold:
   (1) a coverage finding has pre_close_eligible == true,
   (2) the finding's anchor == the goal's anchor (file:symbol),
   (3) normalize(goal.question) == normalize(finding.claim)  -- the SAME question re-asked,
-  (4) EVERY stored span still hashes identically against the live staged tree.
+  (4) the recorded acceptance ID matches the current explicit criterion,
+  (5) EVERY stored span still hashes identically against the live staged tree.
 Any doubt -> live goal (re-derive). A false skip corrupts coverage; rework only costs tokens.
 
 ZERO-LLM: pure stdlib. No embeddings, no model calls. Exact hashing + string match only.
@@ -26,6 +27,7 @@ OUTPUT (stdout JSON): {covered:[{gid,question,finding_id}], live:[{gid,question,
 
 COVERAGE RECORD CONTRACT (each JSONL line; Cairn's ingest MUST emit these keys):
   {"finding_id": "...", "anchor": "file:symbol", "claim": "<goal question>",
+   "acceptance_id": "v1:<sha256 of the trimmed UTF-8 criterion>",
    "pre_close_eligible": true, "span_shas": [["path","Lstart-Lend","sha256hex"], ...],
    "commit": "65e11051...", "repo": "bma360dx-firmware"}
   span_shas MUST be computed with normalize_span() below; ingest and gate share it to avoid drift.
@@ -86,6 +88,16 @@ def normalize_claim(s: str) -> str:
 
 CK_RE = re.compile(r"^\s*\[ck:([0-9a-fA-F]{6,})\]\s*(.*)$")
 
+def acceptance_id(text):
+    """Versioned identity. Preserve case, punctuation and internal whitespace."""
+    if not isinstance(text, str) or len(text.splitlines()) != 1 or "\n" in text or "\r" in text:
+        return None
+    text = text.strip()
+    if text.casefold() in {"", "-", "n/a", "none", "unknown", "tbd"} or " | Acceptance:" in text:
+        return None
+    return "v1:" + hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
 def parse_slate(path: Path):
     """Yield {gid, question, anchor, claim_key} per goal line.
 
@@ -96,22 +108,26 @@ def parse_slate(path: Path):
     carries a stable claim_key that survives the planner rewording the prose."""
     goals = []
     for line in path.read_text(encoding="utf-8").splitlines():
-        if not re.match(r"^\s*G\d+\s*\|", line):
+        if not re.match(r"^\s*[A-Za-z]{1,4}\d+\s*\|", line):
             continue
         gid = line.split("|", 1)[0].strip()
+        # next_slate reserves N<n> for held rewrite requests, never submitted goals.
+        if re.fullmatch(r"[Nn]\d+", gid):
+            continue
         if " | Path:" not in line:
             goals.append({"gid": gid, "question": line.split("|", 1)[-1].strip(),
                           "anchor": "", "claim_key": None, "malformed": True})
             continue
         before_path, after_path = line.split(" | Path:", 1)
         question = before_path.split("|", 1)[1].strip()  # everything after the gid pipe
-        anchor = after_path.split(" | Acceptance:", 1)[0].strip().rstrip(" .")
+        anchor, _, criterion = after_path.partition(" | Acceptance:")
+        anchor = anchor.strip().rstrip(" .")
         ck = None
         m = CK_RE.match(question)
         if m:
             ck, question = m.group(1).lower(), m.group(2).strip()
         goals.append({"gid": gid, "question": question, "anchor": anchor,
-                      "claim_key": ck, "malformed": not bool(anchor)})
+                      "claim_key": ck, "acceptance_id": acceptance_id(criterion), "malformed": not bool(anchor)})
     return goals
 
 
@@ -136,7 +152,9 @@ def gate(slate_path, coverage_path, repo_root):
     # claim_key (survives planner rewording) or the normalized prose (legacy).
     idx = {}
     for r in coverage:
-        if not r.get("pre_close_eligible"):
+        if not isinstance(r.get("finding_id"), str) or not r["finding_id"].strip():
+            continue
+        if r.get("pre_close_eligible") is not True:
             continue
         anchor = r.get("anchor", "")
         if not anchor:
@@ -160,8 +178,10 @@ def gate(slate_path, coverage_path, repo_root):
         else:
             key = (g["anchor"], "q:" + normalize_claim(g["question"]))
         cands = idx.get(key, [])
+        compatible = [r for r in cands if g["acceptance_id"] and
+                      r.get("acceptance_id") == g["acceptance_id"]]
         hit = None
-        for r in cands:
+        for r in compatible:
             spans = r.get("span_shas") or []
             if not spans:
                 continue  # eligible record must carry spans; empty -> cannot verify -> skip
@@ -172,7 +192,8 @@ def gate(slate_path, coverage_path, repo_root):
             covered.append({"gid": g["gid"], "question": g["question"],
                             "finding_id": hit.get("finding_id"), "anchor": g["anchor"]})
         else:
-            reason = "no_eligible_match" if not cands else "span_changed_or_unverifiable"
+            reason = ("no_eligible_match" if not cands else
+                      "acceptance_missing_or_changed" if not compatible else "span_changed_or_unverifiable")
             live.append({"gid": g["gid"], "question": g["question"],
                          "anchor": g["anchor"], "reason": reason})
 

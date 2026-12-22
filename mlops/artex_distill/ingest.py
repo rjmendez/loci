@@ -45,7 +45,7 @@ from .rows_common import dumps
 
 MAP_SCHEMA = "artex-distill/ingest-map/v1"
 GOAL_MAP_SCHEMA = "artex-distill/goal-map/v1"
-KEY_SCHEMA = "artex-ingest/v3"
+KEY_SCHEMA = "artex-ingest/v4"
 TABLES = ("tasks", "ingest_nodes", "activity_links")
 KINDS = ("text", "image")
 VERDICT_KINDS = ("stamped", "recall_ambiguous", "evidence_unlinked", "recall_unreproduced", "divergence")
@@ -248,7 +248,8 @@ def serves(summary: str | None, goal_id: int) -> bool:
 
 
 def ingest_key(rec: Mapping) -> str:
-    body = {"schema": KEY_SCHEMA, "repo": rec["repo"], "commit": rec["commit"], "registry": rec["registry"],
+    body = {"schema": KEY_SCHEMA, "acceptance_id": rec.get("acceptance_id"),
+            "repo": rec["repo"], "commit": rec["commit"], "registry": rec["registry"],
             "claim_key": rec["claim_key"], "anchor": rec["anchor"],
             "span_shas": sorted(rec["span_shas"]), "artex_task": rec["artex_task"],
             "artex_goal": rec["artex_goal"], "pre_close_eligible": rec["pre_close_eligible"],
@@ -478,6 +479,13 @@ def _slate(entry: SlateEntry, exploration: int, rows: list[Mapping], nodes: list
             if kind == "stamped" and not (image_ok and not span_fail):
                 kind = "recall_unreproduced"
         reasons = []
+        # Bind the criterion actually asked. Never backfill missing evidence from today's registry.
+        parts = re.split(r"(?<!\S)Acceptance:", str(goal.get("goal_text") or ""))
+        criterion = g.acceptance_id(parts[1]) if len(parts) == 2 else None
+        if not criterion:
+            reasons.append("missing_acceptance")
+        elif "acceptance" in row and criterion != g.acceptance_id(row["acceptance"]):
+            reasons.append("acceptance_mismatch")
         if span_fail:
             reasons.append("span_mismatch")
         if not anchor_ok:
@@ -492,7 +500,7 @@ def _slate(entry: SlateEntry, exploration: int, rows: list[Mapping], nodes: list
             reasons.append("no_goal_level_fact")
         if not image_ok:
             reasons.append("image_not_reproduced")
-        stamped = dict(base, gid=row.get("gid"), claim_key=row.get("claim_key"), anchor=anchor,
+        stamped = dict(base, acceptance_id=criterion, gid=row.get("gid"), claim_key=row.get("claim_key"), anchor=anchor,
                        claim=row.get("question"), span_shas=spans, repo=row.get("repo"),
                        subsystem=subsystem_of(anchor_file(tree, anchor)) if anchor else None)
         stamped["span_fail"] = span_fail
