@@ -32,16 +32,30 @@ class RouterSources:
     artex: dict[str, list[dict]] = field(default_factory=dict)
     artex_meta: dict[str, dict] = field(default_factory=dict)       # {table: {rows, extract_sha256}}
     ledger: JsonlSource | None = None
+    ledger_rotations: list[JsonlSource] = field(default_factory=list)   # rotated-out siblings, oldest first
     shadow: list[JsonlSource] = field(default_factory=list)
     governor: JsonlSource | None = None
     coverage: JsonlSource | None = None
     absent: list[str] = field(default_factory=list)                 # optional inputs that did not exist
 
+    def ledger_rows(self) -> list[dict]:
+        """The ledger join pool: current file plus every rotated-out sibling read this run."""
+        rows = list(self.ledger.rows) if self.ledger is not None else []
+        for r in self.ledger_rotations:
+            rows.extend(r.rows)
+        return rows
+
+    def ledger_bad_lines(self) -> int:
+        n = self.ledger.bad_lines if self.ledger is not None else 0
+        return n + sum(r.bad_lines for r in self.ledger_rotations)
+
     def manifest(self) -> dict:
         def m(s: JsonlSource | None) -> dict | None:
             return None if s is None else {"file": s.path.name, "lines": s.lines, "rows": len(s.rows),
                                            "bad_json": s.bad_lines, "sha256": s.sha256}
-        return {"artex": self.artex_meta, "ledger": m(self.ledger), "shadow": [m(s) for s in self.shadow],
+        return {"artex": self.artex_meta, "ledger": m(self.ledger),
+                "ledger_rotations": [m(s) for s in self.ledger_rotations],
+                "shadow": [m(s) for s in self.shadow],
                 "governor_audit": m(self.governor), "coverage": m(self.coverage), "absent": sorted(self.absent)}
 
 
@@ -53,9 +67,22 @@ def _copy(src: Path, raw: Path, name: str) -> Path:
     return dst
 
 
+def _rotation_siblings(path: Path, max_rotations: int) -> list[Path]:
+    """Numbered rotation siblings of ``path`` (``<path>.1``, ``<path>.2``, ...), the standard logrotate
+    scheme observed on the live litellm cost ledger. Stops at the first missing number, so a gap in the
+    numbering (which logrotate never produces) is not read past."""
+    found = []
+    for i in range(1, max_rotations + 1):
+        p = path.with_name(path.name + f".{i}")
+        if not p.is_file():
+            break
+        found.append(p)
+    return found
+
+
 def load_sources(raw: Path, runner: Runner, psql: Sequence[str] | None, timeout_s: float, *,
                  ledger: Path, shadows: Sequence[Path], governor: Path | None,
-                 coverage: Path | None) -> RouterSources:
+                 coverage: Path | None, ledger_max_rotations: int = 5) -> RouterSources:
     raw = Path(raw)
     raw.mkdir(parents=True, exist_ok=True)
     out = RouterSources()
@@ -64,6 +91,9 @@ def load_sources(raw: Path, runner: Runner, psql: Sequence[str] | None, timeout_
     if not Path(ledger).is_file():
         raise ArtexDistillError("ledger: file not found")
     out.ledger = read_jsonl_counted(_copy(Path(ledger), raw, "loci_cost_ledger.jsonl"), "cost_ledger")
+    for i, p in enumerate(_rotation_siblings(Path(ledger), ledger_max_rotations), start=1):
+        out.ledger_rotations.append(read_jsonl_counted(
+            _copy(p, raw, f"loci_cost_ledger.jsonl.{i}"), f"cost_ledger.{i}"))
     for i, p in enumerate(shadows):
         if not Path(p).is_file():
             out.absent.append(f"shadow[{i}]")
