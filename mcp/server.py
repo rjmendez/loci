@@ -9854,6 +9854,25 @@ def _rag_record_access(results: list[dict], query: str) -> None:
             logger.debug("rag access-log write-back failed for %s: %r", r.get("id"), exc)
 
 
+_DEGENERATE_QUERY_RUN = 5
+
+
+def _degenerate_query_token(query: str, run: int = _DEGENERATE_QUERY_RUN) -> Optional[str]:
+    """The whitespace-split token repeated >= ``run`` times consecutively in ``query``, or ``None``.
+
+    Catches a caller building a query by concatenating per-item labels without deduplicating
+    (e.g. one label per row of a batch where most rows share a verdict): the symptom is the same
+    word repeated many times in a row, never a useful match, and it still pays for a real search.
+    """
+    tokens = query.split()
+    streak = 1
+    for prev, cur in zip(tokens, tokens[1:]):
+        streak = streak + 1 if cur == prev else 1
+        if streak >= run:
+            return cur
+    return None
+
+
 @mcp.tool()
 @_quarantine_filtered
 def rag_context_search(
@@ -9885,7 +9904,9 @@ def rag_context_search(
     and irrelevant.
 
     Args:
-        query: Natural language search query.
+        query: Natural language search query. Rejected with an error (no search run) if any
+            whitespace-split token repeats 5+ times in a row -- a caller building a query by
+            concatenating per-item labels without deduplicating them, never a useful match.
         limit: Results per collection (default 10).
         collections: Override the collection list. The default is
             ``[QDRANT_COLLECTION_PREFIX] + [CODE_CHUNKS_COLLECTION if set] +
@@ -9918,6 +9939,19 @@ def rag_context_search(
     """
     if not query or not query.strip():
         return json.dumps({"error": "query must not be empty", "results": [], "query": query})
+
+    _repeated_token = _degenerate_query_token(query)
+    if _repeated_token is not None:
+        logger.warning(
+            "rag_context_search: rejected degenerate query (token %r repeats %d+ times in a row): %r",
+            _repeated_token, _DEGENERATE_QUERY_RUN, query[:200],
+        )
+        return json.dumps({
+            "error": f"query rejected: token {_repeated_token!r} repeats {_DEGENERATE_QUERY_RUN}+ times in "
+                     "a row. The caller likely built this query by concatenating per-item labels without "
+                     "deduplicating them; dedupe the terms (e.g. dict.fromkeys()) before searching.",
+            "results": [], "query": query,
+        })
 
     if exclude_types is None:
         exclude_types = ["gps_trajectory"]
