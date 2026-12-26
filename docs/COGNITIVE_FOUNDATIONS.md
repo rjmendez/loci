@@ -166,13 +166,16 @@ Qdrant point. On selection, a `PHERO_DEPOSIT` amount is added to the point's pay
 (fire-and-forget, 0.5s timeout). On scoring, effective pheromone after exponential
 evaporation boosts the hit's multi-signal score by `PHERO_BETA * log1p(phero)`.
 
+The boost and the deposit are off by default: exposure that reinforces itself has no
+measured benefit yet.
+
 **Pheromone parameters:**
 
 | Env var | Default | Purpose |
 |---|---|---|
-| `HOOK_PHERO_BETA` | `0.08` | Score boost coefficient per unit of effective pheromone |
+| `HOOK_PHERO_BETA` | `0` (on: `0.08`) | Score boost coefficient per unit of effective pheromone |
 | `HOOK_PHERO_HALFLIFE_H` | `24` | Pheromone half-life in hours (evaporation rate) |
-| `HOOK_PHERO_DEPOSIT` | `1.0` | Amount deposited per retrieval event |
+| `HOOK_PHERO_DEPOSIT` | `0` (on: `1.0`) | Amount deposited per retrieval event; `0` writes nothing |
 | `HOOK_PHERO_EPSILON` | `0.05` | ε-exploration probability for MMR's final slot |
 
 Pheromone deposit is currently applied only to the `loci_memory` collection, whose points
