@@ -491,6 +491,104 @@ fail-open and silent when idle.
 
 ---
 
+## Memory use fold and revocation list (scheduled tasks)
+
+These Windows scheduled tasks are separate from `cron/jobs.json`. They run from a detached
+checkout of this repo (`$env:LOCI_OPS` below). Registering one is the operator's step;
+nothing in the repo does it.
+
+| Task | When | Runs |
+|---|---|---|
+| `Loci-RevocationList` | every 15 min | `scripts/build_revocation_list.py --memory-dir <store> --check-fold` |
+| `Loci-MemoryUseFold` | nightly, 03:40 | `scripts/memory_use_fold.py --memory-dir <store> ...` |
+| `Loci-PolicyEvolve` | **disabled** | nightly policy evolution. Its only automatic reward was "the call returned text". The fold writes `policy_evolve: "disabled"` as a constant and does not ask the scheduler. Re-enable with `Enable-ScheduledTask -TaskName Loci-PolicyEvolve`. |
+
+`<store>` is the server's `memory-sessions` directory. Both scripts write beside the
+server's other logs, in `<store>\..\instrumentation`. The fold needs an interpreter that has
+the `mcp` SDK, and reaches Loci through `mcpServers.loci` in `~/.claude.json`.
+
+```powershell
+$py   = (Get-Command python).Source
+$mem  = "$env:USERPROFILE\.loci\memory-sessions"
+$fold = "$env:LOCI_OPS\scripts\memory_use_fold.py --memory-dir $mem" +
+  " --hook-path <installed pre_llm_grounding.py>" +
+  " --deploy-repo $env:LOCI_OPS --deploy-server <server checkout>" +
+  " --deploy-settings $env:USERPROFILE\.claude\settings.json" +
+  " --deploy-hooks-dir <installed hooks dir> --deploy-wrapper <installed run_hook.py>" +
+  " --deploy-ingest <ARTEX ingest worktree> --deploy-cli-bridge <cli-bridge checkout>"
+$act = New-ScheduledTaskAction -Execute $py -Argument $fold
+$trg = New-ScheduledTaskTrigger -Daily -At 03:40
+Register-ScheduledTask -TaskName "Loci-MemoryUseFold" -Action $act -Trigger $trg
+```
+
+Run the fold once by hand before adding `--check-fold` to `Loci-RevocationList`: a store
+with no fold row counts as stale. The `deploy` numbers compare against `origin/main` as
+`--deploy-repo` last fetched it, and are `null` unless every `--deploy-*` path is given.
+Without `--hook-path` the revocation probe does not run and `revocation_probe` is `null`.
+
+Undo: `Unregister-ScheduledTask -TaskName Loci-MemoryUseFold`, and remove `--check-fold`.
+
+### What the fold reports
+
+One row per run is appended to `memory_use_weekly.jsonl`, covering the 7 days up to the
+run and labelled with the run's ISO week. Read the last row of each week.
+
+- **Use** is a `cited` parent or an `investigation_pre_answer_check` support ref naming an
+  injected id, later than the injection and within 7 days. It credits the latest earlier
+  injection of that id. Contradiction refs are counted as `contradicted_items`, never as
+  use. Citations from automated investigations, revoked ids and subagent injections (no
+  use can be observed there) are left out.
+- **`use_rate` is a lower bound.** A finding can only be cited from its own investigation,
+  so an injected item from another investigation can hardly be cited. Read every rate with
+  the counts beside it (`used_items` / `use_eligible_items`, and `eligible` / `used` per
+  tier). `use_rate` is `null`, never 0, when there is no usable log.
+- **Leaks** are injected items that were retracted or superseded at the time of injection,
+  according to `retractions.jsonl`, `findings.jsonl` and `finding_updates.jsonl`.
+- **`revocation_probe`** searches for up to 20 retracted and 20 superseded findings by
+  their own text, with the installed hook's search and drop functions.
+- `would_suppress.jsonl` lists ids injected 20 times or more in 28 days and never used.
+  Nothing acts on it. `HOOK_NEVER_SUPPRESS_INVESTIGATIONS` (default `bma360-coordination`)
+  exempts investigations.
+- `memory_use_state.json` holds the rows already read, so log rotation loses nothing.
+
+The script prints `{"log_path", "rows_read", "state"}`. Exit 0 is ok; 1 means a gap could
+not be stored or the probe could not search; 2 means no usable log (`log_missing`, or
+`no_injection_rows` when there is no `turn_end` in 48 h) or an unreadable store.
+
+### Thresholds and gaps
+
+The thresholds are constants in `scripts/memory_use_fold.py`. A breach stores one `gap`
+in `loci-loop-gaps`, counts only, tagged `metric-<name>`: one open per tag, at most 5 new
+per run.
+
+| Gap | Opens when |
+|---|---|
+| `metric-leaks` | any leak |
+| `metric-revocation_probe` | the probe got a revoked finding back |
+| `metric-state` | `log_missing` or `no_injection_rows` |
+| `metric-revocation_list` | the hook's list was stale or missing on more than 5% of `turn_end` rows |
+| `metric-hook_no_end` | `hook_no_end` + `hook_unreachable` over 10% of turns. `hook_no_end` is a `turn_start` with no `turn_end` within 120 s; why is not known |
+| `metric-use_rate` | below half the median of the previous 4 weeks, with 300 or more injected items |
+| `metric-search_probe` | fewer than 90% of search rows identified (`null` until the server returns `provenance_summary`) |
+| `metric-deploy` | the server more than 20 commits behind, or a hook or the wrapper not matching |
+| `metric-pool` | a model pool arm under 90% ok over 200 or more calls |
+| `metric-fold-stale` | no fold row for 48 h (stored by `--check-fold`, since the fold cannot report its own absence) |
+
+The ARTEX scorecard holds its own gap (`metric-artex-unanswered-worse`), and the
+reflection loop's gaps are tagged `recurring-signature`.
+
+**Survey query** — every open loop gap:
+
+```
+investigation_load("loci-loop-gaps", resolution="open")
+```
+
+The `resolution` argument of `investigation_load` ships with the server-side revocation
+change; on a server without it, load without the argument and skip resolved entries. Close
+a gap with `finding_resolve` once the cause is fixed; no code closes one of these.
+
+---
+
 ## Passive grooming tier
 
 `scripts/loci_groom.py` holds eight passes: `index`, `tags`, `recall`, `knn_tags`,
