@@ -150,7 +150,7 @@ When an IP, hostname, hash, CVE, or domain shows up:
 - **Retrieval-only agents (read access):** `rag_context_search`, `memory_route`, `memory_hints`, `investigation_entity_lookup`, `investigation_related_cases`.
 - **Verification agents (trust gates):** `verify_finding`, `investigation_verify_all`, `memory_self_check`, `conflict_resolve`.
 - **Code-aware agents:** `code_graph_ingest`, `symbol_impact`, `impact_report`, `investigation_code_briefing`, `related_investigations_via_code`.
-- **Reflection / self-improvement:** `reflection_loop_seed`, `reflection_loop_tick`, `memory_consolidate`, `memory_promote` / `memory_demote`.
+- **Reflection / self-improvement:** `reflection_loop_seed`, `reflection_loop_tick`, `memory_consolidate`, `memory_promote` / `memory_demote`. A tick stores no per-file rows by default: recurring structured errors become `gap` findings in `loci-loop-gaps`. Resolve one with `finding_resolve` (`fixed`, `wontfix` or `intentional`); the loop itself never resolves a gap.
 
 ## Working with other agents
 
