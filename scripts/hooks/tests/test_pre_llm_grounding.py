@@ -26,6 +26,9 @@ import math
 import os
 import pathlib
 import builtins
+import hashlib
+import random
+import re
 import shutil
 import subprocess
 import sys
@@ -2647,3 +2650,364 @@ def test_install_sh_deploys_a_hook_that_still_imports(box, tmp_path):
              "CLAUDE_SETTINGS": str(tmp_path / "settings.json")})
     assert done.returncode == 0, done.stderr
     assert box.resolve(hook_path=dest / HOOK_PATH.name) == UNRESOLVED
+
+
+# ---------------------------------------------------------------------------
+# injection log
+# ---------------------------------------------------------------------------
+
+PROMPT = "tell zeppelin status"
+ALPHA = "kestrel nests above the northern gate"
+LANTERN = "harbour lantern burns whale oil"
+VIOLIN = "quartz violin hums in winter"
+TEAPOT = "copper teapot sits on the sill"
+RETRACTED_TEXT = "retracted marmalade statement"
+SUPERSEDED_TEXT = "superseded porcupine statement"
+OLD_CLAIM = "An old   Mnemosyne claim"
+SESSION_HASH = "6a840baf5d8c3ff2"  # sha256(b"s-1")[:16]
+NO_DROPS = {"retracted": 0, "superseded": 0, "text_match": 0, "source": {}}
+
+
+def _log_file(memory_dir):
+    return pathlib.Path(memory_dir).parent / "instrumentation" / "memory_use_hook.jsonl"
+
+
+def _rows(memory_dir):
+    return [json.loads(ln) for ln in _log_file(memory_dir).read_text("utf-8").splitlines()]
+
+
+def _strip_volatile(rows):
+    """Check the per-run values' shape, then remove them."""
+    assert rows[0]["event_id"] == rows[-1]["event_id"]
+    for row in rows:
+        assert re.fullmatch(r"[0-9a-f]{16}", row.pop("event_id"))
+        assert datetime.fromisoformat(row.pop("ts")).utcoffset() == timedelta(0)
+    return rows
+
+
+def _script_sha():
+    return hashlib.sha256(HOOK_PATH.read_bytes()).hexdigest()[:12]
+
+
+def _candidate(c, pid, th, s, ms, rank, inv="", src="", tier="", explored=False):
+    return {"c": c, "id": pid, "inv": inv, "src": src, "tier": tier, "th": th, "s": s, "ms": ms,
+            "ph": 0.0, "sel": rank is not None, "rank": rank, "explored": explored}
+
+
+def _start(event="UserPromptSubmit", session=SESSION_HASH):
+    return {"schema": 1, "event": "turn_start", "session": session, "host_event": event}
+
+
+def _end(outcome, event="UserPromptSubmit", session=SESSION_HASH, **over):
+    row = {"schema": 1, "event": "turn_end", "session": session, "host_event": event,
+           "observer": event == "UserPromptSubmit", "hook_sha": _script_sha(), "arm": "A",
+           "ranker": "v3", "block_format": 1, "outcome": outcome, "reason": "",
+           "revocation": {"list": "ok", "dropped": NO_DROPS}, "fallback": False,
+           "epsilon": 0.05, "pool_size": 0, "candidates": []}
+    row.update(over)
+    return row
+
+
+def _acceptance_turn(tmp_path, monkeypatch, env=None):
+    """One turn with three listed ids, one listed id-less text and one hit too many."""
+    monkeypatch.setattr(random, "random", lambda: 0.99)  # no exploration
+    memory = write_list(tmp_path, ids={"f-ret": "r", "f-sup": "s", "f-sup2": "s"},
+                        texts=["an old mnemosyne claim"])
+    h = load_hook({"LOCI_MEMORY_DIR": str(memory), **(env or {})})
+    points = [
+        _memory_point("f-a", ALPHA, {"investigation_id": "inv-alpha", "source": "investigation_store",
+                                     "evidence_provenance_tier": "tool_verified"}),
+        _memory_point("f-b", LANTERN, score=0.8),
+        _memory_point("f-c", TEAPOT, score=0.6),
+        _memory_point("f-ret", RETRACTED_TEXT, score=0.97),
+        _memory_point("f-sup", SUPERSEDED_TEXT, score=0.96),
+        _memory_point("f-sup2", SUPERSEDED_TEXT + " again", score=0.95),
+    ]
+    mnemosyne = [
+        {"id": "mn-1", "score": 0.85, "payload": {"content": VIOLIN, "importance": 0.9,
+                                                  "source": "note"}},
+        {"id": "mn-2", "score": 0.95, "payload": {"content": OLD_CLAIM, "importance": 0.9}},
+    ]
+    context, _ = _turn(h, points, prompt=PROMPT, mnemosyne=mnemosyne)
+    return memory, context
+
+
+def test_one_turn_writes_exactly_these_two_rows(tmp_path, monkeypatch):
+    memory, context = _acceptance_turn(tmp_path, monkeypatch)
+    assert _lines(context) == [f"[loci-memory|0.90] {ALPHA}", f"[mnemosyne|0.85] {VIOLIN}",
+                               f"[loci-memory|0.80] {LANTERN}"]
+    assert _strip_volatile(_rows(memory)) == [
+        _start(),
+        _end("injected", pool_size=4,
+             revocation={"list": "ok", "dropped": {"retracted": 1, "superseded": 2,
+                                                   "text_match": 1, "source": {}}},
+             candidates=[
+                 _candidate("loci_memory", "f-a", "0cb1ab16215e000a", 0.9, 0.7, 0,
+                            inv="inv-alpha", src="investigation_store", tier="tool_verified"),
+                 _candidate("mnemosyne", "", "de26500750d73d09", 0.85, 0.6775, 1, src="note"),
+                 _candidate("loci_memory", "f-b", "d9db105d1e2b5a4a", 0.8, 0.655, 2),
+                 _candidate("loci_memory", "f-c", "8d650fa56bce3fd2", 0.6, 0.565, None),
+             ]),
+    ]
+
+
+def test_no_prompt_or_candidate_text_reaches_the_log(tmp_path, monkeypatch):
+    memory, context = _acceptance_turn(tmp_path, monkeypatch)
+    assert ALPHA in context  # the text was there to be logged
+    text = _log_file(memory).read_text("utf-8").lower()
+    for secret in (ALPHA, LANTERN, VIOLIN, TEAPOT, RETRACTED_TEXT, SUPERSEDED_TEXT, OLD_CLAIM,
+                   PROMPT, "kestrel", "zeppelin", "marmalade", "s-1\""):
+        assert secret.lower() not in text
+    assert text.count("\n") == 2
+
+
+def _many_points(n):
+    return [_memory_point(f"p-{i:02d}", f"word{i:02d}alpha", score=(99 - i) / 100) for i in range(n)]
+
+
+@pytest.mark.parametrize("epsilon,injected,logged", [
+    ("1", ["p-00", "p-01", "p-19"], [f"p-{i:02d}" for i in range(15)] + ["p-19"]),
+    ("0", ["p-00", "p-01", "p-02"], [f"p-{i:02d}" for i in range(16)]),
+])
+def test_sixteen_candidates_keep_the_injected_and_explored_ones(tmp_path, monkeypatch, epsilon,
+                                                                 injected, logged):
+    monkeypatch.setattr(random, "random", lambda: 0.0)
+    monkeypatch.setattr(random, "choice", lambda seq: seq[-1])
+    memory = write_list(tmp_path)
+    h = load_hook({"LOCI_MEMORY_DIR": str(memory), "HOOK_PHERO_EPSILON": epsilon})
+    _turn(h, _many_points(20))
+    end = _rows(memory)[-1]
+    assert (end["epsilon"], end["pool_size"]) == (float(epsilon), 20)
+    assert [c["id"] for c in end["candidates"]] == logged
+    assert [c["id"] for c in sorted((c for c in end["candidates"] if c["sel"]),
+                                    key=lambda c: c["rank"])] == injected
+    assert [c["id"] for c in end["candidates"] if c["explored"]] == (
+        ["p-19"] if epsilon == "1" else [])
+
+
+def test_the_pheromone_share_of_the_score_is_logged(tmp_path):
+    memory = write_list(tmp_path)
+    h = load_hook({"LOCI_MEMORY_DIR": str(memory), "HOOK_PHERO_BETA": "0.08"})
+    _turn(h, [_memory_point("p-1", ALPHA, {"pheromone": 3.0})])
+    [candidate] = _rows(memory)[-1]["candidates"]
+    assert (candidate["ph"], candidate["ms"]) == (0.1109, 0.8109)  # 0.08 * ln(4), 0.7 + that
+
+
+@pytest.mark.parametrize("event", ["SubagentStart", "UserPromptSubmit"])
+def test_subagent_turn(tmp_path, event):
+    """SubagentStart rows have no use observer; the twin payload event is the control."""
+    memory = write_list(tmp_path)
+    h = load_hook({"LOCI_MEMORY_DIR": str(memory)})
+    h._embed = lambda t: [0.1]
+    h._load_rules_summary = lambda: ""
+    calls = fake_urlopen(h, _hit_response([_memory_point("p-1", ALPHA),
+                                           _memory_point("p-2", LANTERN, score=0.8),
+                                           _memory_point("p-3", TEAPOT, score=0.6)]))
+    try:
+        run_main(h, {"hook_event_name": event, "prompt": PROMPT, "session_id": "s-1"},
+                 env={"HERMES_SUBAGENT": "1"} if event == "SubagentStart" else {})
+    finally:
+        calls.stop()
+    rows = _strip_volatile(_rows(memory))
+    assert rows[0] == _start(event)
+    assert (rows[1]["observer"], rows[1]["outcome"]) == (event == "UserPromptSubmit", "injected")
+    if event == "SubagentStart":
+        assert (rows[1]["epsilon"], rows[1]["pool_size"]) == (0.0, 3)
+        assert [(c["id"], c["sel"], c["rank"]) for c in rows[1]["candidates"]] == [
+            ("p-1", True, 0), ("p-2", True, 1), ("p-3", False, None)]
+
+
+@pytest.mark.parametrize("payload,env,reason,printed", [
+    ({"hook_event_name": "SubagentStart"}, {}, "no_prompt", False),
+    ({"hook_event_name": "UserPromptSubmit", "prompt": "  "}, {}, "no_prompt", False),
+    ({"hook_event_name": "UserPromptSubmit", "prompt": "<task-notification>x"}, {},
+     "automated", False),
+    ({"hook_event_name": "UserPromptSubmit", "prompt": "/help"}, {}, "navigation", False),
+    ({"hook_event_name": "UserPromptSubmit", "prompt": "q"}, {"HOOK_INJECT_MODE": "off"},
+     "inject_off", True),
+])
+def test_skipped_turns_say_why(tmp_path, payload, env, reason, printed):
+    memory = write_list(tmp_path)
+    h = load_hook({"LOCI_MEMORY_DIR": str(memory), **env})
+    h._load_rules_summary = lambda: ""
+    _, out = run_main(h, {**payload, "session_id": "s-1"})
+    assert bool(out) is printed
+    event = payload["hook_event_name"]
+    assert _strip_volatile(_rows(memory)) == [
+        _start(event),
+        _end("skipped", event, reason=reason, revocation={"list": "", "dropped": NO_DROPS},
+             epsilon=0.0),
+    ]
+
+
+def _scenario(name, h):
+    """Drive one outcome; returns the hook's stdout."""
+    h._load_rules_summary = lambda: ""
+    h._embed = lambda t: None if name in ("unavailable", "fallback", "sub_unavailable") else [0.1]
+    h._beam_fallback = lambda q: (
+        [{"collection": "mnemosyne_beam", "score": 0.8, "importance": 0.5, "fused": 0.4,
+          "content": VIOLIN}] if name in ("fallback", "all_down") else [])
+
+    def respond(req):
+        col = req.full_url.split("/")[-3]
+        if name == "all_down" or (name == "incomplete" and col == "loci_memory"):
+            return OSError("down")
+        hit = name in ("injected", "sub_injected") and col == "loci_memory"
+        return _hit_response([_memory_point("p-1", ALPHA)] if hit else [])
+
+    calls = fake_urlopen(h, respond)
+    event = "SubagentStart" if name.startswith("sub_") else "UserPromptSubmit"
+    try:
+        _, out = run_main(h, {"hook_event_name": event, "prompt": PROMPT, "session_id": "s-1"})
+    finally:
+        calls.stop()
+    return out
+
+
+SCENARIOS = {  # name: (outcome, fallback, candidate ids)
+    "injected": ("injected", False, ["p-1"]),
+    "no_match": ("no_match", False, []),
+    "incomplete": ("incomplete", False, []),
+    "unavailable": ("unavailable", True, []),
+    "fallback": ("injected", True, [""]),
+    "all_down": ("injected", True, [""]),
+    "sub_injected": ("injected", False, ["p-1"]),
+    "sub_no_match": ("no_match", False, []),
+    "sub_unavailable": ("unavailable", True, []),
+}
+
+
+@pytest.mark.parametrize("name", SCENARIOS)
+def test_outcome_of_the_turn(tmp_path, name):
+    memory = write_list(tmp_path)
+    _scenario(name, load_hook({"LOCI_MEMORY_DIR": str(memory)}))
+    start, end = _rows(memory)
+    assert (start["event"], end["event"]) == ("turn_start", "turn_end")
+    assert (end["outcome"], end["fallback"], [c["id"] for c in end["candidates"]]) == SCENARIOS[name]
+    assert end["revocation"]["list"] == "ok"
+
+
+def test_an_unscored_fallback_row_has_no_ranker_score(tmp_path):
+    memory = write_list(tmp_path)
+    _scenario("fallback", load_hook({"LOCI_MEMORY_DIR": str(memory)}))
+    assert _rows(memory)[-1]["candidates"] == [
+        _candidate("mnemosyne_beam", "", "de26500750d73d09", 0.8, None, 0)]
+
+
+@pytest.mark.parametrize("name", SCENARIOS)
+def test_logging_does_not_change_stdout(tmp_path, name):
+    outputs = {}
+    for flag in ("1", "0"):
+        memory = write_list(tmp_path / flag)
+        h = load_hook({"LOCI_MEMORY_DIR": str(memory), "HOOK_USE_LOG": flag,
+                       "HOOK_RECENT_TTL_S": "0"})
+        outputs[flag] = _scenario(name, h).encode("utf-8")
+        assert _log_file(memory).exists() is (flag == "1")
+    assert outputs["1"] == outputs["0"]
+    assert outputs["1"].startswith(b'{"hookSpecificOutput"')
+
+
+def test_a_hit_held_back_as_recent_is_logged_as_not_injected(tmp_path):
+    memory = write_list(tmp_path)
+    h = load_hook({"LOCI_MEMORY_DIR": str(memory)})
+    _turn(h, [ROW])
+    _turn(h, [ROW])
+    ends = [r for r in _rows(memory) if r["event"] == "turn_end"]
+    assert [(e["outcome"], e["pool_size"], e["candidates"][0]["sel"], e["candidates"][0]["rank"])
+            for e in ends] == [("injected", 1, True, 0), ("no_match", 1, False, None)]
+    assert len({e["event_id"] for e in ends}) == 2
+
+
+@pytest.mark.parametrize("age_h,env,status", [
+    (None, {}, "missing"), (49, {}, "stale"), (1, {}, "ok"),
+    (1, {"HOOK_REVOCATION_FILTER": "0"}, "off"),
+])
+def test_revocation_list_status_is_logged(tmp_path, age_h, env, status):
+    memory = (tmp_path / "none" / "memory-sessions" if age_h is None
+              else write_list(tmp_path, age_h=age_h))
+    _turn(load_hook({"LOCI_MEMORY_DIR": str(memory), **env}), [ROW])
+    assert _rows(memory)[-1]["revocation"] == {"list": status, "dropped": NO_DROPS}
+
+
+def test_a_hermes_turn_is_not_logged(tmp_path, capsys):
+    memory = write_list(tmp_path)
+    h = load_hook({"LOCI_MEMORY_DIR": str(memory)})
+    _stub(h)
+    _, out = run_main(h, {"hook_event_name": "pre_llm_call", "extra": {"user_message": "q"}})
+    assert list(json.loads(out)) == ["context"]
+    assert not _log_file(memory).exists()
+    assert capsys.readouterr().err == ""
+
+
+@pytest.mark.parametrize("flag,written", [("0", False), ("1", True)])
+def test_hook_use_log_0_turns_the_log_off(tmp_path, capsys, flag, written):
+    memory = write_list(tmp_path)
+    h = load_hook({"LOCI_MEMORY_DIR": str(memory), "HOOK_USE_LOG": flag})
+    _turn(h, [ROW])
+    assert _log_file(memory).exists() is written
+    assert capsys.readouterr().err == ""
+
+
+@pytest.mark.parametrize("configured", [False, True])
+def test_the_log_needs_loci_memory_dir_and_never_uses_home(tmp_path, configured):
+    home = tmp_path / "home"
+    home.mkdir()
+    env = {k: os.environ[k] for k in ("PATH", "SYSTEMROOT") if k in os.environ}
+    env.update({"HOME": str(home), "USERPROFILE": str(home), "TEMP": str(tmp_path),
+                "TMP": str(tmp_path), "TMPDIR": str(tmp_path),
+                "LOCI_CONFIG": str(tmp_path / "absent.toml"), "OLLAMA_BASE_URL": ""})
+    if configured:
+        env["LOCI_MEMORY_DIR"] = str(home / ".loci" / "memory-sessions")
+    done = subprocess.run(
+        [sys.executable, str(HOOK_PATH)], env=env, capture_output=True, text=True, timeout=60,
+        input=json.dumps({"hook_event_name": "UserPromptSubmit", "prompt": "fix the bug"}))
+    assert done.returncode == 0, done.stderr
+    assert context_of(done.stdout).startswith("[WARNING: memory grounding UNAVAILABLE")
+    written = [p.relative_to(tmp_path).as_posix() for p in tmp_path.rglob("memory_use_hook*")]
+    if configured:
+        assert written == ["home/.loci/instrumentation/memory_use_hook.jsonl"]
+        assert done.stderr == ""
+        rows = _rows(home / ".loci" / "memory-sessions")
+        assert [r["event"] for r in rows] == ["turn_start", "turn_end"]
+        assert (rows[1]["outcome"], rows[1]["hook_sha"]) == ("unavailable", _script_sha())
+    else:
+        assert written == []
+        assert done.stderr.splitlines() == [
+            "pre_llm_grounding: LOCI_MEMORY_DIR is not set, injection log off"]
+
+
+@pytest.mark.parametrize("blocked", ["instrumentation/memory_use_hook.jsonl", "instrumentation"])
+def test_an_unwritable_log_still_injects(tmp_path, blocked):
+    memory = tmp_path / "loci" / "memory-sessions"
+    target = tmp_path / "loci" / blocked
+    target.parent.mkdir(parents=True)
+    if blocked == "instrumentation":
+        target.write_text("a file where the directory belongs")
+    else:
+        target.mkdir()
+    h = load_hook({"LOCI_MEMORY_DIR": str(memory)})
+    context, _ = _turn(h, [ROW])
+    assert _lines(context) == [ROW_LINE]
+
+
+def test_log_rotates_past_8_mib_and_keeps_4(tmp_path):
+    h = load_hook()
+    assert (h.USE_LOG_MAX_BYTES, h.USE_LOG_KEEP) == (8388608, 4)
+    path = tmp_path / "instrumentation" / "memory_use_hook.jsonl"
+    path.parent.mkdir()
+    line = b'{"n":0}\n'
+    path.write_bytes(b"x" * (8388608 - len(line)))
+    h._append_log_row(path, {"n": 0})  # exactly at the limit: no rotation
+    assert path.stat().st_size == 8388608
+    assert [p.name for p in path.parent.iterdir()] == ["memory_use_hook.jsonl"]
+    h._append_log_row(path, {"n": 1})  # one row past it
+    assert path.read_bytes() == b'{"n":1}\n'
+    assert path.with_name(path.name + ".1").stat().st_size == 8388608
+
+    h.USE_LOG_MAX_BYTES = len(line)    # every further row fills a file
+    for n in range(2, 8):
+        h._append_log_row(path, {"n": n})
+    name = "memory_use_hook.jsonl"
+    assert {p.name: p.read_bytes() for p in path.parent.iterdir()} == {
+        name: b'{"n":7}\n', f"{name}.1": b'{"n":6}\n', f"{name}.2": b'{"n":5}\n',
+        f"{name}.3": b'{"n":4}\n', f"{name}.4": b'{"n":3}\n'}
