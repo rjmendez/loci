@@ -538,6 +538,9 @@ run and labelled with the run's ISO week. Read the last row of each week.
   injection of that id. Contradiction refs are counted as `contradicted_items`, never as
   use. Citations from automated investigations, revoked ids and subagent injections (no
   use can be observed there) are left out.
+- **`referenced_items`** (only with `HOOK_BLOCK_TAGS=1`) counts injected items whose
+  tag the assistant named. It is reported on its own and is never part of `use_rate`;
+  `null` while no turn in the window showed a tag.
 - **`use_rate` is a lower bound.** A finding can only be cited from its own investigation,
   so an injected item from another investigation can hardly be cited. Read every rate with
   the counts beside it (`used_items` / `use_eligible_items`, and `eligible` / `used` per
@@ -1219,6 +1222,41 @@ supplies `QDRANT_URL` and the embedding endpoint and exists in no commit. Those
 lines do not affect the exit status; only file drift does. Grading only the
 shipped files meant `--check` said "hooks in sync" without looking at the file the
 `Stop` hook actually runs.
+
+### Finding tags (off by default)
+
+`HOOK_BLOCK_TAGS=1` turns block lines into `[loci-memory|0.82|f:<first 8 of id>] text`,
+adds a footer sentence asking for the tag of an item that changed the answer, and logs
+`block_format: 2`. `session_end_sync.py` then scans the assistant text and tool inputs
+added since its last run (offsets in `instrumentation/stop_offsets/`) and appends a
+`referenced` row to `memory_use_hook.jsonl`. Both hooks need the variable and
+`LOCI_MEMORY_DIR`, so check the environment of the `Stop` command as well as the prompt
+hook's. The footer can change behaviour by itself, so collect a baseline at format 1
+first, and label a sample of `referenced` rows by hand before reading them as use.
+Undo: `HOOK_BLOCK_TAGS=0`.
+
+### Ranker A/B (off by default)
+
+`HOOK_AB_VARIANT` is empty, `v3+phero` or `v3+use_prior`. With a variant, half the sessions
+(`sha256(session_id)`, first 8 hex, mod 2) run it as arm B; the rest are arm A. A turn that
+is not logged or has no session id stays on the current ranker. Run one variant at a time,
+after four weekly baseline rows exist, and record the start in Loci.
+
+- `v3+phero`: arm B has pheromone boost 0.08 and deposit 1.0; arm A has both at 0.
+- `v3+use_prior`: arm B multiplies relevance by `0.85 + 0.6p`, held within 0.85-1.15, with
+  `p = (uses+1)/(injections+5)` from `instrumentation/use_prior.json`. The fold fits that
+  file from events before the current day; a file older than 14 days is ignored, and those
+  turns are left out of the experiment in both arms.
+
+The fold takes one verdict, when each arm has 1,100 selected items: `use_rate_B -
+use_rate_A`, tested by permuting the arm labels over sessions (10,000 shuffles, fixed
+seed). `pass` needs a positive difference with one-sided p < 0.05, a contradicted rate in B
+not above A and no leaks; `fail` a negative difference with p < 0.05; anything else is
+`no_difference`. The verdict is appended to `ab_verdicts.jsonl` and never recomputed. Each
+run prints the four counts and the test name. A use is matched to an injection by finding
+id and time, not by session, so a finding injected in both arms can be credited across them.
+
+Nothing changes the default: after `pass`, a person does. Undo: `HOOK_AB_VARIANT=""`.
 
 Two payload shapes to get right when writing a new hook; both were wrong until
 #228, and all three hooks ran, exited 0, and did nothing:

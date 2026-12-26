@@ -29,7 +29,8 @@ from pathlib import Path
 
 USAGE = "usage: run_hook_windows.py <script.py> [subagent]"
 
-# The hook's injection log; same path, size, rotation and lock as in pre_llm_grounding.py.
+# The hook's injection log; same path, size and rotation as in pre_llm_grounding.py,
+# and the lock of log_lock.py.
 # This file is installed alone, so it cannot import them.
 LOGGED_SCRIPT = "pre_llm_grounding.py"
 USE_LOG_MAX_BYTES = 8 * 1024 * 1024
@@ -79,7 +80,7 @@ def hook_env(config: dict, wsl_home: str) -> dict:
 
 
 def _lock_log(lock: Path) -> bool:
-    """As in pre_llm_grounding.py, which says why: the two must exclude each other."""
+    """A copy of log_lock.py, which says why: the two must exclude each other."""
     deadline = time.monotonic() + LOG_LOCK_WAIT_S
     seen, since = None, 0.0
     while True:
