@@ -30,14 +30,21 @@ v3 changes vs v2:
   - FTS fallback: if Ollama is down, falls back to BeamMemory (v2 path)
   - Rules index injection preserved from v2
   - Subagent skip, min-length guard preserved from v2
+
+Revocation (see revocation.py): retracted and superseded rows are filtered out of the
+Qdrant searches, then checked against the canonical list built by
+scripts/build_revocation_list.py.
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import os
 import re
 import sys
+import tempfile
+import threading
 import time
 import urllib.request
 import urllib.error
@@ -46,13 +53,16 @@ from pathlib import Path
 from typing import Optional
 
 # Accept the legacy HERMES_* spelling. Deployed copies sit in ~/.claude/hooks
-# next to legacy_env.py; the repo copy finds it as a sibling too.
+# next to legacy_env.py and revocation.py; the repo copy finds them as siblings too.
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 try:
-    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
     from legacy_env import apply as _apply_legacy_env
     _apply_legacy_env()
 except Exception:
     pass
+
+# Not guarded: a hook deployed without its revocation rules must not search unfiltered.
+import revocation
 
 # Spreading activation enrichment (SA-RAG, arxiv 2512.15922).
 _SA_MODULE = None
@@ -183,6 +193,26 @@ RULES_MAX_CHARS   = _env_num("HOOK_RULES_MAX_CHARS", 1200)
 EMBED_TIMEOUT     = _env_num("HOOK_EMBED_TIMEOUT", 3.0)
 QDRANT_TIMEOUT    = _env_num("HOOK_QDRANT_TIMEOUT", 2.0)
 WORKERS           = _env_num("HOOK_QDRANT_WORKERS", 8, positive=True)
+# Worst case = EMBED_TIMEOUT + QDRANT_TIMEOUT + FALLBACK_TIMEOUT + startup. The host hook timeout
+# (settings.json) must stay above that, or the host kills us and discards the visible WARNING.
+FALLBACK_TIMEOUT  = _env_num("HOOK_FALLBACK_TIMEOUT", 3.0)
+# A hit already injected into this session is not repeated for this long. 0 turns that off.
+RECENT_TTL_S      = _env_num("HOOK_RECENT_TTL_S", 1800.0)
+# "off": no search and no memory lines. Anything else: advisory lines, the default.
+INJECT_MODE       = os.environ.get("HOOK_INJECT_MODE", "advisory").strip().lower()
+
+# Revocation. HOOK_REVOCATION_FILTER=0 turns off both the Qdrant filter and the list.
+# A source variable set to the empty string excludes no source.
+REVOCATION_FILTER = os.environ.get("HOOK_REVOCATION_FILTER", "1").strip() != "0"
+EXCLUDE_SOURCES = revocation.parse_sources(
+    os.environ.get("HOOK_EXCLUDE_SOURCES", revocation.DEFAULT_EXCLUDE_SOURCES))
+EXCLUDE_SOURCES_MNEMOSYNE = revocation.parse_sources(
+    os.environ.get("HOOK_EXCLUDE_SOURCES_MNEMOSYNE",
+                   revocation.DEFAULT_EXCLUDE_SOURCES_MNEMOSYNE))
+# Never derived from "~": under the Windows wrapper that is the WSL home, which the
+# server does not write to.
+_MEMORY_DIR = os.environ.get("LOCI_MEMORY_DIR", "")
+REVOCATION_LIST_PATH = revocation.list_path(_MEMORY_DIR) if _MEMORY_DIR else None
 
 # Must sum to 1.0.
 RANKER_W_RELEVANCE = _env_num("HOOK_RANKER_W_RELEVANCE", 0.50)
@@ -195,9 +225,11 @@ RECENCY_HALFLIFE_DAYS = _env_num("HOOK_RECENCY_HALFLIFE_DAYS", 7.0, positive=Tru
 MMR_LAMBDA = _env_num("HOOK_MMR_LAMBDA", 0.75)
 
 # Stigmergic recall: retrieval deposits pheromone, timestamp decay prevents monoculture lock-in.
-PHERO_BETA         = _env_num("HOOK_PHERO_BETA", 0.08)  # score boost coefficient
+# Off by default: exposure reinforcing itself has no measured benefit. Turn it on with
+# HOOK_PHERO_BETA=0.08 and HOOK_PHERO_DEPOSIT=1.0.
+PHERO_BETA         = _env_num("HOOK_PHERO_BETA", 0.0)  # score boost coefficient
 PHERO_HALFLIFE_H   = _env_num("HOOK_PHERO_HALFLIFE_H", 24.0, positive=True)    # pheromone half-life in hours
-PHERO_DEPOSIT      = _env_num("HOOK_PHERO_DEPOSIT", 1.0)   # amount deposited per retrieval
+PHERO_DEPOSIT      = _env_num("HOOK_PHERO_DEPOSIT", 0.0)   # per retrieval; <= 0 writes nothing
 PHERO_EPSILON      = _env_num("HOOK_PHERO_EPSILON", 0.05)  # ε-exploration probability
 
 # Project-specific collections are added via GROUNDING_EXTRA_COLLECTIONS=name1,name2.
@@ -282,6 +314,17 @@ class _SearchFailed(Exception):
     months, and an empty list is what a genuinely unmatched query looks like."""
 
 
+def _search_filter(collection: str) -> Optional[dict]:
+    """The revocation filter for one collection; None where none applies."""
+    if not REVOCATION_FILTER:
+        return None
+    if collection == "loci_memory":
+        return revocation.loci_memory_filter(EXCLUDE_SOURCES)
+    if collection == "mnemosyne":
+        return revocation.mnemosyne_filter(EXCLUDE_SOURCES_MNEMOSYNE)
+    return None
+
+
 def _search_collection(
     collection: str,
     vector: list[float],
@@ -293,12 +336,17 @@ def _search_collection(
     """Search one Qdrant collection, return normalised hit dicts."""
     url = f"{QDRANT_URL}/collections/{collection}/points/search"
     vec_payload = {"name": VECTOR_NAME, "vector": vector} if named_vec else vector
-    body = json.dumps({
+    request = {
         "vector": vec_payload,
         "limit": top_k,
         "with_payload": True,
         "with_vector": False,
-    }).encode()
+    }
+    query_filter = _search_filter(collection)
+    if query_filter:
+        # A rejected filter fails this collection. It is never retried without it.
+        request["filter"] = query_filter
+    body = json.dumps(request).encode()
     req = urllib.request.Request(
         url, data=body,
         headers={
@@ -341,10 +389,66 @@ def _search_collection(
     return hits
 
 
+def search_filtered(vector: list[float], collections: Optional[list] = None,
+                    top_k: Optional[int] = None) -> tuple[list[dict], int]:
+    """Search ``collections`` (default: all configured) with the revocation filter.
+
+    Returns ``(hits, failed)``: ``failed`` counts the collections whose search did not
+    complete.
+    """
+    cols = COLLECTIONS if collections is None else collections
+    limit = RECALL_TOP_K if top_k is None else top_k
+    hits: list[dict] = []
+    failed = 0
+    with ThreadPoolExecutor(max_workers=WORKERS) as ex:
+        futures = [ex.submit(_search_collection, col, vector, cf, impf, named, limit)
+                   for col, cf, impf, named in cols]
+        for f in as_completed(futures):
+            try:
+                hits.extend(f.result())
+            except Exception:
+                failed += 1
+    return hits, failed
+
+
+# ── revocation list ───────────────────────────────────────────────────────────
+
+# Hits from these carry no finding id, so only their text can be matched.
+_IDLESS_COLLECTIONS = ("mnemosyne", "mnemosyne_sa", "mnemosyne_beam")
+
+
+def drop_revoked(hits: list[dict],
+                 revocation_list: Optional[tuple] = None) -> tuple[list[dict], str]:
+    """Drop the hits the canonical list revokes. Returns ``(kept, list status)``.
+
+    Status is ``ok``, ``stale``, ``missing`` or ``off``. Unless it is ``ok``, a kept
+    id-less hit is marked ``retraction_unknown``. Text hashes are never applied to a
+    hit that has an id: a live finding may repeat a retracted one's words.
+    """
+    if not REVOCATION_FILTER:
+        return list(hits), "off"
+    data, status = revocation_list or revocation.load_list(REVOCATION_LIST_PATH)
+    kept = []
+    for h in hits:
+        payload = h.get("payload") or {}
+        finding_ids = [str(v) for v in (payload.get("id"), payload.get("finding_id")) if v]
+        point_id = str(h.get("point_id") or "")
+        if any(i in data["ids"] for i in finding_ids + [point_id]):
+            continue
+        if not finding_ids and (h.get("collection") in _IDLESS_COLLECTIONS or not point_id):
+            text = str(h.get("content") or "").strip()
+            if revocation.text_hash(text) in data["text_hashes"]:
+                continue
+            if status != "ok":
+                h = {**h, "retraction_unknown": True}
+        kept.append(h)
+    return kept, status
+
+
 # ── BeamMemory fallback ───────────────────────────────────────────────────────
 
-def _beam_fallback(query: str) -> list[dict]:
-    """v2 BeamMemory path — used only when Ollama is unreachable."""
+def _beam_fallback_unbounded(query: str) -> list[dict]:
+    """v2 BeamMemory path — used only when embedding or every Qdrant search failed."""
     MNEMOSYNE_ROOT = os.path.expanduser("~/.hermes/mnemosyne")
     HERMES_VENV_SITE = os.path.expanduser(
         "~/.hermes/hermes-agent/venv/lib/python3.11/site-packages"
@@ -375,6 +479,85 @@ def _beam_fallback(query: str) -> list[dict]:
         ]
     except Exception:
         return []
+
+
+_fallback_abandoned = False
+
+
+def _beam_fallback(query: str) -> list[dict]:
+    """BeamMemory recall bounded by FALLBACK_TIMEOUT.
+
+    The import and recall read a slow share and have no timeout of their own. Unbounded, a
+    dark embedding backend pushes the hook past the host timeout and the host discards its
+    output. On timeout return [] so the caller emits its visible WARNING. The worker is a
+    daemon thread; the entry point then leaves with os._exit so nothing it started can hold
+    the interpreter open.
+    """
+    global _fallback_abandoned
+    box: list = []
+
+    def _run() -> None:
+        box.append(_beam_fallback_unbounded(query))
+
+    t = threading.Thread(target=_run, name="beam-fallback", daemon=True)
+    t.start()
+    t.join(FALLBACK_TIMEOUT)
+    if t.is_alive():
+        _fallback_abandoned = True
+        return []
+    return box[0] if box else []
+
+
+# ── recently injected ─────────────────────────────────────────────────────────
+
+def _drop_recent(hits: list[dict], session_id: str) -> list[dict]:
+    """Drop hits this session was given in the last RECENT_TTL_S seconds: the same few
+    memories otherwise return every turn. Without a session id nothing is dropped, since
+    one session's history must not hide rows from another. Fails open.
+    """
+    if not session_id or RECENT_TTL_S <= 0:
+        return hits
+    try:
+        path = Path(tempfile.gettempdir()) / "claude_hook_recent.json"
+        now = time.time()
+        try:
+            stored = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            stored = {}
+        if not isinstance(stored, dict):
+            stored = {}
+        seen = {k: t for k, t in stored.items()
+                if isinstance(t, (int, float)) and now - t < RECENT_TTL_S}
+        session = hashlib.sha256(session_id.encode("utf-8", "replace")).hexdigest()[:16]
+        kept = []
+        for h in hits:
+            text = str(h.get("content") or h.get("point_id")).strip()[:160]
+            key = session + ":" + hashlib.sha256(text.encode("utf-8", "replace")).hexdigest()[:16]
+            if key in seen:
+                continue
+            seen[key] = now
+            kept.append(h)
+    except Exception:
+        return hits
+    _write_atomic(path, json.dumps(seen))
+    return kept
+
+
+def _write_atomic(path: Path, text: str) -> None:
+    """Replace ``path`` in one step so a concurrent reader never sees half a file.
+    Best-effort."""
+    tmp = None
+    try:
+        fd, tmp = tempfile.mkstemp(dir=str(path.parent), prefix=path.name + ".", suffix=".tmp")
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(text)
+        os.replace(tmp, path)
+    except OSError:
+        if tmp is not None:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
 
 
 # ── helpers ───────────────────────────────────────────────────────────────────
@@ -496,7 +679,7 @@ def _effective_pheromone(payload: dict, now_ts: float) -> float:
 
 def _pheromone_deposit(collection: str, point_id, current_phero: float, now_ts: float) -> None:
     """Bump pheromone on a retrieved point via Qdrant set_payload. Fire-and-forget."""
-    if not point_id:
+    if not point_id or PHERO_DEPOSIT <= 0:
         return
     new_phero = current_phero + PHERO_DEPOSIT
     url = f"{QDRANT_URL}/collections/{collection}/points/payload"
@@ -577,7 +760,8 @@ def _format_results(hits: list[dict], query: str, used_fallback: bool,
             content = content[:MAX_CONTENT_CHARS].rstrip() + "..."
         col = h["collection"].replace("_", "-")
         score = h["score"]
-        lines.append(f"[{col}|{score:.2f}] {content}")
+        unknown = "|retraction status unknown" if h.get("retraction_unknown") else ""
+        lines.append(f"[{col}|{score:.2f}{unknown}] {content}")
         if len(lines) >= RECALL_TOP_K:
             break
 
@@ -611,6 +795,11 @@ def _format_results(hits: list[dict], query: str, used_fallback: bool,
 _HOST_EVENT = ""
 _CLAUDE_CONTEXT_EVENTS = ("UserPromptSubmit", "SubagentStart")
 _CLAUDE_CONTEXT_MAX = 9500
+
+# Envelopes the host or a peer session sends as a "prompt". They carry no question to ground.
+_AUTOMATED_PREFIXES = ("<cross-session-message", "<agent-message", "<task-notification", "<system-reminder",
+                       "[SYSTEM NOTIFICATION", "Another Claude session sent a message")
+_AUTOMATED_RE = re.compile("^(?:" + "|".join(re.escape(p) for p in _AUTOMATED_PREFIXES) + ")")
 
 
 def _emit_context(context: str) -> None:
@@ -664,6 +853,10 @@ def main() -> None:
     if not msg_stripped:
         sys.exit(0)
 
+    # Set HOOK_GROUND_AUTOMATED=1 to ground these too.
+    if _AUTOMATED_RE.match(msg_stripped) and not os.environ.get("HOOK_GROUND_AUTOMATED"):
+        sys.exit(0)
+
     if msg_stripped.startswith("/"):
         cmd = msg_stripped.split()[0].lower()
         if cmd in NAVIGATION_SLASH_COMMANDS:
@@ -671,6 +864,12 @@ def main() -> None:
 
     # No length guard: "fix the bug" is 13 chars and still needs grounding.
     intent = _extract_intent(msg_stripped)
+
+    if INJECT_MODE == "off":
+        rules_summary = _load_rules_summary()
+        _emit_context((GROUNDING_DIRECTIVE + "\n\n" + rules_summary)
+                      if rules_summary else GROUNDING_DIRECTIVE)
+        return
 
     # ── Lightweight subagent path ─────────────────────────────────────────────
     # loci_memory only: the collection most relevant to code generation mid-investigation.
@@ -689,12 +888,13 @@ def main() -> None:
                     sub_hits = _beam_fallback(intent)
                     sub_used_fallback = True
                 sub_hits = [h for h in sub_hits if h["importance"] >= MIN_IMPORTANCE]
+                sub_hits, _ = drop_revoked(sub_hits)
                 _sub_ts = time.time()
                 for h in sub_hits:
                     h["_ms_score"] = _multi_signal_score(h, _sub_ts)
                 sub_hits = sorted(sub_hits, key=lambda h: h["_ms_score"], reverse=True)[:2]
             else:
-                sub_hits = _beam_fallback(intent)
+                sub_hits, _ = drop_revoked(_beam_fallback(intent))
                 sub_used_fallback = True
 
         if sub_hits:
@@ -721,7 +921,7 @@ def main() -> None:
     failed = 0
 
     if vector is None:
-        hits = _beam_fallback(intent)
+        hits, _ = drop_revoked(_beam_fallback(intent))
         used_fallback = True
         if not hits:
             # Memory is dark this turn: warn visibly rather than proceeding ungrounded.
@@ -737,25 +937,8 @@ def main() -> None:
             _emit_context(context)
             return
     else:
-        all_hits: list[dict] = []
-        with ThreadPoolExecutor(max_workers=WORKERS) as ex:
-            futures = {
-                ex.submit(
-                    _search_collection,
-                    col, vector, cf, impf, named, RECALL_TOP_K
-                ): col
-                for col, cf, impf, named in COLLECTIONS
-            }
-            searched = 0
-            for f in as_completed(futures):
-                searched += 1
-                try:
-                    all_hits.extend(f.result())
-                except _SearchFailed:
-                    failed += 1
-                except Exception:
-                    failed += 1
-        if searched and failed == searched:
+        all_hits, failed = search_filtered(vector)
+        if COLLECTIONS and failed == len(COLLECTIONS):
             used_fallback = True
             all_hits = _beam_fallback(intent)
 
@@ -810,7 +993,10 @@ def main() -> None:
             except Exception:
                 pass
 
+        # Before selection, so a revoked hit does not take a slot.
+        hits, _ = drop_revoked(hits)
         hits = _mmr_select(hits, RECALL_TOP_K)
+        hits = _drop_recent(hits, str(payload.get("session_id") or extra.get("task_id") or ""))
 
         # Only loci_memory points have mutable payloads we own; fire-and-forget.
         for _h in hits:
@@ -842,3 +1028,8 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
+    if _fallback_abandoned:
+        # The abandoned worker may still be importing; do not let shutdown wait on it.
+        sys.stdout.flush()
+        sys.stderr.flush()
+        os._exit(0)
