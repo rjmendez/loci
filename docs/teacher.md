@@ -131,6 +131,8 @@ cap. Month spend is instead a stored total, `{month, usd_by_group, last_ts, gap}
 - A new month resets the total and the gap. A fold refuses, and changes nothing, on a corrupt
   ledger (`ledger_corrupt`) or when no role group is configured (`no_counted_groups`). A file that
   is not of this shape, or from a later month than now, refuses with `ledger_total_unreadable`.
+- A fresh install with no ledger at all cannot run `ledger-init` (`ledger_missing`), even with
+  `allow_missing_ledger`: it needs one gateway row first, or `LOCI_TEACHER_MONTH_TOTAL=0`.
 - `LOCI_TEACHER_MONTH_TOTAL=0` goes back to summing the ledger files only.
 
 The day cap is always summed from the ledger files.

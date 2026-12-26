@@ -246,6 +246,25 @@ def test_guard_refusal_stops_cleanly_counts_and_sends_nothing(env):
     assert len(gw2.calls) == 4 and rep2["stopped"] is None and rep2["refusals"] == {}
 
 
+@pytest.mark.parametrize("reason", ["ledger_total_missing", "ledger_total_unreadable", "ledger_gap"])
+def test_month_total_reason_without_a_decision_is_still_a_stop(reason):
+    asked = []
+
+    def call_for(why):
+        def call(role, prompt, max_tokens, purpose):
+            asked.append(role)
+            return {"ok": False, "reason": why}
+        return call
+
+    run = G._Run(call_for(reason), None)
+    assert run.ask("label_a", "p", 1, "t") is None
+    assert (run.refusals, run.errors, run.stop) == ({reason: 1}, {}, reason)
+    other = G._Run(call_for("empty_response"), None)        # twin: not a guard reason
+    assert other.ask("label_a", "p", 1, "t") is None
+    assert (other.refusals, other.errors, other.stop) == ({}, {"empty_response": 1}, None)
+    assert asked == ["label_a", "label_a"]
+
+
 def test_per_call_cap_refusal_is_reported_not_swallowed(env):
     configure(env, replace=("max_usd_per_call = 0.5", "max_usd_per_call = 0.001"))
     rep, gw, _ = build(env, qs("a"), {"grp-a": [1], "grp-b": [1], "grp-d": [1]})

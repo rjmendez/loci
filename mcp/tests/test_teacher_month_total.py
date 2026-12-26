@@ -240,6 +240,17 @@ def test_a_stray_zero_ts_row_does_not_hide_lost_rows(env):
     assert T.check("judge", 0.1).reason == "ledger_gap"
 
 
+def test_every_ack_adds_its_amount(env):
+    seed(env, usd={"grp-j": 1.0})
+    rows(env["ledger"], [(MONTH_START, "grp-j", 0.0)])
+    first = T.ledger_ack(2.0)
+    assert (first["added_usd"], first["month_usd"]) == (2.0, 3.0)
+    second = T.ledger_ack(0.5)
+    assert (second["added_usd"], second["month_usd"]) == (0.5, 3.5)
+    assert stored(env)["usd_by_group"] == {"grp-j": 1.0, "(ack)": 2.5}
+    assert T.check("judge", 0.1).month_spent == 3.5
+
+
 def test_ack_refuses_a_bad_amount_and_leaves_the_gap(env):
     seed(env, gap=True)
     rows(env["ledger"], [(MONTH_START, "grp-j", 0.0)])
@@ -348,6 +359,19 @@ def test_init_seeds_once_and_does_not_count_the_existing_rows_again(env):
     assert env["total"].read_bytes() == before
     assert T.ledger_fold()["added_usd"] == 0.0
     assert T.check("judge", 0.1).month_spent == 3.5
+
+
+def test_init_does_not_start_from_a_future_stamped_row(env, monkeypatch):
+    held = [(NOW - 500, "grp-j", 0.5), (NOW + 20 * 86400, "other", 1.0)]
+    rows(env["ledger"], held)
+    assert T.ledger_init(0.0)["ok"] is True
+    assert stored(env)["last_ts"] == NOW
+    rows(env["ledger"], held + [(NOW + 10, "grp-j", 9.0)])     # spent after init
+    monkeypatch.setattr(T, "_now", lambda: NOW + 3600)
+    d = T.check("judge", 0.1)
+    assert (d.month_spent, d.day_spent, d.reason) == (9.0, 9.5, "ok")
+    out = T.ledger_fold()
+    assert (out["added_usd"], out["month_usd"], out["gap"]) == (9.0, 9.0, False)
 
 
 def test_init_needs_a_ledger_row_to_start_from(env):

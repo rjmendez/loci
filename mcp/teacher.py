@@ -493,7 +493,9 @@ def ledger_init(month_usd: float) -> Dict[str, Any]:
         newest = _newest_ts(cfg["ledger_file"])
         if newest is None:             # nothing to anchor last_ts on
             raise TotalRefused("ledger_missing")
-        return {"month": month, "usd_by_group": {INIT_KEY: usd}, "last_ts": newest, "gap": False}, usd
+        # A future-stamped row must not carry last_ts past now: every row until then would go uncounted.
+        last_ts = min(newest, _now())
+        return {"month": month, "usd_by_group": {INIT_KEY: usd}, "last_ts": last_ts, "gap": False}, usd
     return _change_total(change)
 
 

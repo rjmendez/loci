@@ -207,6 +207,30 @@ def test_guard_refusal_is_counted_nothing_is_sent_and_nothing_written(env):
     assert (s2["proposed"], s2["refused_by_guard"], len(t.calls)) == (2, 0, 2)
 
 
+@pytest.mark.parametrize("content,reason", [
+    (None, "ledger_total_missing"),
+    ("not json", "ledger_total_unreadable"),
+    ('{"month": "2026-03", "usd_by_group": {}, "last_ts": 1, "gap": true}', "ledger_gap"),
+])
+def test_month_total_refusal_stops_the_batch_and_a_good_total_proposes(env, monkeypatch, content, reason):
+    total = env / "month_total.json"
+    monkeypatch.setenv("LOCI_TEACHER_MONTH_TOTAL", "1")
+    monkeypatch.setenv("LOCI_TEACHER_MONTH_TOTAL_FILE", str(total))
+    if content is not None:
+        total.write_text(content, encoding="utf-8")
+    cands = [{"investigation_id": INV, "id": f"m{i}", "merged_summary": "x",
+              "source_entries": [{"id": "s1", "content": "y"}]} for i in range(5)]
+    t = Transport([decision("keep_a", ("s1",))])
+    s = M.run_batch([], audit_candidates=cands, transport=t)
+    assert (s["refused_by_guard"], s["errors"], s["proposed"], s["stopped"], t.calls) == (5, 0, 0, reason, [])
+    # twin: same tasks, a usable total
+    total.write_text(json.dumps({"month": "2026-03", "usd_by_group": {}, "last_ts": NOW, "gap": False}),
+                     encoding="utf-8")
+    T.cache_clear()
+    s2 = M.run_batch([], audit_candidates=cands, transport=t)
+    assert (s2["refused_by_guard"], s2["errors"], s2["proposed"], s2["stopped"], len(t.calls)) == (0, 0, 5, "", 5)
+
+
 def test_limit_stops_and_a_later_run_resumes():
     seed(conflicts=(("c1", "f-new", "f-old"), ("c2", "f-par", "f-old"), ("c3", "f-par", "f-new")))
     t = Transport([decision("keep_a", ("f-par",))])
