@@ -2,7 +2,46 @@
 
 ## Overview
 
-The **DRPG (Dynamic Retrieval-based Policy Generation) loop** closes the reward feedback cycle in Loci: reward signals computed during retrieval episodes are persisted to disk, scored, and used to evolve policy documents back into Loci memory for curriculum learning.
+The **DRPG (Dynamic Retrieval-based Policy Generation) loop** persists reward signals to disk, scores them and
+uses the score to evolve policy documents in Loci. It does not close a reward cycle today: **the nightly task
+`Loci-PolicyEvolve` is disabled because the only automatic reward is that the call returned text.** Re-enable it only
+with all three:
+
+1. a policy with `metadata.owners`;
+2. a caller bound through `LOCI_MCP_AGENT_TOKENS` (needs issue #578 fixed);
+3. label rows from a source other than the call's own completion.
+
+---
+
+## Loop status (2026-12-26)
+
+**Policy evolution: the nightly task is off; the code and tools stay.** `policy_evolve`, `policy_evolve_all` and
+`scripts/policy_evolve_nightly.py` still work when run by hand. The automatic grade is `r_cor` 1.0 for complete,
+non-empty text (valid JSON when JSON was asked for); it does not say the answer was right. Nothing in production
+calls `record_trajectory_step` or `eval_hook_stub`, and a label exists only when someone calls
+`policy_adherence_record`. The nightly runs of 2026-12-23 to 2026-12-25 read no rows, and on 2026-12-26 none of the
+stored policies had owners.
+
+On the three conditions: a label must still be written by the bound owner that made the call
+([Owner-only grading](#owner-only-grading)); what has to be independent is where its `r_cor` comes from, such as a
+judge, a test or a merge result. Issue #578 is that several consumers of `bound_agent_id` treat `"unknown"` as a real
+identity. Policy grading already excludes it, but binding callers to tokens puts those identity checks to use.
+
+**Procedure learning: retired as a loop.** `procedure_search` remains, for retrieval. A confirmed verification can
+still promote a finding to a procedure and `procedure_attempt` still records an attempt when called, but nothing
+records outcomes automatically (nothing in production calls `record_execution_outcome`). On 2026-12-26 there were 262 procedure
+rows with 4 attempts on 2 of them.
+
+**Model pool grading: currently produces nothing.** `llm_local` offers calls to `pool_grader`, which samples the
+`classify` and `compress` ones when `LOCI_MODEL_POOL_GRADE` is above 0. On 2026-12-26, with sampling configured,
+`model_pool_grades.jsonl` held one row (a `same_model` skip from 2026-10-06) and no verdict. Why is not determined.
+
+**The `query_expand` guidance candidate of 2026-11-06 stays unpromoted.** The hillclimb gold set is synthetic (43
+rows: 29 train, 14 test). Run `1468b3c5a3` reverted one candidate as overfit (train +0.063, test -0.036). The next
+run, `fd23daba65`, accepted another (train +0.020, test +0.024), which is what `candidate_overlay.json` holds. That
+gain is inside the noise: the same empty overlay scored 0.095 on the test split in the two earlier runs and 0.060 in
+that one, and the candidate scored 0.083. Do not run `hillclimb.py promote --suite query_expand` on it, and do not
+re-score it on the same held-out set (the split is fixed by case id).
 
 ---
 
@@ -301,6 +340,9 @@ policy (`status` back to `active`); fewer are kept with `reason: "insufficient_d
 ---
 
 ## Nightly run (local, this machine)
+
+**The task is disabled** (see [Loop status](#loop-status-2026-12-26)). Do not register or enable it until the three
+conditions at the top of this file hold. To undo the disable then: `Enable-ScheduledTask -TaskName Loci-PolicyEvolve`.
 
 The GitHub workflow `policy-evolve.yml` was removed: it ran on a fresh runner against empty `/tmp` dirs and
 exited 0 on any import error. `scripts/policy_evolve_nightly.py` runs here, against `~/.loci` (or
