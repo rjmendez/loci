@@ -3011,3 +3011,236 @@ def test_log_rotates_past_8_mib_and_keeps_4(tmp_path):
     assert {p.name: p.read_bytes() for p in path.parent.iterdir()} == {
         name: b'{"n":7}\n', f"{name}.1": b'{"n":6}\n', f"{name}.2": b'{"n":5}\n',
         f"{name}.3": b'{"n":4}\n', f"{name}.4": b'{"n":3}\n'}
+
+
+# ---------------------------------------------------------------------------
+# finding tags (HOOK_BLOCK_TAGS)
+# ---------------------------------------------------------------------------
+
+FINDING = "5c9cdbd5-1111-4222-8333-444455556666"
+OTHER_FINDING = "a1b2c3d4-9999-4888-8777-666655554444"
+FOOTER = ("Use mcp_mnemosyne_mnemosyne_recall for full content if relevant. "
+          "Disclose recalled context to the user if it changes your answer.")
+TAGGED_FOOTER = FOOTER + " If a recalled item changes your answer, name its tag."
+
+
+def _tag_turn(tmp_path, env, mnemosyne=None):
+    """One turn over two findings and one id-less note; returns (memory dir, context)."""
+    memory = write_list(tmp_path)
+    h = load_hook({"LOCI_MEMORY_DIR": str(memory), "HOOK_PHERO_EPSILON": "0", **env})
+    note = [{"id": "mn-1", "score": 0.85,
+             "payload": {"content": VIOLIN, "importance": 0.9}}]
+    context, _ = _turn(h, [_memory_point(FINDING, ALPHA),
+                           _memory_point(OTHER_FINDING, LANTERN, score=0.8)],
+                       prompt=PROMPT, mnemosyne=note if mnemosyne is None else mnemosyne)
+    return memory, context
+
+
+def _block(lines, footer):
+    return "\n".join([f'MEMORY MATCH (3 results from 3 Qdrant collections) for "{PROMPT}":',
+                      *lines, footer])
+
+
+@pytest.mark.parametrize("env", [{}, {"HOOK_BLOCK_TAGS": "0"}, {"HOOK_BLOCK_TAGS": ""},
+                                 {"HOOK_BLOCK_TAGS": "true"}])
+def test_tags_off_leaves_the_block_and_format_as_they_were(tmp_path, env):
+    memory, context = _tag_turn(tmp_path, env)
+    assert context == _block([f"[loci-memory|0.90] {ALPHA}", f"[mnemosyne|0.85] {VIOLIN}",
+                              f"[loci-memory|0.80] {LANTERN}"], FOOTER)
+    assert _rows(memory)[-1]["block_format"] == 1
+
+
+def test_tags_on_marks_each_line_that_has_a_finding_id(tmp_path):
+    memory, context = _tag_turn(tmp_path, {"HOOK_BLOCK_TAGS": "1"})
+    assert context == _block([f"[loci-memory|0.90|f:5c9cdbd5] {ALPHA}",
+                              f"[mnemosyne|0.85] {VIOLIN}",
+                              f"[loci-memory|0.80|f:a1b2c3d4] {LANTERN}"], TAGGED_FOOTER)
+    end = _rows(memory)[-1]
+    assert end["block_format"] == 2
+    assert [c["id"] for c in end["candidates"]] == [FINDING, "", OTHER_FINDING]
+
+
+def test_a_mnemosyne_row_that_names_its_finding_is_tagged(tmp_path):
+    note = [{"id": "mn-1", "score": 0.85, "payload": {
+        "content": VIOLIN, "importance": 0.9, "finding_id": "0badcafe-0000"}}]
+    _, context = _tag_turn(tmp_path, {"HOOK_BLOCK_TAGS": "1"}, mnemosyne=note)
+    assert _lines(context)[1] == f"[mnemosyne|0.85|f:0badcafe] {VIOLIN}"
+
+
+def test_the_tag_follows_the_retraction_unknown_mark(hook):
+    hook.BLOCK_TAGS = True
+    hit = {"collection": "mnemosyne", "score": 0.7, "content": VIOLIN,
+           "payload": {"finding_id": FINDING}, "retraction_unknown": True}
+    block = hook._format_results([hit], "q", False)
+    assert block.splitlines()[1] == (
+        f"[mnemosyne|0.70|retraction status unknown|f:5c9cdbd5] {VIOLIN}")
+
+
+# ---------------------------------------------------------------------------
+# ranker A/B (HOOK_AB_VARIANT)
+# ---------------------------------------------------------------------------
+
+ARM_B_SESSION = "s-1"  # sha256 starts 6a840baf, odd
+ARM_A_SESSION = "s-3"  # sha256 starts 8252abfa, even
+
+
+def _ab_turn(tmp_path, env, session, points):
+    """One logged turn; returns (memory dir, context, urlopen calls, turn_end row)."""
+    memory = write_list(tmp_path)
+    h = load_hook({"LOCI_MEMORY_DIR": str(memory), "HOOK_PHERO_EPSILON": "0",
+                   "HOOK_RECENT_TTL_S": "0", **env})
+    context, calls = _turn(h, points, session=session)
+    return memory, context, calls, _rows(memory)[-1]
+
+
+def _deposit_bodies(calls):
+    return [c["body"] for c in calls if c["url"].endswith("/points/payload")]
+
+
+def _arm_fields(row):
+    return {k: row[k] for k in ("arm", "ranker", "variant", "arm_p", "prior") if k in row}
+
+
+def _write_prior(tmp_path, ids, age_days=0.0):
+    path = tmp_path / "loci" / "instrumentation" / "use_prior.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fitted = datetime.now(timezone.utc) - timedelta(days=age_days)
+    path.write_text(json.dumps({"schema": 1, "fitted_ts": fitted.isoformat(), "ids": ids}),
+                    encoding="utf-8")
+
+
+PHERO_POINTS = [_memory_point("p-1", ALPHA, {"pheromone": 3.0})]
+
+
+@pytest.mark.parametrize("session", [ARM_A_SESSION, ARM_B_SESSION])
+def test_no_variant_keeps_every_session_on_the_current_ranker(tmp_path, session):
+    _, _, calls, end = _ab_turn(tmp_path, {}, session, PHERO_POINTS)
+    assert _arm_fields(end) == {"arm": "A", "ranker": "v3"}
+    assert [(c["ms"], c["ph"]) for c in end["candidates"]] == [(0.7, 0.0)]
+    assert _deposit_bodies(calls) == []
+
+
+@pytest.mark.parametrize("session,fields,score,deposited", [
+    (ARM_A_SESSION, {"arm": "A", "ranker": "v3", "variant": "v3+phero", "arm_p": 0.5},
+     (0.7, 0.0), []),
+    (ARM_B_SESSION, {"arm": "B", "ranker": "v3+phero", "variant": "v3+phero", "arm_p": 0.5},
+     (0.8109, 0.1109), [4.0]),  # 0.08 * ln(4); 3.0 + 1.0
+])
+def test_phero_variant_boosts_and_deposits_only_in_arm_b(tmp_path, session, fields, score,
+                                                         deposited):
+    _, _, calls, end = _ab_turn(tmp_path, {"HOOK_AB_VARIANT": "v3+phero"}, session, PHERO_POINTS)
+    assert _arm_fields(end) == fields
+    assert [(c["ms"], c["ph"]) for c in end["candidates"]] == [score]
+    assert [d["payload"]["pheromone"] for d in _deposit_bodies(calls)] == deposited
+
+
+def test_phero_variant_holds_arm_a_off_even_when_the_settings_turn_pheromone_on(tmp_path):
+    env = {"HOOK_AB_VARIANT": "v3+phero", "HOOK_PHERO_BETA": "0.08", "HOOK_PHERO_DEPOSIT": "1.0"}
+    _, _, calls, end = _ab_turn(tmp_path, env, ARM_A_SESSION, PHERO_POINTS)
+    assert [(c["ms"], c["ph"]) for c in end["candidates"]] == [(0.7, 0.0)]
+    assert _deposit_bodies(calls) == []
+
+
+PRIOR_POINTS = [_memory_point("f-often-unused", ALPHA),
+                _memory_point("f-often-used", LANTERN, score=0.8)]
+PRIOR_IDS = {"f-often-unused": {"uses": 0, "injections": 95},   # p 0.01 -> 0.856
+             "f-often-used": {"uses": 3, "injections": 3}}      # p 0.5  -> 1.15
+UNWEIGHTED = [f"[loci-memory|0.90] {ALPHA}", f"[loci-memory|0.80] {LANTERN}"]
+
+
+@pytest.mark.parametrize("session,arm,ranker,lines,scores", [
+    (ARM_A_SESSION, "A", "v3", UNWEIGHTED, [0.7, 0.655]),
+    (ARM_B_SESSION, "B", "v3+use_prior", UNWEIGHTED[::-1], [0.709, 0.6417]),
+])
+def test_use_prior_variant_reweights_arm_b_only(tmp_path, session, arm, ranker, lines, scores):
+    _write_prior(tmp_path, PRIOR_IDS)
+    _, context, calls, end = _ab_turn(tmp_path, {"HOOK_AB_VARIANT": "v3+use_prior"}, session,
+                                      PRIOR_POINTS)
+    assert _lines(context) == lines
+    assert _arm_fields(end) == {"arm": arm, "ranker": ranker, "variant": "v3+use_prior",
+                                "arm_p": 0.5, "prior": "ok"}
+    assert [c["ms"] for c in end["candidates"]] == scores
+    assert _deposit_bodies(calls) == []
+
+
+@pytest.mark.parametrize("age_days,status,lines", [
+    (13.9, "ok", UNWEIGHTED[::-1]), (14.1, "stale", UNWEIGHTED), (None, "missing", UNWEIGHTED),
+])
+def test_a_stale_or_missing_prior_is_ignored(tmp_path, age_days, status, lines):
+    if age_days is not None:
+        _write_prior(tmp_path, PRIOR_IDS, age_days=age_days)
+    _, context, _, end = _ab_turn(tmp_path, {"HOOK_AB_VARIANT": "v3+use_prior"}, ARM_B_SESSION,
+                                  PRIOR_POINTS)
+    assert (end["prior"], _lines(context)) == (status, lines)
+
+
+@pytest.mark.parametrize("content", [
+    "not json", "[]", '{"ids": {}}', '{"fitted_ts": "soon", "ids": {}}',
+    '{"fitted_ts": "2099-01-01T00:00:00+00:00", "ids": {"a": {"uses": -5, "injections": -5}}}',
+])
+def test_an_unreadable_prior_file_reads_as_missing(tmp_path, content):
+    path = tmp_path / "use_prior.json"
+    h = load_hook({"LOCI_MEMORY_DIR": str(tmp_path / "memory-sessions")})
+    h.USE_PRIOR_PATH = path
+    path.write_text(content, encoding="utf-8")
+    assert h._load_use_prior() == (None, "missing")
+    path.write_text('{"fitted_ts": "2099-01-01T00:00:00Z", '
+                    '"ids": {"a": {"uses": 1, "injections": 2}}}', encoding="utf-8")
+    assert h._load_use_prior() == ({"a": (1, 2)}, "ok")
+
+
+@pytest.mark.parametrize("prior,multiplier", [
+    (0.2, 0.97), (0.3, 1.03), (0.5, 1.15), (1.0, 1.15), (0.0, 0.85), (-1.0, 0.85),
+])
+def test_prior_multiplier_and_its_clamps(hook, prior, multiplier):
+    assert hook._prior_multiplier(prior) == pytest.approx(multiplier, abs=1e-12)
+
+
+def test_use_prior_is_the_smoothed_rate(hook):
+    assert hook._use_prior({"a": (2, 3)}, "a") == 3 / 8
+    assert hook._use_prior({"a": (2, 3)}, "never-injected") == 0.2
+
+
+@pytest.mark.parametrize("session,arm", [
+    ("s-1", "B"), ("s-2", "A"), ("s-3", "A"), ("s-4", "A"), ("", "A"),
+])
+def test_a_session_maps_to_its_arm(session, arm):
+    h = load_hook({"HOOK_AB_VARIANT": "v3+phero"})
+    ranker = h._ranker_for(session, True)
+    assert (ranker.arm, ranker.variant) == (arm, "v3+phero" if session else "")
+
+
+def test_a_turn_that_is_not_logged_stays_on_the_current_ranker(tmp_path):
+    memory = write_list(tmp_path)
+    env = {"LOCI_MEMORY_DIR": str(memory), "HOOK_AB_VARIANT": "v3+phero", "HOOK_PHERO_EPSILON": "0"}
+    deposits = {}
+    for flag in ("0", "1"):
+        h = load_hook({**env, "HOOK_USE_LOG": flag, "HOOK_RECENT_TTL_S": "0"})
+        _, calls = _turn(h, PHERO_POINTS, session=ARM_B_SESSION)
+        deposits[flag] = len(_deposit_bodies(calls))
+    assert deposits == {"0": 0, "1": 1}
+
+
+def test_a_subagent_turn_runs_its_sessions_arm(tmp_path):
+    memory = write_list(tmp_path)
+    h = load_hook({"LOCI_MEMORY_DIR": str(memory), "HOOK_AB_VARIANT": "v3+phero"})
+    h._embed = lambda t: [0.1]
+    h._load_rules_summary = lambda: ""
+    calls = fake_urlopen(h, _hit_response(PHERO_POINTS))
+    try:
+        run_main(h, {"hook_event_name": "SubagentStart", "prompt": PROMPT,
+                     "session_id": ARM_B_SESSION}, env={"HERMES_SUBAGENT": "1"})
+    finally:
+        calls.stop()
+    end = _rows(memory)[-1]
+    assert (end["arm"], end["observer"], [c["ms"] for c in end["candidates"]]) == (
+        "B", False, [0.8109])
+
+
+def test_an_unknown_variant_is_said_and_ignored(tmp_path, capsys):
+    _, _, calls, end = _ab_turn(tmp_path, {"HOOK_AB_VARIANT": "v3-nophero"}, ARM_B_SESSION,
+                                PHERO_POINTS)
+    assert _arm_fields(end) == {"arm": "A", "ranker": "v3"}
+    assert _deposit_bodies(calls) == []
+    assert ("pre_llm_grounding: unknown HOOK_AB_VARIANT, every session stays in arm A"
+            in capsys.readouterr().err)

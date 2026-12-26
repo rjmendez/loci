@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import importlib.util
+import io
 import json
 import os
 import shutil
@@ -1134,3 +1135,314 @@ def test_the_cli_runs_from_a_fresh_interpreter(store):
     row = store.rows()[-1]
     assert row["errors"]["search_probe"] == "LociError"
     assert row["pool"] == {"decisions": 0, "outcomes": 0, "arms": {}}
+
+
+# ── referenced items (finding tags) ───────────────────────────────────────────
+
+def referenced(ago: float, event_id: str, fid: str) -> dict:
+    return {"event": "referenced", "session": "s" * 16, "id": fid, "event_id": event_id,
+            "where": "assistant_text", "ts": iso(ago)}
+
+
+def tagged_turn(event_id: str, ago: float, items=()) -> list[dict]:
+    rows = turn(event_id, ago, items)
+    rows[-1]["block_format"] = 2
+    return rows
+
+
+def test_referenced_items_are_counted_apart_from_use(store):
+    store.findings("f1", "f2", "f3")
+    store.hook(tagged_turn("e1", 2 * DAY, [item("f1"), item("f2"), item("f3")]))
+    store.use(cited(DAY, ["f1"]))
+    _, before = run(store)
+    assert (before["referenced_items"], before["used_items"], before["use_rate"]) == (
+        0, 1, round(1 / 3, 6))
+
+    store.hook(referenced(DAY, "e1", "f2"), referenced(DAY, "e1", "f2"),
+               referenced(DAY, "e1", "f3"),
+               referenced(DAY, "e1", "not-injected"), referenced(DAY, "no-such-turn", "f1"))
+    _, after = run(store)
+    assert after["referenced_items"] == 2
+    assert (after["used_items"], after["use_eligible_items"], after["use_rate"]) == (
+        1, 3, round(1 / 3, 6))
+    assert after["use_rate_by_tier"] == before["use_rate_by_tier"]
+
+
+def test_referenced_items_is_null_while_no_turn_showed_a_tag(store):
+    store.findings("f1")
+    store.hook(turn("e1", DAY, [item("f1")]), referenced(HOUR, "e1", "f1"))
+    _, row = run(store)
+    assert row["referenced_items"] is None
+
+
+def test_a_referenced_revoked_item_is_not_counted(store):
+    store.findings("f1", "f2")
+    store.hook(tagged_turn("e1", 2 * DAY, [item("f1"), item("f2")]),
+               referenced(DAY, "e1", "f1"), referenced(DAY, "e1", "f2"))
+    store.retract("f1", HOUR)
+    _, row = run(store)
+    assert row["referenced_items"] == 1
+
+
+def test_references_survive_log_rotation_and_old_state_files_load(store):
+    store.findings("f1")
+    store.hook(tagged_turn("e1", DAY, [item("f1")]), referenced(HOUR, "e1", "f1"))
+    state = store.instr / "memory_use_state.json"
+    state.write_text(json.dumps({"schema": 1, "turns": {}, "unreachable": {}, "uses": []}))
+    _, first = run(store)
+    store.log.unlink()
+    store.recent_turn()
+    _, second = run(store)
+    assert (first["referenced_items"], second["referenced_items"]) == (1, 1)
+    assert not list(store.instr.glob("memory_use_state.json.corrupt-*"))
+
+
+# ── use prior ─────────────────────────────────────────────────────────────────
+
+HOOK_PATH = REPO / "scripts" / "hooks" / "pre_llm_grounding.py"
+TODAY = 12 * HOUR       # NOW is noon: anything older than this was before today
+
+
+def _prior(store: Store) -> dict:
+    return json.loads((store.instr / "use_prior.json").read_text("utf-8"))
+
+
+def test_the_prior_counts_only_events_before_today(store):
+    store.findings("f1", "f2", "f3")
+    store.retract("f3", HOUR)
+    store.hook(turn("e1", 3 * DAY, [item("f1"), item("f2"), item("f3"), item("", th="ab")]),
+               turn("e2", 2 * DAY, [item("f1")]),
+               turn("e3", 2 * DAY, [item("f2")], observer=False, host="SubagentStart"),
+               turn("e4", TODAY - HOUR, [item("f1"), item("f2")]))
+    store.use(cited(2 * DAY - HOUR, ["f1"]),     # credits e2, before today
+              cited(HOUR, ["f2"]))               # credits e4, today
+    run(store)
+    assert _prior(store) == {
+        "schema": 1, "fitted_ts": NOW.isoformat(), "cutoff_ts": "2026-12-26T00:00:00+00:00",
+        "ids": {"f1": {"uses": 1, "injections": 2}, "f2": {"uses": 0, "injections": 1}}}
+
+    run(store, now=NOW + timedelta(days=1))
+    assert _prior(store)["ids"] == {"f1": {"uses": 1, "injections": 3},
+                                    "f2": {"uses": 1, "injections": 2}}
+
+
+def test_without_injection_rows_the_last_prior_is_left_to_age(store):
+    (store.instr / "use_prior.json").write_text("kept", encoding="utf-8")
+    code, _ = run(store)
+    assert (code, (store.instr / "use_prior.json").read_text("utf-8")) == (2, "kept")
+    store.recent_turn()
+    run(store)
+    assert _prior(store)["ids"] == {}
+
+
+def test_the_hook_reads_the_prior_the_fold_wrote(store):
+    store.findings("f1")
+    store.hook(turn("e1", 2 * DAY, [item("f1")]))
+    store.use(cited(DAY, ["f1"]))
+    store.recent_turn()
+    run(store, now=datetime.now(timezone.utc))
+    fitted = _prior(store)["ids"]
+    with fold.installed_hook(HOOK_PATH, store.memory) as hook:
+        priors, status = hook._load_use_prior()
+    assert status == "ok"
+    assert priors == {fid: (v["uses"], v["injections"]) for fid, v in fitted.items()}
+
+
+# ── ranker A/B ────────────────────────────────────────────────────────────────
+
+TEST_NAME = "session-label permutation, one-sided"
+
+
+def session_turn(name: str, arm: str, items: int, *, ago: float = 2 * DAY,
+                 variant: str = "v3+phero", prior: str = "") -> list[dict]:
+    """One experiment turn of session ``name``: ``items`` findings ``<name>-<n>``."""
+    rows = turn(f"e-{name}", ago, [item(f"{name}-{n}") for n in range(items)])
+    for row in rows:
+        row["session"] = name
+    rows[-1].update(arm=arm, ranker=variant if arm == "B" else "v3", variant=variant, arm_p=0.5)
+    if prior:
+        rows[-1]["prior"] = prior
+    return rows
+
+
+def experiment(store: Store, used_a: list, used_b: list, *, per_session: int = 100,
+               ago: float = 2 * DAY, **over) -> None:
+    """One session per entry, with that many of its items cited a day after injection."""
+    store.recent_turn()
+    for arm, used in (("A", used_a), ("B", used_b)):
+        for i, count in enumerate(used):
+            name = f"{arm}{i}"
+            store.hook(session_turn(name, arm, per_session, ago=ago, **over))
+            if count:
+                store.use(cited(ago - DAY, [f"{name}-{n}" for n in range(count)]))
+
+
+def _verdicts(store: Store) -> list[dict]:
+    path = store.instr / "ab_verdicts.jsonl"
+    if not path.exists():
+        return []
+    return [json.loads(line) for line in path.read_text("utf-8").splitlines()]
+
+
+def _four(ab: dict) -> tuple:
+    return ab["used_a"], ab["items_a"], ab["used_b"], ab["items_b"]
+
+
+def test_more_use_in_b_passes_and_the_four_counts_are_printed(store, capsys):
+    experiment(store, [5] * 11, [15] * 11)
+    code, row = run(store)
+    ab = row["ab"]
+    assert code == 0
+    assert ab == {
+        "variant": "v3+phero", "state": "pass", "test": TEST_NAME,
+        "used_a": 55, "items_a": 1100, "contradicted_a": 0, "sessions_a": 11,
+        "used_b": 165, "items_b": 1100, "contradicted_b": 0, "sessions_b": 11,
+        "leaks": 0, "diff": 0.1, "p": 1 / 10001, "shuffles": 10000, "seed": 20261226,
+        "judged_ts": NOW.isoformat()}
+    assert _verdicts(store) == [ab]
+    assert json.loads(capsys.readouterr().out.splitlines()[-1])["ab"] == ab
+
+
+def test_less_use_in_b_fails(store):
+    experiment(store, [15] * 11, [5] * 11)
+    ab = run(store)[1]["ab"]
+    assert (ab["state"], ab["diff"], ab["p"]) == ("fail", -0.1, 1 / 10001)
+
+
+# Enumerating all C(22,11) labelings of the first two gives p = 0.2615.
+@pytest.mark.parametrize("used_a,used_b,diff,p", [
+    ([4, 8, 12, 6, 10, 14, 5, 9, 13, 7, 11], [5, 9, 13, 7, 11, 15, 6, 10, 14, 8, 12],
+     0.01, 2595 / 10001),
+    ([5, 9, 13, 7, 11, 15, 6, 10, 14, 8, 12], [4, 8, 12, 6, 10, 14, 5, 9, 13, 7, 11],
+     -0.01, 2510 / 10001),
+    ([10] * 11, [10] * 11, 0.0, 1.0),
+])
+def test_a_difference_within_the_noise_is_no_difference(store, used_a, used_b, diff, p):
+    experiment(store, used_a, used_b)
+    ab = run(store)[1]["ab"]
+    assert (ab["state"], ab["diff"], ab["p"]) == ("no_difference", diff, p)
+
+
+def test_the_labels_move_with_whole_sessions_not_items(store):
+    """Every use is in one session of B: shuffling items would call that a sure win."""
+    experiment(store, [0] * 11, [100] + [0] * 10)
+    ab = run(store)[1]["ab"]
+    assert _four(ab) == (0, 1100, 100, 1100)
+    assert (ab["state"], ab["p"]) == ("no_difference", 4987 / 10001)     # exactly 0.5
+
+
+@pytest.mark.parametrize("last,state", [(99, "collecting"), (100, "pass")])
+def test_no_verdict_until_each_arm_has_1100_items(store, last, state):
+    experiment(store, [5] * 11, [15] * 10)
+    store.hook(session_turn("B10", "B", last))
+    store.use(cited(DAY, [f"B10-{n}" for n in range(15)]))
+    ab = run(store)[1]["ab"]
+    assert (ab["state"], _four(ab), ab["test"]) == (state, (55, 1100, 165, 1000 + last), TEST_NAME)
+    assert ("p" in ab, "diff" in ab) == (state == "pass", state == "pass")
+    assert _verdicts(store) == ([ab] if state == "pass" else [])
+
+
+def test_the_verdict_is_taken_once(store):
+    experiment(store, [5] * 11, [15] * 11)
+    first = run(store)[1]["ab"]
+    # Enough further uses in arm A to reverse the difference.
+    for i in range(11):
+        store.use(cited(HOUR, [f"A{i}-{n}" for n in range(5, 90)]))
+    second = run(store, now=NOW + timedelta(hours=2))[1]["ab"]
+    assert second == first and first["state"] == "pass"
+    assert _verdicts(store) == [first]
+
+
+@pytest.mark.parametrize("in_a,in_b,state", [(0, 1, "no_difference"), (1, 1, "pass")])
+def test_a_pass_needs_the_contradicted_rate_in_b_not_above_a(store, in_a, in_b, state):
+    experiment(store, [5] * 11, [15] * 11)
+    store.use(answer_check(DAY, contradiction=[f"A0-{n}" for n in range(50, 50 + in_a)]
+                           + [f"B0-{n}" for n in range(50, 50 + in_b)]))
+    ab = run(store)[1]["ab"]
+    assert (ab["contradicted_a"], ab["contradicted_b"], ab["state"]) == (in_a, in_b, state)
+
+
+def test_a_leak_stops_a_pass(store):
+    experiment(store, [5] * 11, [15] * 11)
+    store.finding("B0-99")
+    store.retract("B0-99", 3 * DAY)          # before it was injected
+    ab = run(store)[1]["ab"]
+    assert (ab["leaks"], ab["items_b"], ab["state"]) == (1, 1099, "collecting")
+    store.hook(session_turn("B11", "B", 1))
+    ab = run(store)[1]["ab"]
+    assert (ab["leaks"], ab["items_b"], ab["state"]) == (1, 1100, "no_difference")
+
+
+@pytest.mark.parametrize("prior,items_b", [("ok", 110), ("stale", 100), ("missing", 100)])
+def test_turns_without_a_prior_are_left_out(store, prior, items_b):
+    experiment(store, [1], [2], variant="v3+use_prior", prior="ok")
+    store.hook(session_turn("B9", "B", 10, variant="v3+use_prior", prior=prior))
+    ab = run(store)[1]["ab"]
+    assert (ab["items_a"], ab["items_b"]) == (100, items_b)
+
+
+def test_subagent_and_unassigned_turns_are_not_in_the_experiment(store):
+    experiment(store, [1], [2])
+    subagent = session_turn("B8", "B", 10)
+    subagent[-1].update(observer=False)
+    store.hook(subagent, turn("plain", DAY, [item("x1")]))
+    ab = run(store)[1]["ab"]
+    assert _four(ab) == (1, 100, 2, 100)
+
+
+def test_an_experiment_being_collected_outlives_the_35_days(store):
+    experiment(store, [5] * 11, [15] * 10, ago=34 * DAY)
+    assert run(store)[1]["ab"]["state"] == "collecting"
+    # 20 days later the first turns are 54 days old; a recent one keeps the experiment alive.
+    later = NOW + timedelta(days=20)
+    store.hook(session_turn("A11", "A", 1, ago=-19 * DAY))
+    run(store, now=later)
+    store.log.unlink()
+    store.uses.unlink()
+    store.hook(session_turn("B10", "B", 100, ago=-21 * DAY))
+    ab = run(store, now=NOW + timedelta(days=22))[1]["ab"]
+    assert (ab["state"], _four(ab)) == ("pass", (55, 1101, 150, 1100))
+
+
+def test_a_judged_or_abandoned_experiment_is_pruned(store):
+    experiment(store, [5] * 11, [15] * 11, ago=34 * DAY)
+    assert run(store)[1]["ab"]["state"] == "pass"
+    store.hook(turn("plain", -19 * DAY, outcome="no_match"))
+    _, row = run(store, now=NOW + timedelta(days=20))
+    state = json.loads((store.instr / "memory_use_state.json").read_text("utf-8"))
+    assert (list(state["turns"]), state["uses"]) == (["recent", "plain"], [])
+    assert row["ab"] == {"variant": "", "state": "none"}
+
+
+def test_no_experiment_rows_report_none_and_stdout_is_unchanged(store, capsys):
+    store.recent_turn()
+    _, row = run(store)
+    assert row["ab"] == {"variant": "", "state": "none"}
+    assert sorted(json.loads(capsys.readouterr().out.splitlines()[-1])) == [
+        "log_path", "rows_read", "state"]
+    assert _verdicts(store) == []
+
+
+def test_the_real_hooks_arm_rows_are_what_the_fold_counts(store, monkeypatch):
+    """One turn per arm through the installed hook, then the fold over its log."""
+    monkeypatch.setenv("HOOK_AB_VARIANT", "v3+phero")
+    monkeypatch.setenv("HOOK_PHERO_EPSILON", "0")
+    monkeypatch.setenv("QDRANT_URL", "http://qdrant.invalid:6333")
+    monkeypatch.setenv("TMPDIR", str(store.instr.parent))
+    monkeypatch.setattr("tempfile.tempdir", str(store.instr.parent))
+    with fold.installed_hook(HOOK_PATH, store.memory) as hook:
+        monkeypatch.setattr(hook, "_embed", lambda text: [0.1])
+        monkeypatch.setattr(hook, "_load_rules_summary", lambda: "")
+        monkeypatch.setattr(hook, "_pheromone_deposit", lambda *a, **k: None)
+        monkeypatch.setattr(hook, "_search_collection", lambda collection, *a, **k: [
+            {"collection": collection, "point_id": "f1", "score": 0.9, "importance": 0.9,
+             "fused": 0.81, "content": "the loader reads two files", "payload": {}}
+        ] if collection == "loci_memory" else [])
+        for session in ("s-1", "s-3"):
+            monkeypatch.setattr("sys.stdin", io.StringIO(json.dumps({
+                "hook_event_name": "UserPromptSubmit", "prompt": "loader",
+                "session_id": session})))
+            hook.main()
+    ab = run(store, now=datetime.now(timezone.utc))[1]["ab"]
+    assert (ab["variant"], ab["state"], _four(ab), ab["sessions_a"], ab["sessions_b"]) == (
+        "v3+phero", "collecting", (0, 1, 0, 1), 1, 1)

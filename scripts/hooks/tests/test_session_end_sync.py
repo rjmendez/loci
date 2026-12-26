@@ -1775,3 +1775,282 @@ def test_findings_loads_is_orjson_when_importable(hook):
         assert hook._findings_loads is hook._strict_json_loads
     else:
         assert hook._findings_loads is orjson.loads
+
+
+# ---------------------------------------------------------------------------
+# finding tags the assistant named (HOOK_BLOCK_TAGS)
+# ---------------------------------------------------------------------------
+
+SESSION = "s-1"
+SESSION_HASH = "6a840baf5d8c3ff2"  # sha256(b"s-1")[:16]
+FINDING = "5c9cdbd5-1111-4222-8333-444455556666"
+OTHER_FINDING = "a1b2c3d4-9999-4888-8777-666655554444"
+T0 = "2026-12-26T10:00:00+00:00"
+GROUNDING_PATH = HOOK_PATH.parent / "pre_llm_grounding.py"
+
+
+@pytest.fixture
+def tagged(tmp_path):
+    """The hook with tags on, its memory dir beside a fresh instrumentation dir."""
+    env = {"HOOK_BLOCK_TAGS": "1", "LOCI_MEMORY_DIR": str(tmp_path / "memory-sessions"),
+           "LOCI_STATE_DB": str(tmp_path / "state.db"),
+           "LOCI_SYNC_CACHE": str(tmp_path / "synccache")}
+    (tmp_path / "instrumentation").mkdir()
+    return load_hook(env), tmp_path, env
+
+
+def _injection(event_id, ids, ts=T0, session=SESSION_HASH, **over):
+    row = {"schema": 1, "ts": ts, "event": "turn_end", "event_id": event_id, "session": session,
+           "observer": True, "block_format": 2,
+           "candidates": [{"c": "loci_memory", "id": i, "sel": True} for i in ids]}
+    row.update(over)
+    return row
+
+
+def _write_jsonl(path, rows, mode="a"):
+    with open(path, mode, encoding="utf-8", newline="\n") as fh:
+        fh.write("".join(json.dumps(r) + "\n" for r in rows))
+
+
+def _says(text, ts="2026-12-26T10:00:05Z", **over):
+    return {"type": "assistant", "timestamp": ts,
+            "message": {"role": "assistant", "content": [{"type": "text", "text": text}]}, **over}
+
+
+def _calls_tool(tool_input, ts="2026-12-26T10:00:05Z"):
+    return {"type": "assistant", "timestamp": ts, "message": {"role": "assistant", "content": [
+        {"type": "tool_use", "name": "Bash", "input": tool_input}]}}
+
+
+def _log(tmp_path):
+    return tmp_path / "instrumentation" / "memory_use_hook.jsonl"
+
+
+def _referenced(tmp_path):
+    rows = [json.loads(ln) for ln in _log(tmp_path).read_text("utf-8").splitlines()]
+    return [r for r in rows if r["event"] == "referenced"]
+
+
+def _brief(rows):
+    return [(r["session"], r["id"], r["event_id"], r["where"]) for r in rows]
+
+
+@pytest.mark.parametrize("record,where", [
+    (_says("Per f:5c9cdbd5 the loader reads two files."), "assistant_text"),
+    (_calls_tool({"command": "grep f:5c9cdbd5 notes"}), "tool_input"),
+    (_calls_tool({"claims": [{"text": "see (f:5c9cdbd5)"}]}), "tool_input"),
+    ({"type": "assistant", "message": {"content": "f:5c9cdbd5\nholds"}}, "assistant_text"),
+    ({"type": "user", "timestamp": T0, "message": {"role": "user", "content": "f:5c9cdbd5?"}},
+     None),
+    ({"type": "user", "message": {"content": [
+        {"type": "tool_result", "content": "[loci-memory|0.90|f:5c9cdbd5] x"}]}}, None),
+    (_says("f:5c9cdbd5", isSidechain=True), None),
+    (_says("ref:5c9cdbd5 and f:5c9cdbd5ab and if:5c9cdbd5"), None),
+    ({"type": "assistant", "message": {"content": [
+        {"type": "thinking", "thinking": "f:5c9cdbd5"}]}}, None),
+])
+def test_only_assistant_text_and_tool_inputs_count(tagged, record, where):
+    mod, tmp_path, _ = tagged
+    transcript = tmp_path / "t.jsonl"
+    _write_jsonl(_log(tmp_path), [_injection("e1", [FINDING, OTHER_FINDING])])
+    _write_jsonl(transcript, [record])
+    assert mod.record_references(SESSION, str(transcript)) == (0 if where is None else 1)
+    assert _brief(_referenced(tmp_path)) == (
+        [] if where is None else [(SESSION_HASH, FINDING, "e1", where)])
+
+
+def test_the_row_has_exactly_these_fields(tagged):
+    mod, tmp_path, _ = tagged
+    transcript = tmp_path / "t.jsonl"
+    _write_jsonl(_log(tmp_path), [_injection("e1", [FINDING])])
+    _write_jsonl(transcript, [_says("f:5c9cdbd5")])
+    mod.record_references(SESSION, str(transcript))
+    [row] = _referenced(tmp_path)
+    ts = row.pop("ts")
+    assert ts.endswith("+00:00") and len(ts) == 32
+    assert row == {"event": "referenced", "session": SESSION_HASH, "id": FINDING,
+                   "event_id": "e1", "where": "assistant_text"}
+
+
+def test_a_second_stop_adds_nothing_and_new_bytes_are_scanned_once(tagged):
+    mod, tmp_path, _ = tagged
+    transcript = tmp_path / "t.jsonl"
+    _write_jsonl(_log(tmp_path), [_injection("e1", [FINDING, OTHER_FINDING])])
+    _write_jsonl(transcript, [_says("f:5c9cdbd5")])
+    assert mod.record_references(SESSION, str(transcript)) == 1
+    offset_file = tmp_path / "instrumentation" / "stop_offsets" / SESSION_HASH
+    assert json.loads(offset_file.read_text("utf-8")) == {
+        "offset": transcript.stat().st_size, "seen": [f"{FINDING} e1"]}
+    assert mod.record_references(SESSION, str(transcript)) == 0
+
+    # The same tag again is the same (session, id, event_id); the other one is new.
+    _write_jsonl(transcript, [_says("f:5c9cdbd5 again, and f:a1b2c3d4")])
+    assert mod.record_references(SESSION, str(transcript)) == 1
+    assert [(r["id"], r["event_id"]) for r in _referenced(tmp_path)] == [
+        (FINDING, "e1"), (OTHER_FINDING, "e1")]
+
+    # A later injection of the first one is a new key.
+    _write_jsonl(_log(tmp_path), [_injection("e2", [FINDING], ts="2026-12-26T11:00:00+00:00")])
+    _write_jsonl(transcript, [_says("f:5c9cdbd5", ts="2026-12-26T11:00:09Z")])
+    assert mod.record_references(SESSION, str(transcript)) == 1
+    assert _referenced(tmp_path)[-1]["event_id"] == "e2"
+
+
+def test_already_scanned_bytes_are_not_read_again(tagged):
+    """An injection logged after a mention was scanned does not revive that mention."""
+    mod, tmp_path, _ = tagged
+    transcript = tmp_path / "t.jsonl"
+    _write_jsonl(transcript, [_says("f:5c9cdbd5", ts=None)])
+    _log(tmp_path).write_text("", encoding="utf-8")
+    assert mod.record_references(SESSION, str(transcript)) == 0
+    _write_jsonl(_log(tmp_path), [_injection("e1", [FINDING])])
+    assert mod.record_references(SESSION, str(transcript)) == 0
+    _write_jsonl(transcript, [_says("f:5c9cdbd5", ts=None)])
+    assert mod.record_references(SESSION, str(transcript)) == 1
+
+
+def test_a_line_still_being_written_waits_for_the_next_stop(tagged):
+    mod, tmp_path, _ = tagged
+    transcript = tmp_path / "t.jsonl"
+    _write_jsonl(_log(tmp_path), [_injection("e1", [FINDING])])
+    line = json.dumps(_says("f:5c9cdbd5")) + "\n"
+    transcript.write_bytes(line[:40].encode())
+    assert mod.record_references(SESSION, str(transcript)) == 0
+    transcript.write_bytes(line.encode())
+    assert mod.record_references(SESSION, str(transcript)) == 1
+
+
+def test_a_tag_credits_the_latest_injection_before_the_message(tagged):
+    mod, tmp_path, _ = tagged
+    transcript = tmp_path / "t.jsonl"
+    _write_jsonl(_log(tmp_path), [
+        _injection("e-old", [FINDING], ts="2026-12-26T09:00:00+00:00"),
+        _injection("e-mid", [FINDING], ts="2026-12-26T10:00:00+00:00"),
+        _injection("e-later", [FINDING], ts="2026-12-26T12:00:00+00:00")])
+    _write_jsonl(transcript, [_says("f:5c9cdbd5", ts="2026-12-26T10:30:00Z")])
+    mod.record_references(SESSION, str(transcript))
+    assert [r["event_id"] for r in _referenced(tmp_path)] == ["e-mid"]
+
+
+@pytest.mark.parametrize("over", [
+    {"session": "0" * 16}, {"observer": False}, {"block_format": 1},
+    {"candidates": [{"c": "loci_memory", "id": FINDING, "sel": False}]},
+])
+def test_only_tagged_lines_this_session_was_shown_can_be_named(tagged, over):
+    mod, tmp_path, _ = tagged
+    transcript = tmp_path / "t.jsonl"
+    _write_jsonl(transcript, [_says("f:5c9cdbd5")])
+    _write_jsonl(_log(tmp_path), [_injection("e1", [FINDING], **over)])
+    assert mod.record_references(SESSION, str(transcript)) == 0
+    # Twin: the same transcript bytes against a row that does qualify.
+    (tmp_path / "instrumentation" / "stop_offsets" / SESSION_HASH).unlink()
+    _write_jsonl(_log(tmp_path), [_injection("e2", [FINDING])])
+    assert mod.record_references(SESSION, str(transcript)) == 1
+
+
+def test_rotated_logs_are_read_too(tagged):
+    mod, tmp_path, _ = tagged
+    transcript = tmp_path / "t.jsonl"
+    _write_jsonl(_log(tmp_path).with_name("memory_use_hook.jsonl.2"), [_injection("e1", [FINDING])])
+    _write_jsonl(transcript, [_says("f:5c9cdbd5")])
+    assert mod.record_references(SESSION, str(transcript)) == 1
+
+
+@pytest.mark.parametrize("env,recorded", [
+    ({}, 1), ({"HOOK_BLOCK_TAGS": "0"}, 0), ({"HOOK_USE_LOG": "0"}, 0),
+    ({"LOCI_MEMORY_DIR": ""}, 0),
+])
+def test_references_need_tags_the_log_and_the_memory_dir(tagged, env, recorded):
+    _, tmp_path, base = tagged
+    mod = load_hook({**base, **env})
+    transcript = tmp_path / "t.jsonl"
+    _write_jsonl(_log(tmp_path), [_injection("e1", [FINDING])])
+    _write_jsonl(transcript, [_says("f:5c9cdbd5")])
+    assert mod.record_references(SESSION, str(transcript)) == recorded
+    assert (tmp_path / "instrumentation" / "stop_offsets").exists() is bool(recorded)
+
+
+def test_a_failed_write_keeps_the_offset_so_the_next_stop_retries(tagged, monkeypatch):
+    mod, tmp_path, _ = tagged
+    transcript = tmp_path / "t.jsonl"
+    _write_jsonl(_log(tmp_path), [_injection("e1", [FINDING])])
+    _write_jsonl(transcript, [_says("f:5c9cdbd5")])
+    attempts = []
+
+    def full_disk(fd, data):
+        attempts.append(data)
+        raise OSError("no space")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(mod.os, "write", full_disk)
+        with pytest.raises(OSError, match="no space"):
+            mod.record_references(SESSION, str(transcript))
+    assert len(attempts) == 1
+    assert not (tmp_path / "instrumentation" / "stop_offsets" / SESSION_HASH).exists()
+    assert mod.record_references(SESSION, str(transcript)) == 1
+
+
+def test_main_records_the_tag_before_the_unchanged_session_exit(tagged):
+    """A turn that names the tag only in a tool call adds no message, so it must be
+    scanned before the msg_count fast path leaves."""
+    mod, tmp_path, _ = tagged
+    transcript = tmp_path / "t.jsonl"
+    _write_jsonl(_log(tmp_path), [_injection("e1", [FINDING])])
+    _write_jsonl(transcript, [_says("a long enough earlier answer without any tag"),
+                              _calls_tool({"command": "show f:5c9cdbd5"})])
+    mod.write_cache(SESSION, 1)
+    calls, patcher = patch_urlopen(mod, OSError("must not be reached"))
+    try:
+        code = run_main(mod, {"session_id": SESSION, "transcript_path": str(transcript)})
+    finally:
+        patcher.stop()
+    assert (code, calls) == (0, [])
+    assert _brief(_referenced(tmp_path)) == [(SESSION_HASH, FINDING, "e1", "tool_input")]
+
+
+def test_a_broken_reference_scan_still_syncs_the_session(tagged, capsys):
+    mod, tmp_path, _ = tagged
+    transcript = tmp_path / "t.jsonl"
+    _write_jsonl(transcript, [_says("an answer long enough to be synced, f:5c9cdbd5")])
+    (tmp_path / "instrumentation" / "stop_offsets").write_text("not a directory")
+    calls, patcher = patch_urlopen(mod, lambda req: Resp(
+        {"data": [{"embedding": [0.1, 0.2, 0.3, 0.4]}], "status": "ok"}))
+    try:
+        run_main(mod, {"session_id": SESSION, "transcript_path": str(transcript)})
+    finally:
+        patcher.stop()
+    assert [c["method"] for c in calls if c["url"].endswith("/points")] == ["PUT"]
+    assert "[session_end_sync] tag references skipped: FileExistsError" in capsys.readouterr().err
+
+
+def test_the_grounding_hooks_own_rows_are_what_the_scan_reads(tagged):
+    """End to end over the two real hooks: inject a tagged line, then name it."""
+    mod, tmp_path, env = tagged
+    spec = importlib.util.spec_from_file_location("_grounding_for_tags", GROUNDING_PATH)
+    grounding = importlib.util.module_from_spec(spec)
+    with mock.patch.dict(os.environ, {**BASE_ENV, **env}, clear=True), \
+            mock.patch("tempfile.tempdir", str(tmp_path)):
+        spec.loader.exec_module(grounding)
+        grounding._embed = lambda text: [0.1]
+        grounding._load_rules_summary = lambda: ""
+        point = {"id": FINDING, "score": 0.9,
+                 "payload": {"text": "the loader reads two files", "numeric_confidence": 0.9}}
+
+        def respond(req, timeout=None):
+            memory = req.full_url.split("/")[-3] == "loci_memory"
+            return Resp({"result": [point] if memory else []})
+
+        out = io.StringIO()
+        stdin = io.StringIO(json.dumps({"hook_event_name": "UserPromptSubmit",
+                                        "prompt": "loader", "session_id": SESSION}))
+        with mock.patch.object(grounding.urllib.request, "urlopen", respond), \
+                mock.patch.object(grounding.sys, "stdin", stdin), \
+                mock.patch.object(grounding.sys, "stdout", out):
+            grounding.main()
+    assert "[loci-memory|0.90|f:5c9cdbd5] the loader reads two files" in out.getvalue()
+    injected = json.loads(_log(tmp_path).read_text("utf-8").splitlines()[-1])
+    transcript = tmp_path / "t.jsonl"
+    _write_jsonl(transcript, [_says("Going by f:5c9cdbd5, yes.", ts="2099-01-01T00:00:00Z")])
+    assert mod.record_references(SESSION, str(transcript)) == 1
+    assert _brief(_referenced(tmp_path)) == [
+        (SESSION_HASH, FINDING, injected["event_id"], "assistant_text")]

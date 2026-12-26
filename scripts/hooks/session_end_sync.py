@@ -10,9 +10,13 @@ id that never resolves there, from the transcript, embeds via Ollama
 Fast path: if the session has no new messages since the last upsert (checked
 via a lightweight mtime file), exit 0 immediately.
 
+With HOOK_BLOCK_TAGS=1 it first scans the transcript bytes added since the last Stop
+for the finding tags pre_llm_grounding.py put in the block, and logs one "referenced"
+row per (session, finding, injection) to that hook's injection log. Fails open.
+
 Target latency budget: <500ms (Ollama ~70ms warm + Qdrant ~15ms + overhead).
 """
-import json, sys, os, math, re, sqlite3, hashlib, datetime, time
+import json, sys, os, math, re, sqlite3, hashlib, datetime, time, tempfile
 import urllib.request, urllib.error
 
 # Accept the legacy HERMES_* spelling. Deployed copies sit in ~/.claude/hooks
@@ -138,6 +142,18 @@ CACHE_DIR   = os.path.expanduser(os.environ.get("LOCI_SYNC_CACHE", "~/.hermes/.s
 AGENT_ID    = os.environ.get("HERMES_AGENT_ID", "")
 PROFILE     = os.environ.get("HERMES_PROFILE", "")
 ACTIVE_INV  = os.environ.get("LOCI_ACTIVE_INVESTIGATION", "").strip()
+# Tag references. The log is the grounding hook's, found the same way: beside the
+# server's memory dir, never derived from "~".
+BLOCK_TAGS  = os.environ.get("HOOK_BLOCK_TAGS", "0").strip() == "1"
+USE_LOG_ENABLED = os.environ.get("HOOK_USE_LOG", "1").strip() != "0"
+_MEMORY_DIR = os.environ.get("LOCI_MEMORY_DIR", "")
+INSTRUMENTATION_DIR = (os.path.join(os.path.dirname(os.path.abspath(_MEMORY_DIR)), "instrumentation")
+                       if _MEMORY_DIR else None)
+HOOK_LOG_NAME = "memory_use_hook.jsonl"
+HOOK_LOG_KEEP = 4           # rotated files beside the live one, as in the grounding hook
+OFFSETS_DIR_NAME = "stop_offsets"
+# A tag is "f:" and the first 8 characters of a finding id. "if:" is not one.
+_TAG_PRESCREEN = re.compile(r"(?<![0-9A-Za-z_])f:")
 # ───────────────────────────────────────────────────────────────────────────
 
 def ensure_collection():
@@ -565,12 +581,180 @@ def _check_wiring_obligations(investigation_id: str, payload: dict) -> "str | No
     return f" | ⚠ UNRESOLVED WIRING OBLIGATIONS: {count}"
 
 
+def _epoch(value) -> "float | None":
+    try:
+        parsed = datetime.datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=datetime.timezone.utc)
+    return parsed.timestamp()
+
+
+def _strings(value):
+    """Every string in a tool input, keys included."""
+    stack = [value]
+    while stack:
+        item = stack.pop()
+        if isinstance(item, str):
+            yield item
+        elif isinstance(item, dict):
+            stack.extend(reversed([part for pair in item.items() for part in pair]))
+        elif isinstance(item, list):
+            stack.extend(reversed(item))
+
+
+def _assistant_strings(message):
+    """``(where, text)`` for the text blocks and tool_use inputs of an assistant message."""
+    content = (message or {}).get("content")
+    if isinstance(content, str):
+        yield "assistant_text", content
+        return
+    if not isinstance(content, list):
+        return
+    for block in content:
+        if not isinstance(block, dict):
+            continue
+        if block.get("type") == "text" and isinstance(block.get("text"), str):
+            yield "assistant_text", block["text"]
+        elif block.get("type") == "tool_use":
+            for text in _strings(block.get("input")):
+                yield "tool_input", text
+
+
+def _new_mentions(transcript_path: str, offset: int):
+    """``(mentions, offset)``: ``(ts, where, text)`` of the assistant strings that may
+    hold a tag in the complete lines from ``offset`` on, and where the next scan starts.
+    A line still being written is left for that scan."""
+    if os.path.getsize(transcript_path) < offset:
+        offset = 0          # rewritten: the emitted keys stop a repeat
+    mentions = []
+    with open(transcript_path, "rb") as fh:
+        fh.seek(offset)
+        for raw in fh:
+            if not raw.endswith(b"\n"):
+                break
+            offset += len(raw)
+            if b"f:" not in raw:        # no tag in it: not worth parsing
+                continue
+            try:
+                rec = json.loads(raw.decode("utf-8", errors="replace"))
+            except ValueError:
+                continue
+            # A subagent's records are not the session's answer.
+            if (not isinstance(rec, dict) or rec.get("type") != "assistant"
+                    or rec.get("isSidechain") or not isinstance(rec.get("message"), dict)):
+                continue
+            ts = _epoch(rec.get("timestamp"))
+            mentions.extend((ts, where, text)
+                            for where, text in _assistant_strings(rec["message"])
+                            if _TAG_PRESCREEN.search(text))
+    return mentions, offset
+
+
+def _session_injections(session: str) -> list:
+    """``(ts, event_id, finding id)`` of every tagged line this session was shown."""
+    log = os.path.join(INSTRUMENTATION_DIR, HOOK_LOG_NAME)
+    out = []
+    for path in [f"{log}.{n}" for n in range(HOOK_LOG_KEEP, 0, -1)] + [log]:
+        try:
+            with open(path, encoding="utf-8", errors="replace") as fh:
+                lines = [line for line in fh if session in line]
+        except FileNotFoundError:
+            continue
+        for line in lines:
+            try:
+                row = json.loads(line)
+            except ValueError:
+                continue
+            if not (isinstance(row, dict) and row.get("event") == "turn_end"
+                    and row.get("session") == session and row.get("observer") is True
+                    and row.get("block_format") == 2):
+                continue
+            ts = _epoch(row.get("ts"))
+            if ts is None:
+                continue
+            out.extend((ts, str(row.get("event_id") or ""), str(c["id"]))
+                       for c in row.get("candidates") or []
+                       if isinstance(c, dict) and c.get("sel") is True and c.get("id"))
+    return out
+
+
+def _referenced_rows(session: str, mentions: list, seen: set) -> list:
+    """One row per new ``(finding, injection)``. A tag credits the latest injection
+    before the message that names it. ``seen`` holds the keys already emitted."""
+    injections = _session_injections(session)
+    now = datetime.datetime.now(tz=datetime.timezone.utc).isoformat()
+    rows = []
+    for ts, where, text in mentions:
+        latest: dict = {}
+        for injected_at, event_id, finding_id in injections:
+            if ts is not None and injected_at > ts:
+                continue
+            tag = finding_id[:8]
+            if tag not in latest or injected_at >= latest[tag][0]:
+                latest[tag] = (injected_at, event_id, finding_id)
+        for tag, (_, event_id, finding_id) in latest.items():
+            if not re.search(r"(?<![0-9A-Za-z_])f:" + re.escape(tag) + r"(?![0-9A-Za-z_])", text):
+                continue
+            key = f"{finding_id} {event_id}"
+            if key in seen:
+                continue
+            seen.add(key)
+            rows.append({"event": "referenced", "session": session, "id": finding_id,
+                         "event_id": event_id, "where": where, "ts": now})
+    return rows
+
+
+def record_references(session_id: str, transcript_path: str) -> int:
+    """Log the tags the assistant named since the last Stop. Returns the rows added.
+
+    The offset moves only after the rows are written, so a failed write is retried.
+    """
+    if not (BLOCK_TAGS and USE_LOG_ENABLED and INSTRUMENTATION_DIR
+            and transcript_path and os.path.isfile(transcript_path)):
+        return 0
+    session = hashlib.sha256(session_id.encode("utf-8", "replace")).hexdigest()[:16]
+    offsets = os.path.join(INSTRUMENTATION_DIR, OFFSETS_DIR_NAME)
+    state_path = os.path.join(offsets, session)
+    try:
+        with open(state_path, encoding="utf-8") as fh:
+            state = json.load(fh)
+        offset, seen = int(state["offset"]), {str(k) for k in state["seen"]}
+    except (OSError, ValueError, KeyError, TypeError):
+        offset, seen = 0, set()
+
+    mentions, offset = _new_mentions(transcript_path, offset)
+    rows = _referenced_rows(session, mentions, seen) if mentions else []
+    os.makedirs(offsets, exist_ok=True)
+    if rows:
+        data = "".join(json.dumps(r, separators=(",", ":")) + "\n" for r in rows).encode("utf-8")
+        flags = os.O_WRONLY | os.O_APPEND | os.O_CREAT | getattr(os, "O_BINARY", 0)
+        fd = os.open(os.path.join(INSTRUMENTATION_DIR, HOOK_LOG_NAME), flags, 0o666)
+        try:
+            os.write(fd, data)
+        finally:
+            os.close(fd)
+    fd, tmp = tempfile.mkstemp(dir=offsets, prefix=session + ".", suffix=".tmp")
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        json.dump({"offset": offset, "seen": sorted(seen)}, fh)
+    os.replace(tmp, state_path)
+    return len(rows)
+
+
 def main():
     t0 = time.monotonic()
     payload = read_stdin_payload()
     session_id = payload.get("session_id")
     if not isinstance(session_id, str) or not session_id:
         sys.exit(0)
+
+    # Before every early exit below: a turn can name a tag only inside a tool call,
+    # which the message count does not see.
+    try:
+        record_references(session_id, payload.get("transcript_path") or "")
+    except Exception as e:
+        print(f"[session_end_sync] tag references skipped: {type(e).__name__}", file=sys.stderr)
 
     # This hook is the only writer of the cache, so it is the only place that can retire it.
     try:
