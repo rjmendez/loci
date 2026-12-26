@@ -45,6 +45,9 @@ def env(monkeypatch, tmp_path):
     for k in list(os.environ):
         if k.startswith("LOCI_TEACHER_"):
             monkeypatch.delenv(k)
+    # These cover the ledger scan (the day total, and the month total with the flag off).
+    # The stored month total is covered in test_teacher_month_total.py.
+    monkeypatch.setenv("LOCI_TEACHER_MONTH_TOTAL", "0")
     monkeypatch.setattr(T, "_now", lambda: NOW)
     clock = {"t": 1000.0}
     monkeypatch.setattr(T, "_mono", lambda: clock["t"])

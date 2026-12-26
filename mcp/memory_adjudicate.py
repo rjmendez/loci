@@ -39,7 +39,7 @@ VERDICT_FOR = {"keep_a": "a_wins", "keep_b": "b_wins", "merge": "both_valid"}
 STOP_REASONS = frozenset({
     "disabled", "role_unmapped", "no_cap", "no_price", "ledger_missing", "ledger_corrupt",
     "ledger_unreadable", "ledger_error", "over_daily_cap", "over_monthly_cap", "unknown_role",
-    "sanitizer_unavailable",
+    "sanitizer_unavailable", "ledger_total_missing", "ledger_total_unreadable", "ledger_gap",
 })
 MAX_TEXT = 1200
 MAX_PARENTS = 3

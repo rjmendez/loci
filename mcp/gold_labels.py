@@ -40,7 +40,8 @@ DEFAULT_COLLECTION = "loci_memory"
 STOP_REASONS = frozenset({
     "disabled", "unknown_role", "role_unmapped", "no_cap", "no_price", "bad_estimate", "ledger_missing",
     "ledger_corrupt", "ledger_unreadable", "ledger_error", "over_per_call_cap", "over_daily_cap",
-    "over_monthly_cap", "sanitizer_unavailable", "bad_max_tokens"})
+    "over_monthly_cap", "sanitizer_unavailable", "bad_max_tokens", "ledger_total_missing", "ledger_total_unreadable",
+    "ledger_gap"})
 
 CallFn = Callable[[str, str, int, str], Dict[str, Any]]
 RetrieveFn = Callable[[str, Any], Sequence[Dict[str, Any]]]
