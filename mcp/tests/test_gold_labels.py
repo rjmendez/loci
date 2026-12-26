@@ -38,6 +38,7 @@ def env(monkeypatch, tmp_path):
         if k.startswith(("LOCI_TEACHER_", "LOCI_GOLD_")):
             monkeypatch.delenv(k)
     monkeypatch.setattr(backends, "_CONFIG_PATH", str(tmp_path / "backends.toml"))
+    monkeypatch.setenv("LOCI_TEACHER_MONTH_TOTAL", "0")   # spend from the ledger rows; see test_teacher_month_total.py
     backends._config_cache_clear()
     T.cache_clear()
     T._reservations.clear()

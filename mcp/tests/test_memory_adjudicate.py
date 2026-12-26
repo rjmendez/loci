@@ -62,6 +62,7 @@ def env(monkeypatch, tmp_path):
         if k.startswith("LOCI_TEACHER_"):
             monkeypatch.delenv(k)
     monkeypatch.delenv(M.GATE_ENV, raising=False)
+    monkeypatch.setenv("LOCI_TEACHER_MONTH_TOTAL", "0")   # spend from the ledger rows; see test_teacher_month_total.py
     monkeypatch.setattr(T, "_now", lambda: NOW)
     monkeypatch.setattr(backends, "_CONFIG_PATH", str(tmp_path / "backends.toml"))
     monkeypatch.setattr(server, "MEMORY_DIR", tmp_path / "mem")

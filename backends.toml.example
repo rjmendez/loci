@@ -155,6 +155,8 @@
 # max_usd_per_call = 0.0
 # ledger_file = "~/.loci/litellm_cost_ledger.jsonl"
 # groups_counted = []            # default: every group named under [teacher.roles]
+# month_total = true             # month spend = stored total (teacher.py ledger-init / ledger-fold) + newer rows
+# month_total_file = "~/.loci/teacher/month_total.json"
 # sanitize = true
 # chars_per_token = 3.0          # pre-call input estimate: chars / this (lower = more conservative)
 # max_bad_lines = 0              # corrupt ledger rows tolerated before the guard refuses (ledger_corrupt)

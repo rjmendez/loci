@@ -31,6 +31,8 @@ lets calls cost more than the guard thinks. Such calls are counted as overruns (
 | `safety_margin_pct` | `LOCI_TEACHER_SAFETY_MARGIN_PCT` | 10 (usable cap = cap * (100 - pct) / 100; applies to all three caps) |
 | `allow_missing_ledger` | `LOCI_TEACHER_ALLOW_MISSING_LEDGER` | false (missing ledger refuses) |
 | `settle_seconds` | `LOCI_TEACHER_SETTLE_SECONDS` | 120 |
+| `month_total` | `LOCI_TEACHER_MONTH_TOTAL` | true (0 = month spend is only what the ledger files hold) |
+| `month_total_file` | `LOCI_TEACHER_MONTH_TOTAL_FILE` | `~/.loci/teacher/month_total.json` |
 
 ## Public API (`import teacher`)
 
@@ -46,6 +48,9 @@ def teacher_call(role: str, prompt_or_messages: str | list[dict], max_tokens: in
                  purpose: str, transport=None) -> dict
 def status() -> dict
 def cache_clear() -> None
+def ledger_init(month_usd: float) -> dict                       # {ok, reason, month, month_usd, added_usd, last_ts, gap}
+def ledger_fold() -> dict
+def ledger_ack(add_usd: float) -> dict
 ```
 
 `Decision` (dataclass, `.to_dict()`): `allowed: bool`, `reason: str`, `role`, `group`, `est_usd`,
@@ -54,10 +59,11 @@ def cache_clear() -> None
 `bad_lines: int`, `settling: float`, `reservation: int`.
 
 `reason` is one of: `ok`, `disabled`, `unknown_role`, `role_unmapped`, `no_cap`, `no_price`, `bad_estimate`,
-`ledger_missing`, `ledger_corrupt`, `ledger_unreadable`, `ledger_error`, `over_per_call_cap`, `over_daily_cap`, `over_monthly_cap`.
+`ledger_missing`, `ledger_corrupt`, `ledger_unreadable`, `ledger_error`, `ledger_total_missing`, `ledger_total_unreadable`,
+`ledger_gap`, `over_per_call_cap`, `over_daily_cap`, `over_monthly_cap`.
 
 `LedgerTotals`: `month`, `day`, `by_group_month`, `by_group_day`, `missing`, `bad_lines`,
-`rows_counted`, `rows_over_call_cap`, `files`.
+`rows_counted`, `rows_over_call_cap`, `files`, `total_source`, `total_reason`, `gap`, `total_last_ts`.
 
 ### teacher_call
 
@@ -106,6 +112,29 @@ and a role's group is always counted whatever `groups_counted` says. One stray o
 do, and bad lines inside such a run are not counted. A `<file>.13` (beyond the 12 rotated siblings
 that are read) counts as an unreadable line, so it refuses rather than hiding that history.
 
+## Month total
+
+The ledger rotates and holds far less than a month, so summing its files undercounts the monthly
+cap. Month spend is instead a stored total, `{month, usd_by_group, last_ts, gap}` in
+`month_total_file`, plus the ledger rows newer than `last_ts`.
+
+- `teacher.py ledger-init --month-usd X` creates it, once, with the month-to-date spend. It never
+  overwrites a file. Until it exists the guard refuses with `ledger_total_missing`; `status` then
+  shows `month_total_source: "missing"` and `spent.month_usd` as summed from the ledger files.
+- `teacher.py ledger-fold` adds the counted-group rows newer than `last_ts` and older than 60 s.
+  Run it on a schedule, well inside the time the ledger files cover (hourly). Younger rows are
+  still counted by the guard from the files.
+- If the oldest row still held is newer than both `last_ts` and the start of the month, rows may
+  have been lost: the guard refuses with `ledger_gap`, and the next fold stores `gap: true`.
+  `teacher.py ledger-ack --add-usd X` folds, adds X (your figure for the lost spend, 0 allowed) and
+  clears it. Every ack adds its amount, also when there is no gap.
+- A new month resets the total and the gap. A fold refuses, and changes nothing, on a corrupt
+  ledger (`ledger_corrupt`) or when no role group is configured (`no_counted_groups`). A file that
+  is not of this shape, or from a later month than now, refuses with `ledger_total_unreadable`.
+- `LOCI_TEACHER_MONTH_TOTAL=0` goes back to summing the ledger files only.
+
+The day cap is always summed from the ledger files.
+
 ## Cost accounting
 
 A gateway-reported cost of `0` is treated as unknown (LiteLLM reports 0 for unmapped or unpriced
@@ -134,6 +163,9 @@ processes you run. `status()` repeats this in its `limits` field and reports `ov
 ```
 python mcp/teacher.py status          # caps, spent, remaining, by group (JSON)
 python mcp/teacher.py check <role>    # guard decision at the usable per-call cap (readiness probe); exit 0 allowed, 1 refused
+python mcp/teacher.py ledger-init --month-usd X   # seed the month total once; exit 1 if refused
+python mcp/teacher.py ledger-fold                 # add new ledger rows to it (scheduled)
+python mcp/teacher.py ledger-ack --add-usd X      # account for lost rows and clear the gap
 ```
 
 ## Judge calibration and oracle judging

@@ -7,7 +7,13 @@ LOCI_TEACHER_* env, read at call time. Spend is read from the LiteLLM cost ledge
 append-only, rotating). LiteLLM enforces no budget here: this guard is the only brake, and the
 operator-supplied [teacher.prices] table must be kept in sync with the LiteLLM config.
 
-Public API: ROLES, teacher_config, read_ledger, check, reserve, release, teacher_call, status.
+The ledger rotates and holds far less than a month, so month spend is a stored running total
+(month_total.json, advanced by ``ledger-fold``) plus the ledger rows not yet folded into it.
+LOCI_TEACHER_MONTH_TOTAL=0 goes back to summing only what the ledger files hold. Day spend is
+always read from the ledger files.
+
+Public API: ROLES, teacher_config, read_ledger, check, reserve, release, teacher_call, status,
+ledger_init, ledger_fold, ledger_ack.
 """
 from __future__ import annotations
 
@@ -18,6 +24,7 @@ import re
 import sys
 import threading
 import time
+from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field
 from datetime import datetime
 from pathlib import Path
@@ -34,6 +41,12 @@ MAX_SIBLINGS = 12                 # ledger.jsonl.1 .. .12; a .13 is counted as u
 OLD_ROWS_TO_STOP = 25             # consecutive pre-month rows that end the backward scan (one stray old row must not)
 DEFAULT_CHARS_PER_TOKEN = 3.0     # conservative (real text is ~4): more tokens estimated, so more cost
 DEFAULT_SAFETY_MARGIN_PCT = 10.0  # usable cap = cap * (100 - margin) / 100
+DEFAULT_MONTH_TOTAL = "~/.loci/teacher/month_total.json"
+# Rows younger than this are not folded yet (the guard still counts them from the ledger): the gateway stamps ``ts``
+# before it takes its write lock, so a row can land just after a slightly newer one.
+FOLD_LAG_S = 60.0
+LOCK_TIMEOUT_S = 30.0
+INIT_KEY, ACK_KEY = "(init)", "(ack)"   # usd_by_group entries for amounts the operator supplied
 _CHUNK = 1 << 20
 
 Messages = List[Dict[str, Any]]
@@ -45,6 +58,14 @@ _mono: Callable[[], float] = time.monotonic
 
 class LedgerUnreadable(Exception):
     """The ledger exists but cannot be read."""
+
+
+class TotalRefused(Exception):
+    """The month total cannot be read or changed. ``reason`` is a guard/CLI reason code."""
+
+    def __init__(self, reason: str) -> None:
+        super().__init__(reason)
+        self.reason = reason
 
 
 # ------------------------------------------------------------------ config
@@ -155,6 +176,9 @@ def teacher_config() -> Dict[str, Any]:
         "safety_margin_pct": _margin(get("safety_margin_pct", "LOCI_TEACHER_SAFETY_MARGIN_PCT", DEFAULT_SAFETY_MARGIN_PCT)),
         "allow_missing_ledger": _bool(get("allow_missing_ledger", "LOCI_TEACHER_ALLOW_MISSING_LEDGER", False), False),
         "settle_seconds": _settle(get("settle_seconds", "LOCI_TEACHER_SETTLE_SECONDS", DEFAULT_SETTLE_S)),
+        "month_total": _bool(get("month_total", "LOCI_TEACHER_MONTH_TOTAL", True), True),
+        "month_total_file": str(Path(str(get("month_total_file", "LOCI_TEACHER_MONTH_TOTAL_FILE",
+                                             DEFAULT_MONTH_TOTAL))).expanduser()),
     }
 
 
@@ -170,6 +194,10 @@ class LedgerTotals:
     rows_counted: int = 0
     rows_over_call_cap: int = 0   # counted rows costing more than max_usd_per_call (a per-call overrun seen in the ledger)
     files: List[str] = field(default_factory=list)
+    total_source: str = "ledger_scan"   # where ``month`` came from: month_total | ledger_scan | missing | unreadable
+    total_reason: str = ""              # non-empty: the month total cannot be trusted and the guard refuses with this
+    gap: bool = False                   # ledger rows were lost before they were folded into the month total
+    total_last_ts: float = 0.0
 
 
 def _reverse_lines(path: str) -> Iterator[bytes]:
@@ -208,10 +236,17 @@ def _row(line: bytes) -> Optional[tuple]:
     return ts, _norm(grp), cost
 
 
-def _scan(base: str, counted: set, month_start: float, day_start: float, call_cap: float = 0.0) -> LedgerTotals:
-    out = LedgerTotals()
+def _existing(base: str) -> List[str]:
+    """The ledger and its rotated siblings, newest first."""
     paths = [base] + [f"{base}.{i}" for i in range(1, MAX_SIBLINGS + 1)]
-    existing = [p for p in paths if os.path.exists(p)]
+    return [p for p in paths if os.path.exists(p)]
+
+
+def _scan(base: str, counted: set, month_start: float, day_start: float, call_cap: float = 0.0,
+          on_row: Optional[Callable[[float, str, float], None]] = None) -> LedgerTotals:
+    """Sum the current month from the ledger files. ``on_row`` sees every good current-month row, counted or not."""
+    out = LedgerTotals()
+    existing = _existing(base)
     if not existing:
         out.missing = True
         return out
@@ -245,6 +280,8 @@ def _scan(base: str, counted: set, month_start: float, day_start: float, call_ca
                 old_run = 0
                 out.bad_lines += pending_bad          # a current-month row followed them, so they were inside the month
                 pending_bad = 0
+                if on_row is not None:
+                    on_row(ts, grp, cost)
                 if grp not in counted:
                     continue
                 out.rows_counted += 1
@@ -264,6 +301,223 @@ def _scan(base: str, counted: set, month_start: float, day_start: float, call_ca
     return out
 
 
+# ------------------------------------------------------------------ month total
+def _edge_ts(path: str, lines: Iterator[bytes]) -> List[float]:
+    """Timestamps of the first OLD_ROWS_TO_STOP good rows of ``lines`` (several, so one stray row cannot decide)."""
+    seen: List[float] = []
+    try:
+        for line in lines:
+            row = _row(line)
+            if row and row[0] > 0:
+                seen.append(row[0])
+                if len(seen) >= OLD_ROWS_TO_STOP:
+                    break
+    except OSError as exc:
+        raise LedgerUnreadable(f"{path}: {type(exc).__name__}") from exc
+    return seen
+
+
+def _head_lines(path: str) -> Iterator[bytes]:
+    with open(path, "rb") as f:
+        yield from f
+
+
+def _oldest_ts(base: str) -> Optional[float]:
+    """The oldest row the ledger files still hold: the head of the highest sibling that has any."""
+    for p in reversed(_existing(base)):
+        seen = _edge_ts(p, _head_lines(p))
+        if seen:
+            return min(seen)
+    return None
+
+
+def _newest_ts(base: str) -> Optional[float]:
+    for p in _existing(base):
+        seen = _edge_ts(p, _reverse_lines(p))
+        if seen:
+            return max(seen)
+    return None
+
+
+def _month_window() -> tuple:
+    """(month_start, day_start, "YYYY-MM") in local time."""
+    lt = datetime.fromtimestamp(_now())
+    month_start = lt.replace(day=1, hour=0, minute=0, second=0, microsecond=0).timestamp()
+    day_start = lt.replace(hour=0, minute=0, second=0, microsecond=0).timestamp()
+    return month_start, day_start, f"{lt.year:04d}-{lt.month:02d}"
+
+
+def _lost_rows(base: str, last_ts: float, month_start: float) -> bool:
+    """True when rows of this month may have left the ledger before they were folded."""
+    oldest = _oldest_ts(base)
+    return oldest is not None and oldest > max(last_ts, month_start)
+
+
+def _load_total(path: str, month: str) -> Dict[str, Any]:
+    """The stored {month, usd_by_group, last_ts, gap}. Raises TotalRefused when absent or not exactly that."""
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            d = json.load(f)
+    except FileNotFoundError:
+        raise TotalRefused("ledger_total_missing") from None
+    except (OSError, ValueError, RecursionError) as exc:
+        raise TotalRefused("ledger_total_unreadable") from exc
+
+    def amount(v: Any) -> bool:
+        return isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v) and v >= 0
+
+    if not (isinstance(d, dict) and isinstance(d.get("month"), str) and re.fullmatch(r"\d{4}-\d{2}", d["month"])
+            and d["month"] <= month      # a total from a later month means the clock went back: do not reset it
+            and isinstance(d.get("usd_by_group"), dict) and all(amount(v) for v in d["usd_by_group"].values())
+            and amount(d.get("last_ts")) and isinstance(d.get("gap"), bool)):
+        raise TotalRefused("ledger_total_unreadable")
+    return d
+
+
+def _write_total(path: str, state: Dict[str, Any]) -> None:
+    tmp = f"{path}.{os.getpid()}.tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(state, f, sort_keys=True)
+        f.flush()
+        os.fsync(f.fileno())
+    for attempt in range(20):
+        try:
+            os.replace(tmp, path)
+            return
+        except PermissionError:      # Windows: a reader has the old file open for a moment
+            if attempt == 19:
+                os.unlink(tmp)
+                raise
+            time.sleep(0.05)
+
+
+def _try_lock(fd: int) -> bool:
+    os.lseek(fd, 0, os.SEEK_SET)
+    try:
+        if sys.platform == "win32":
+            import msvcrt
+            msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+        else:
+            os.lockf(fd, os.F_TLOCK, 1)     # not ``import fcntl``: mcp/fcntl.py shadows the stdlib module
+    except OSError:
+        return False
+    return True
+
+
+_total_thread_lock = threading.Lock()   # lockf is per process, so threads need their own
+
+
+@contextmanager
+def _total_lock(path: str) -> Iterator[None]:
+    """One writer of the month total at a time, across processes. Closing the file drops the lock."""
+    Path(path).parent.mkdir(parents=True, exist_ok=True)
+    deadline = time.monotonic() + LOCK_TIMEOUT_S
+    if not _total_thread_lock.acquire(timeout=LOCK_TIMEOUT_S):
+        raise TotalRefused("ledger_total_locked")
+    try:
+        fd = os.open(path + ".lock", os.O_RDWR | os.O_CREAT, 0o600)
+        try:
+            while not _try_lock(fd):
+                if time.monotonic() >= deadline:
+                    raise TotalRefused("ledger_total_locked")
+                time.sleep(0.05)
+            yield
+        finally:
+            os.close(fd)
+    finally:
+        _total_thread_lock.release()
+
+
+def _fold(cfg: Dict[str, Any], state: Dict[str, Any]) -> tuple:
+    """(new state, usd added): counted rows newer than last_ts and older than FOLD_LAG_S, added once."""
+    counted = {_norm(g) for g in cfg["groups_counted"]}
+    if not counted:                     # advancing last_ts with nothing counted would drop that spend for good
+        raise TotalRefused("no_counted_groups")
+    month_start, day_start, month = _month_window()
+    same = state["month"] == month
+    by_group = dict(state["usd_by_group"]) if same else {}
+    last_ts = float(state["last_ts"])
+    upto = _now() - FOLD_LAG_S
+    newest, added = last_ts, 0.0
+
+    def take(ts: float, grp: str, cost: float) -> None:
+        nonlocal newest, added
+        if last_ts < ts <= upto:
+            newest = max(newest, ts)    # any group advances it: a month with no teacher calls must not look like a gap
+            if grp in counted:
+                by_group[grp] = by_group.get(grp, 0.0) + cost
+                added += cost
+
+    base = cfg["ledger_file"]
+    led = _scan(base, counted, month_start, day_start, on_row=take)
+    if led.missing:
+        raise TotalRefused("ledger_missing")
+    if led.bad_lines > cfg["max_bad_lines"]:
+        raise TotalRefused("ledger_corrupt")     # last_ts stays put, so nothing is skipped silently
+    gap = (same and state["gap"]) or _lost_rows(base, last_ts, month_start)    # checked after the scan: it may rotate
+    return {"month": month, "usd_by_group": by_group, "last_ts": newest, "gap": gap}, added
+
+
+def _change_total(change: Callable[[Dict[str, Any], str], tuple]) -> Dict[str, Any]:
+    """Run ``change(cfg, month)`` -> (state, added) under the lock and store it. Never raises."""
+    out: Dict[str, Any] = {"ok": False, "reason": ""}
+    try:
+        cfg = teacher_config()
+        path = cfg["month_total_file"]
+        with _total_lock(path):
+            state, added = change(cfg, _month_window()[2])
+            _write_total(path, state)
+        cache_clear()
+    except TotalRefused as exc:
+        out["reason"] = exc.reason
+        return out
+    except LedgerUnreadable:
+        out["reason"] = "ledger_unreadable"
+        return out
+    except Exception as exc:  # noqa: BLE001
+        out["reason"] = f"error:{type(exc).__name__}"
+        return out
+    out.update(ok=True, reason="ok", month=state["month"], month_usd=sum(state["usd_by_group"].values()),
+               added_usd=added, last_ts=state["last_ts"], gap=state["gap"])
+    return out
+
+
+def ledger_init(month_usd: float) -> Dict[str, Any]:
+    """Seed the month total once with the month-to-date spend. Refuses to overwrite any existing file."""
+    def change(cfg: Dict[str, Any], month: str) -> tuple:
+        usd = _nonneg(month_usd)
+        if usd is None:
+            raise TotalRefused("bad_amount")
+        if os.path.exists(cfg["month_total_file"]):
+            raise TotalRefused("ledger_total_exists")
+        newest = _newest_ts(cfg["ledger_file"])
+        if newest is None:             # nothing to anchor last_ts on
+            raise TotalRefused("ledger_missing")
+        return {"month": month, "usd_by_group": {INIT_KEY: usd}, "last_ts": newest, "gap": False}, usd
+    return _change_total(change)
+
+
+def ledger_fold() -> Dict[str, Any]:
+    """Add the ledger rows not yet counted to the month total (run on a schedule)."""
+    def change(cfg: Dict[str, Any], month: str) -> tuple:
+        return _fold(cfg, _load_total(cfg["month_total_file"], month))
+    return _change_total(change)
+
+
+def ledger_ack(add_usd: float) -> Dict[str, Any]:
+    """Fold, add the operator's figure for the lost rows, and clear the gap."""
+    def change(cfg: Dict[str, Any], month: str) -> tuple:
+        usd = _nonneg(add_usd)
+        if usd is None:
+            raise TotalRefused("bad_amount")
+        state, added = _fold(cfg, _load_total(cfg["month_total_file"], month))
+        state["usd_by_group"][ACK_KEY] = state["usd_by_group"].get(ACK_KEY, 0.0) + usd
+        state["gap"] = False
+        return state, added + usd
+    return _change_total(change)
+
+
+# ------------------------------------------------------------------ cached read
 _cache_lock = threading.Lock()
 _cache: Dict[str, Any] = {"key": None, "at": 0.0, "value": None}
 
@@ -277,18 +531,44 @@ def read_ledger(cfg: Optional[Dict[str, Any]] = None) -> LedgerTotals:
     """Spend of counted groups for the current local month and day. Raises LedgerUnreadable.
 
     Unparseable and negative-cost rows are skipped and counted in ``bad_lines``; the guard refuses
-    when they exceed ``max_bad_lines``. A missing ledger is zero spend with ``missing=True`` (the guard refuses it unless opted in). Cached for LEDGER_CACHE_S."""
+    when they exceed ``max_bad_lines``. A missing ledger is zero spend with ``missing=True`` (the guard refuses it
+    unless opted in). With ``month_total`` on, ``month`` is the stored total plus the rows newer than its
+    ``last_ts``, and ``total_reason`` says why it cannot be trusted. Cached for LEDGER_CACHE_S."""
     cfg = cfg or teacher_config()
-    now = _now()
-    lt = datetime.fromtimestamp(now)
-    month_start = lt.replace(day=1, hour=0, minute=0, second=0, microsecond=0).timestamp()
-    day_start = lt.replace(hour=0, minute=0, second=0, microsecond=0).timestamp()
-    key = (cfg["ledger_file"], tuple(cfg["groups_counted"]), month_start, day_start, cfg["max_usd_per_call"])
+    month_start, day_start, month = _month_window()
+    state: Optional[Dict[str, Any]] = None
+    source, reason = "ledger_scan", ""
+    if cfg["month_total"]:
+        try:
+            state = _load_total(cfg["month_total_file"], month)
+            source = "month_total"
+        except TotalRefused as exc:
+            reason = exc.reason
+            source = "missing" if reason == "ledger_total_missing" else "unreadable"
+    key = (cfg["ledger_file"], tuple(cfg["groups_counted"]), month_start, day_start, cfg["max_usd_per_call"],
+           source, json.dumps(state, sort_keys=True))
     with _cache_lock:
         if _cache["key"] == key and _mono() - _cache["at"] < LEDGER_CACHE_S:
             return _cache["value"]
-    value = _scan(cfg["ledger_file"], {_norm(g) for g in cfg["groups_counted"]}, month_start, day_start,
-                  cfg["max_usd_per_call"])
+    counted = {_norm(g) for g in cfg["groups_counted"]}
+    unfolded: Dict[str, float] = {}
+
+    def take(ts: float, grp: str, cost: float) -> None:
+        if state is not None and grp in counted and ts > state["last_ts"]:
+            unfolded[grp] = unfolded.get(grp, 0.0) + cost
+
+    value = _scan(cfg["ledger_file"], counted, month_start, day_start, cfg["max_usd_per_call"], on_row=take)
+    value.total_source, value.total_reason = source, reason
+    if state is not None:
+        same = state["month"] == month
+        by_group = dict(state["usd_by_group"]) if same else {}
+        for grp, usd in unfolded.items():
+            by_group[grp] = by_group.get(grp, 0.0) + usd
+        value.by_group_month, value.month = by_group, sum(by_group.values(), 0.0)
+        value.total_last_ts = float(state["last_ts"])
+        value.gap = (same and state["gap"]) or _lost_rows(cfg["ledger_file"], value.total_last_ts, month_start)
+        if value.gap:
+            value.total_reason = "ledger_gap"
     with _cache_lock:
         _cache.update(key=key, at=_mono(), value=value)
     return value
@@ -383,6 +663,9 @@ def _decide(role: str, est_usd: float, hold: bool) -> Decision:
         return d
     if led.missing and not cfg["allow_missing_ledger"]:
         d.reason = "ledger_missing"
+        return d
+    if led.total_reason:
+        d.reason = led.total_reason
         return d
     with _res_lock:
         mono = _mono()
@@ -597,7 +880,8 @@ LIMITS_NOTE = ("Reservations and the settling hold are process-local and the led
                "this guard is the only brake. Overruns (cost above estimate) mean the price table is stale. "
                "The guard trusts the ledger the gateway writes: if that file is stalled or points elsewhere, spend "
                "beyond the settling hold reads as zero. Token estimates count UTF-8 bytes; emoji and rare scripts "
-               "can still cost more tokens than bytes/chars_per_token.")
+               "can still cost more tokens than bytes/chars_per_token. Day spend is read from the ledger files only: files "
+               "holding less than a day undercount it.")
 
 
 def status() -> Dict[str, Any]:
@@ -606,7 +890,8 @@ def status() -> Dict[str, Any]:
     out: Dict[str, Any] = {"enabled": cfg["enabled"], "roles": cfg["roles"], "groups_counted": cfg["groups_counted"],
                            "ledger_file": cfg["ledger_file"], "max_bad_lines": cfg["max_bad_lines"],
                            "safety_margin_pct": cfg["safety_margin_pct"], "priced_groups": sorted(cfg["prices"]),
-                           "limits": LIMITS_NOTE,
+                           "limits": LIMITS_NOTE, "month_total_file": cfg["month_total_file"],
+                           "month_total_source": "unavailable", "gap": None,
                            "warnings": ([] if cfg["sanitize"] else
                                         ["sanitize is OFF: prompts leave the machine without credential or PII redaction"]),
                            "caps": {"monthly_usd": cfg["monthly_usd_cap"], "daily_usd": cfg["daily_usd_cap"],
@@ -621,6 +906,8 @@ def status() -> Dict[str, Any]:
         out["overruns"] = {"count": _overruns["count"], "excess_usd": _overruns["excess_usd"],
                            "last_excess_usd": _overruns["last_excess_usd"],
                            "ledger_rows_over_call_cap": led.rows_over_call_cap}
+    out.update(month_total_source=led.total_source, gap=led.gap, month_total_reason=led.total_reason,
+               month_total_last_ts=led.total_last_ts)
     out.update(ledger_missing=led.missing, bad_lines=led.bad_lines,
                spent={"month_usd": led.month, "day_usd": led.day},
                remaining={"month_usd": max(cfg["monthly_usd_cap"] - led.month, 0.0),
@@ -640,7 +927,22 @@ def main(argv: Optional[List[str]] = None) -> int:
         d = check(argv[1], est)
         print(json.dumps(d.to_dict(), indent=2, sort_keys=True))
         return 0 if d.allowed else 1
-    print("usage: teacher.py status | check <role>", file=sys.stderr)
+    amount: Optional[Callable[[float], Dict[str, Any]]] = None
+    if argv[:2] == ["ledger-init", "--month-usd"]:
+        amount = ledger_init
+    elif argv[:2] == ["ledger-ack", "--add-usd"]:
+        amount = ledger_ack
+    result: Optional[Dict[str, Any]] = None
+    if argv == ["ledger-fold"]:
+        result = ledger_fold()
+    elif amount is not None and len(argv) == 3:
+        value = _nonneg(argv[2])
+        result = amount(value) if value is not None else {"ok": False, "reason": "bad_amount"}
+    if result is not None:
+        print(json.dumps(result, indent=2, sort_keys=True))
+        return 0 if result["ok"] else 1
+    print("usage: teacher.py status | check <role> | ledger-init --month-usd X | ledger-fold | ledger-ack --add-usd X",
+          file=sys.stderr)
     return 2
 
 
