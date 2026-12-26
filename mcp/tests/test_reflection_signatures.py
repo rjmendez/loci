@@ -271,11 +271,15 @@ def test_a_no_output_notice_names_no_failure(loop):
     assert loop.ledger()["signatures"] == {}
 
 
-def test_a_diagnostic_that_only_mentions_no_output_is_still_a_failure(loop):
-    loop.transcript("a", errors=[("PowerShell", "Exit code 1\n(PowerShell error: no output file was created)")])
+@pytest.mark.parametrize("line", [
+    "(PowerShell error: no output file was created)",
+    "(PowerShell returned no output. Expected JSON.)",
+])
+def test_a_diagnostic_that_only_mentions_no_output_is_still_a_failure(loop, line):
+    loop.transcript("a", errors=[("PowerShell", f"Exit code 1\n{line}")])
     loop.run()
 
-    assert loop.entry()["canon"] == "(powershell error: no output file was created)"
+    assert loop.entry()["canon"] == line.lower()
 
 
 def test_output_printed_beside_a_no_output_notice_still_names_the_failure(loop):
