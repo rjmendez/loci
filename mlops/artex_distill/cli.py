@@ -11,11 +11,13 @@
     python -m mlops.artex_distill recall [--dry-run | --write] [--limit 500]            # every ARTEX task
     python -m mlops.artex_distill scorecard --data-dir D:/artex_distill [--dry-run | --write]   # build vs build
     python -m mlops.artex_distill next-slate --data-dir D:/artex_distill [--stage-manifest LANE=FILE]   # README.md
+    python -m mlops.artex_distill next-slate --data-dir D:/artex_distill --check-proposed DRAFT
+    python -m mlops.artex_distill rewrites accept DRAFT --data-dir D:/artex_distill --lines N [N ...] --by NAME
     python -m mlops.artex_distill stage-manifest --from SOURCE_DIR --source REPO@COMMIT --out FILE   # staging.py
     python -m mlops.artex_distill stage-check --staged DIR --manifest FILE [--slate FILE]
 
 Exit: 0 exported and the promotion gate is satisfied; 1 exported but the gate holds (too few test
-rows, no split possible), or stage-check refused the folder; 2 input, extract, config, accounting or gate self-check error.
+rows, no split possible), stage-check refused the folder, or a proposed rewrite was refused; 2 input, extract, config, accounting or gate self-check error.
 
 Sources default to ``<data-dir>/inputs/``: ``registries/*-registry.jsonl``, ``coverage.jsonl``,
 ``ledger.jsonl``, ``slates/*``, ``pinned/`` (the staged tree at the pinned commit).
@@ -49,7 +51,7 @@ from .export import ExportInputs, run_export
 from .extract_artex import fetch, psql_argv, subprocess_runner
 from .extract_loci import read_jsonl_counted
 from .next_slate import add_parser as add_next_slate, run as run_next_slate
-from .rewrites import load as load_rewrites
+from .rewrites import accept as accept_rewrites, load as load_rewrites
 
 make_loci_client = loci_write.McpHttpClient     # tests swap in a recording fake
 
@@ -202,6 +204,26 @@ def run_recall(a: argparse.Namespace) -> int:
     return 2 if a.write and out["write"]["failed"] else 0
 
 
+def add_rewrites_parser(sub) -> None:
+    w = sub.add_parser("rewrites", help="accept proposed narrow goals a person has read (submits nothing)")
+    x = w.add_subparsers(dest="action", required=True).add_parser(
+        "accept", help="copy the named lines that pass the checks to inputs/rewrites/")
+    x.add_argument("draft", help="the next-slate draft the proposals answer")
+    x.add_argument("--data-dir", required=True, type=Path)
+    x.add_argument("--lines", required=True, nargs="+", type=int, help="line numbers of proposed/rewrites/DRAFT.jsonl")
+    x.add_argument("--by", default="", help="who accepted; kept in every accepted line")
+    x.add_argument("--builds", type=Path, default=CONFIG_DIR / "scorecard_builds.toml")
+
+
+def run_accept(a: argparse.Namespace) -> int:
+    lines = accept_rewrites(a.data_dir, a.draft, a.lines, a.by)
+    refused = sum(not x["accepted"] for x in lines)
+    _print({"schema": "artex-rewrite-accept/v1", "draft": a.draft, "accepted": len(lines) - refused,
+            "refused": refused, "lines": lines,
+            "history_appended": next_slate.record_history(a.data_dir, a.draft, a.builds)})
+    return 1 if refused else 0
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     ap = argparse.ArgumentParser(prog="python -m mlops.artex_distill", description="ARTEX distillation export")
     ap.add_argument("--check", action="store_true", help="self-test on synthetic fixtures")
@@ -271,6 +293,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     q.add_argument("--timeout", type=float, default=120.0, help="seconds per extract query")
     scorecard.add_parser(sub)
     add_next_slate(sub)
+    add_rewrites_parser(sub)
     staging.add_parser(sub)
     a = ap.parse_args(argv)
     try:
@@ -286,7 +309,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         if a.cmd == "scorecard":
             return scorecard.run(a, subprocess_runner, make_loci_client)
         if a.cmd == "next-slate":
+            if a.check_proposed:
+                out, code = next_slate.run_check_proposed(a)
+                return _print(out) or code
             return _print(run_next_slate(a, subprocess_runner)) or 0
+        if a.cmd == "rewrites":
+            return run_accept(a)
         if a.cmd == "stage-manifest":
             return _print(staging.run_manifest(a)) or 0
         if a.cmd == "stage-check":
@@ -296,7 +324,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             return run_coverage_export(a)
         if a.cmd != "export":
             ap.error("give --check or a command (export, router, ingest, recall, coverage-export, scorecard, next-slate, "
-                     "stage-manifest, stage-check)")
+                     "rewrites, stage-manifest, stage-check)")
         manifest, _ = run_export(a.data_dir, a.run_id, _inputs(a), subprocess_runner, config_dir=a.config_dir,
                                  psql=psql_argv(a.distro, a.container), timeout_s=a.timeout)
     except ArtexDistillError as ex:

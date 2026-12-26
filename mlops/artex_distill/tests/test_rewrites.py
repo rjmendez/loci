@@ -19,13 +19,24 @@ Proving mutations (each run on its own, each turned the named test red, each rev
                                                        branch; rewrite_of on every goal.
   test_scorecard_says_what_became_of_the_rewrites      weak proof counted as proven; best result not kept; rewrites
                                                        of two originals counted as one; returned rewrites counted.
+
+Proposals (same rules):
+  test_an_accepted_proposal_is_read_back_an_unaccepted_one_never   next-slate reads proposed/ too; accepted_by not
+                                                       written; a line already accepted written again.
+  test_without_a_manifest_nothing_is_copied            no_staging_manifest dropped.
+  test_only_the_passing_lines_are_copied               refused lines copied too; staging not given to the checks.
+  test_proposed_by_and_by_are_required                 no proposed_by check; empty --by taken.
+  test_the_other_refusals                              request lookup off; duplicates against accepted rewrites off;
+                                                       no cap of ten; draft name not checked.
 """
 import json
 
 import pytest
 
-from mlops.artex_distill import recall, rewrites as W, scorecard as S
+from mlops.artex_distill import cli, recall, rewrites as W, scorecard as S
+from mlops.artex_distill.extract_artex import RunResult
 
+from .test_next_slate import BROAD, Artex, policy
 from .test_recall import _node, by_node, tables as recall_tables
 
 ACC = "Quote the assignment line. Negative: no line assigns it."
@@ -166,3 +177,178 @@ def test_scorecard_says_what_became_of_the_rewrites():
     assert S.rewritten(tb, rows[:1], {10: "fw"}.get)["returned"] == 1        # original 1 is not a known node
     assert S.rewritten(tb, [], lane) == {"rewrites": 0, "returned": 0, "not_asked": 0, "not_met": 0, "inconclusive": 0,
                                    "weak_proof": 0, "proven": 0, "originals": 0, "originals_proven": 0}
+
+
+# ------------------------------------------------------------------ proposals
+
+NEG = "Quote the line. Negative: no line sets it."
+PROPOSAL = {"original": 10, "question": "Who sets the lamp?", "path": "road.c:lamp", "acceptance": NEG,
+            "proposed_by": "pm-session"}
+
+
+class Data:
+    """A data dir with one next-slate draft: goal 10 (lane repo) is a rewrite request. ``runner`` records."""
+
+    def __init__(self, tmp_path, monkeypatch, capsys, staged=("road.c", "src/road.c")):
+        self.root, self.capsys, self.sent = tmp_path / "d", capsys, []
+        tb = Artex().goal(10, 1, BROAD).fact(50, 10, "incomplete", "read src/road.c").tables()
+
+        def runner(argv, stdin, timeout_s):
+            name = stdin.decode("utf-8").split("\n", 1)[0].removeprefix("-- extract: ")
+            self.sent.append(name)
+            return RunResult(0, "".join(json.dumps(r) + "\n" for r in tb[name]).encode("utf-8"), b"")
+        monkeypatch.setattr(cli, "subprocess_runner", runner)
+        policy(tmp_path)
+        self.slate_args = ["next-slate", "--data-dir", str(self.root), "--config", str(tmp_path / "next_slate.toml")]
+        if staged:
+            (self.root / "inputs" / "staging").mkdir(parents=True)
+            (self.root / "inputs" / "staging" / "repo.jsonl").write_text("".join(json.dumps(
+                {"path": p, "sha256": "0" * 64, "size": 1, "source": "x"}) + "\n" for p in staged), encoding="utf-8")
+        self.draft = self.next_slate()["dir"]
+        self.accepted = self.root / "inputs" / "rewrites" / f"{self.draft}.jsonl"
+
+    def cli(self, *argv):
+        code = cli.main(list(argv))
+        out, err = self.capsys.readouterr()
+        return code, json.loads(out) if out else err
+
+    def next_slate(self):
+        code, out = self.cli(*self.slate_args)
+        assert code == 0, out
+        return out
+
+    def propose(self, *lines):
+        (self.root / "proposed").mkdir(exist_ok=True)
+        write(self.root / "proposed" / "rewrites", f"{self.draft}.jsonl", *lines)
+
+    def check(self):
+        return self.cli(*self.slate_args, "--check-proposed", self.draft)
+
+    def accept(self, *numbers, by="owner"):
+        return self.cli("rewrites", "accept", self.draft, "--data-dir", str(self.root), "--lines",
+                        *map(str, numbers), *(["--by", by] if by is not None else []))
+
+    def history(self):
+        path = self.root / "next_slate" / "history.jsonl"
+        return [json.loads(ln) for ln in path.read_text(encoding="utf-8").splitlines()]
+
+
+def problems_of(out):
+    return [(x["line"], x["problems"]) for x in out["lines"]]
+
+
+def test_an_accepted_proposal_is_read_back_an_unaccepted_one_never(tmp_path, monkeypatch, capsys):
+    d = Data(tmp_path, monkeypatch, capsys)
+    first = {"draft": d.draft, "ready": 0, "labels_open": 0, "labels_answered": 0, "rewrites_requested": 1,
+             "eligible_one_file": 1, "lanes_with_manifest": 1, "proposed": 0, "accepted": 0,
+             "rejected_by_readiness": 0, "unanswered_worse": 0}
+    assert d.history() == [first]
+    d.propose({**PROPOSAL, "note": "from the fact"})
+    extracts = len(d.sent)
+    assert d.check() == (0, {"schema": "artex-rewrite-check/v1", "draft": d.draft, "proposed": 1, "passed": 1,
+                             "failed": 0, "lines": [{"line": 1, "original": 10, "lane": "repo", "problems": []}],
+                             "history_appended": True})
+    assert len(d.sent) == extracts and not d.accepted.exists()
+    # not accepted: it is in no graph and no slate
+    out = d.next_slate()
+    assert (out["written"], out["rewrites"]["read"], out["dispositions"]["split"], out["slate"]["ready"]) == (
+        False, 0, 0, 0)
+
+    extracts = len(d.sent)
+    assert d.accept(1) == (0, {"schema": "artex-rewrite-accept/v1", "draft": d.draft, "accepted": 1, "refused": 0,
+                               "lines": [{"line": 1, "accepted": True, "problems": []}], "history_appended": True})
+    assert len(d.sent) == extracts
+    text = d.accepted.read_text(encoding="utf-8")
+    assert [json.loads(ln) for ln in text.splitlines()] == [{**PROPOSAL, "note": "from the fact", "accepted_by": "owner"}]
+    assert d.history() == [first, {**first, "proposed": 1}, {**first, "proposed": 1, "accepted": 1}]
+    code, again = d.accept(1)
+    assert (code, again["accepted"], again["history_appended"], d.accepted.read_text(encoding="utf-8")) == (
+        0, 1, False, text)
+
+    out = d.next_slate()
+    assert (out["written"], out["rewrites"]["read"], out["dispositions"]["split"], out["slate"]["ready"]) == (
+        True, 1, 1, 1)
+    new = d.root / "next_slate" / out["dir"]
+    assert f"] Who sets the lamp? | Path: road.c:lamp | Acceptance: {NEG}" in (new / "slate_repo.txt").read_text(
+        encoding="utf-8")
+    assert [json.loads(ln)["rewrite_of"] for ln in (new / "goals.jsonl").read_text(encoding="utf-8").splitlines()] == [10]
+
+
+def test_without_a_manifest_nothing_is_copied(tmp_path, monkeypatch, capsys):
+    d = Data(tmp_path, monkeypatch, capsys, staged=())
+    d.propose(PROPOSAL)
+    code, out = d.check()
+    assert (code, out["passed"], problems_of(out)) == (1, 0, [(1, ["no_staging_manifest"])])
+    code, out = d.accept(1)
+    assert (code, out["accepted"], problems_of(out)) == (1, 0, [(1, ["no_staging_manifest"])])
+    assert not d.accepted.exists()
+    assert d.history()[-1] == {
+        "draft": d.draft, "ready": 0, "labels_open": 0, "labels_answered": 0, "rewrites_requested": 1,
+        "eligible_one_file": 1, "lanes_with_manifest": 0, "proposed": 1, "accepted": 0, "rejected_by_readiness": 1,
+        "unanswered_worse": 0}
+
+
+def test_only_the_passing_lines_are_copied(tmp_path, monkeypatch, capsys):
+    d = Data(tmp_path, monkeypatch, capsys)
+    good = {**PROPOSAL, "accepted_by": "the proposer itself"}
+    d.propose({**PROPOSAL, "question": "Who feeds the lamp?", "path": "power.c:feed"}, good,
+              {**PROPOSAL, "question": "Who dims the lamp?", "acceptance": ""})
+    code, out = d.check()
+    assert (code, out["passed"], out["failed"]) == (1, 1, 2)
+    assert problems_of(out) == [(1, ["file_not_staged"]), (2, []), (3, ["no_acceptance"])]
+    code, out = d.accept(3, 2, 1, 2)
+    assert (code, out["accepted"], out["refused"]) == (1, 1, 2)
+    assert [(x["line"], x["accepted"]) for x in out["lines"]] == [(3, False), (2, True), (1, False)]
+    assert [json.loads(ln) for ln in d.accepted.read_text(encoding="utf-8").splitlines()] == [
+        {**PROPOSAL, "accepted_by": "owner"}]
+    assert (d.history()[-1]["proposed"], d.history()[-1]["accepted"], d.history()[-1]["rejected_by_readiness"]) == (
+        3, 1, 2)
+
+
+def test_proposed_by_and_by_are_required(tmp_path, monkeypatch, capsys):
+    d = Data(tmp_path, monkeypatch, capsys)
+    unsigned = {k: v for k, v in PROPOSAL.items() if k != "proposed_by"}
+    d.propose({**unsigned, "question": "Who reads the lamp?"}, {**unsigned, "question": "Who cuts the lamp?",
+                                                                "proposed_by": "  "}, PROPOSAL)
+    code, out = d.check()
+    assert (code, problems_of(out)) == (1, [(1, ["no_proposed_by"]), (2, ["no_proposed_by"]), (3, [])])
+    for by in (None, "  "):
+        assert d.accept(3, by=by) == (2, "artex_distill: rewrites accept: --by NAME says who accepted\n")
+    assert not d.accepted.exists()
+    code, out = d.accept(1, 2, 3)
+    assert (code, out["accepted"], out["refused"]) == (1, 1, 2)
+    assert [json.loads(ln)["question"] for ln in d.accepted.read_text(encoding="utf-8").splitlines()] == [
+        "Who sets the lamp?"]
+
+
+def test_the_other_refusals(tmp_path, monkeypatch, capsys):
+    d = Data(tmp_path, monkeypatch, capsys)
+    assert d.check() == (2, f"artex_distill: no proposals: {d.draft}.jsonl is missing or empty\n")
+    assert d.accept(1) == (2, f"artex_distill: rewrites accept: draft {d.draft} has no proposals\n")
+    write(d.root / "inputs" / "rewrites", "by-hand.jsonl", {**PROPOSAL, "question": "Who owns the lamp?"})
+    d.propose("{torn", {**PROPOSAL, "original": 999, "question": "Who lost the lamp?"},
+              {**PROPOSAL, "question": "Who pays the lamp?"}, {**PROPOSAL, "question": "Who pays the lamp?", "path": "road.c:pay"},
+              "", PROPOSAL)
+    code, out = d.check()
+    assert problems_of(out) == [
+        (1, ["bad_line"]), (2, ["not_requested"]), (3, ["duplicate_question"]), (4, ["duplicate_question"]), (6, [])]
+    code, out = d.accept(5, 6)
+    assert (code, problems_of(out)) == (1, [(5, ["no_such_line"]), (6, [])])
+
+    # a question already asked by hand may not be asked again elsewhere; the very same line is no second question
+    d.propose({**PROPOSAL, "question": "Who owns the lamp?", "path": "road.c:owner"})
+    assert problems_of(d.check()[1]) == [(1, ["duplicate_question"])]
+    d.propose({**PROPOSAL, "question": "Who owns the lamp?"})
+    assert problems_of(d.check()[1]) == [(1, [])]
+
+    ten = [{**PROPOSAL, "question": f"Who sets lamp_{i}?"} for i in range(10)]
+    d.propose(*ten)
+    assert d.check()[1]["passed"] == 10
+    d.propose(*ten, PROPOSAL)
+    assert d.check() == (2, f"artex_distill: proposals {d.draft}.jsonl: 11 lines, at most 10\n")
+    d.propose(PROPOSAL)
+    refused = "artex_distill: no such next-slate draft: give the folder name under <data-dir>/next_slate\n"
+    for name in ("20260101_00000000", f"../next_slate/{d.draft}"):
+        assert d.cli(*d.slate_args, "--check-proposed", name) == (2, refused)
+    assert d.cli(*d.slate_args, "--check-proposed", d.draft, "--stage-manifest", "repo=x") == (
+        2, "artex_distill: --check-proposed reads <data-dir>/inputs only: leave out --stage-manifest and --rewrites\n")

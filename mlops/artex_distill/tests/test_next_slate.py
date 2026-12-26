@@ -160,6 +160,12 @@ Proving mutations (each run on its own, each turned the test above it red, each 
       malformed goals accepted.
   test_stdout_names_only_the_known_redactions
       any [REDACTED:name] counted under its own name.
+  test_review_top_is_labels_then_one_file_requests_fewest_reasons_first
+      two-file requests let in; sorted by goal id only; no cap; requests before labels.
+  test_review_top_counts_returned_reasons_and_lists_a_goal_once
+      returned reasons not counted; a goal listed twice.
+  test_history_counts_answered_labels_and_unanswered_worse_verdicts
+      labels_answered from said alone; responses ignored; every look counted, not the first of (build, kind).
 """
 import json
 import shutil
@@ -168,7 +174,7 @@ from datetime import datetime, timezone
 
 import pytest
 
-from mlops.artex_distill import cli, next_slate as S
+from mlops.artex_distill import cli, next_slate as S, scorecard
 from mlops.artex_distill.errors import ArtexDistillError
 from mlops.artex_distill.extract_artex import RunResult
 from mlops.artex_distill.rewrites import Rewrite
@@ -1432,8 +1438,8 @@ def test_a_draft_carries_the_local_date(tmp_path, monkeypatch):
     monkeypatch.setattr(cli, "subprocess_runner", runner)
     monkeypatch.setattr(S, "datetime", Clock)
     assert cli.main(["next-slate", "--data-dir", str(tmp_path), "--config", str(tmp_path / "next_slate.toml")]) == 0
-    (draft,) = (tmp_path / "next_slate").iterdir()
-    assert draft.name[:9] == "20261221_"
+    draft, history = sorted((tmp_path / "next_slate").iterdir())
+    assert (draft.name[:9], history.name) == ("20261221_", "history.jsonl")
 
 
 def test_a_goal_of_a_task_that_never_started_says_so(tmp_path):
@@ -1496,3 +1502,104 @@ def test_cli_prints_aggregates_and_only_selects(tmp_path, monkeypatch, capsys):
     assert json.loads(capsys.readouterr().out)["written"] is False
     assert cli.main([*args[:3], "--config", str(tmp_path / "none.toml")]) == 2
     assert capsys.readouterr().err == "artex_distill: config none.toml: cannot read (No such file or directory)\n"
+
+
+# ------------------------------------------------------------------ the review list
+
+END = " Quote the line. Negative: no line sets it."
+
+
+def review_graph():
+    """Twelve requests with one candidate file (1, 2 and 3 reasons, the most reasons on the lowest ids), one with two,
+    one with none, and one goal waiting for a label."""
+    ax = Artex()
+    words = "alpha bravo carol delta eagle fargo golfo hotel india julia kilos limas".split()
+    for i, w in enumerate(words):
+        if i < 4:
+            title = f"Who sets {w}, and who feeds {w}?"                       # no file, two asks, no acceptance
+        elif i < 8:
+            title = f"Who sets {w}?"                                          # no file, no acceptance
+        else:
+            title = f"Who sets {w}? Path: road.c:{w}"                         # no acceptance
+        ax.goal(101 + i, 1, title).fact(501 + i, 101 + i, "incomplete", "read src/road.c")
+    ax.goal(201, 1, "Who sets mikes?").fact(601, 201, "incomplete", "read src/road.c and src/side.c")
+    ax.goal(202, 1, "Who sets novem?")
+    ax.goal(10, 2, "Is the proof unlabelled? Path: hub/a.py:on_ev", "met").fact(52, 10, None, proves=True)
+    return ax
+
+
+def test_review_top_is_labels_then_one_file_requests_fewest_reasons_first(tmp_path):
+    files, agg = rendered(review_graph(), policy(tmp_path))
+    assert (agg["slate"]["needs_rewrite"], agg["dispositions"]["label"]) == (14, 1)
+    top = rows(files, "review_top.jsonl")
+    assert [(t["kind"], t["artex_goal"], len(t.get("reasons", []))) for t in top] == [
+        ("label", 10, 0),
+        ("rewrite", 109, 1), ("rewrite", 110, 1), ("rewrite", 111, 1), ("rewrite", 112, 1),
+        ("rewrite", 105, 2), ("rewrite", 106, 2), ("rewrite", 107, 2), ("rewrite", 108, 2),
+        ("rewrite", 101, 3)]
+    assert top[0] == {
+        "kind": "label", "artex_goal": 10, "artex_task": 2, "lane": "repo", "question": "Is the proof unlabelled?",
+        "to": "next_slate.toml (the file --config names)",
+        "paste": '[[verdict]]\ngoal = 10\nis = ""\nwhy = ""\n'}
+    assert top[1] == {
+        "kind": "rewrite", "artex_goal": 109, "artex_task": 1, "lane": "repo", "question": "Who sets india?",
+        "candidate_file": "src/road.c", "reasons": ["no_acceptance"],
+        "to": "<data-dir>/proposed/rewrites/<draft>.jsonl, <draft> being this folder's name",
+        "paste": '{"original": 109, "question": "", "path": "src/road.c:", "acceptance": "", "proposed_by": ""}'}
+    # pasted unfilled it decides nothing; filled in it is a verdict
+    with pytest.raises(ArtexDistillError, match=r"\[\[verdict\]\] needs is"):
+        policy(tmp_path, "\n" + top[0]["paste"])
+    filled = top[0]["paste"].replace('is = ""', 'is = "answered"').replace('why = ""', 'why = "read"')
+    assert policy(tmp_path, "\n" + filled).verdicts == {10: "answered"}
+
+
+def test_review_top_counts_returned_reasons_and_lists_a_goal_once():
+    def request(original, not_ready=(), returned=()):
+        return {"artex_task": 1, "lane": "repo", "question": "q?", "candidate_files": [{"file": "a.c", "facts": [1]}],
+                "not_ready": [{"code": c} for c in not_ready],
+                "returned": [{"not_ready": [{"code": c} for c in r]} for r in returned],
+                "write": {"line": {"original": original}}}
+    top = S.review_top([], [request(1, returned=[["no_symbol", "too_long"], ["duplicate_question"]]),
+                            request(2, ["no_symbol", "too_long"]), request(2, ["no_symbol"])])
+    assert [(t["artex_goal"], t["reasons"]) for t in top] == [
+        (2, ["no_symbol"]), (1, ["no_symbol", "too_long", "duplicate_question"])]
+
+
+# ------------------------------------------------------------------ history
+
+def _next_slate(tmp_path, monkeypatch, capsys, tb, *extra):
+    def runner(argv, stdin, timeout_s):
+        name = stdin.decode("utf-8").split("\n", 1)[0].removeprefix("-- extract: ")
+        return RunResult(0, "".join(json.dumps(r) + "\n" for r in tb[name]).encode("utf-8"), b"")
+    monkeypatch.setattr(cli, "subprocess_runner", runner)
+    assert cli.main(["next-slate", "--data-dir", str(tmp_path / "d"), "--config", str(tmp_path / "next_slate.toml"),
+                     *extra]) == 0
+    return json.loads(capsys.readouterr().out)
+
+
+@pytest.mark.parametrize("answered, unanswered", [(False, 1), (True, 0)])
+def test_history_counts_answered_labels_and_unanswered_worse_verdicts(tmp_path, monkeypatch, capsys, answered,
+                                                                      unanswered):
+    ax = (Artex().goal(10, 1, "Is the first proof labelled?", "met").fact(52, 10, None, proves=True)
+          .goal(11, 1, "Does the second one wait?", "met").fact(53, 11, None, proves=True)
+          .goal(12, 1, "Is the third one still open?"))                                   # a verdict, but no label
+    policy(tmp_path, verdict(10, "answered") + verdict(12, "rerun"))
+    builds = tmp_path / "builds.toml"
+    builds.write_text('[images]\n"sha256:aaaaaaaaaaaa" = "one"\n"sha256:bbbbbbbbbbbb" = "two"\n' + (
+        '[[response]]\nbuild = "two"\nmeasure = "llm_failed"\nkind = "all"\naction = "reverted"\nref = "r"\n'
+        'why = "w"\nat = 2026-12-21T00:00:00Z\n' if answered else ""), encoding="utf-8")
+    look = {"schema": scorecard.SCHEMA, "old": "sha256:aaaaaaaaaaaa", "new": "sha256:bbbbbbbbbbbb", "kind": "all",
+            "filled": 1.0, "measures": {"llm_failed": {"verdict": "worse_with_new_build"}}}
+    later = dict(look, measures={"tasks_dead": {"verdict": "worse_with_new_build"}})       # a second look: ignored
+    (tmp_path / "d" / "scorecard").mkdir(parents=True)
+    (tmp_path / "d" / "scorecard" / "verdicts.jsonl").write_text(
+        json.dumps(look) + "\n" + json.dumps(later) + "\n", encoding="utf-8")
+    man = _next_slate(tmp_path, monkeypatch, capsys, ax.tables(), "--builds", str(builds))
+    history = (tmp_path / "d" / "next_slate" / "history.jsonl").read_text(encoding="utf-8")
+    assert [json.loads(ln) for ln in history.splitlines()] == [
+        {"draft": man["dir"], "ready": 0, "labels_open": 1, "labels_answered": 1, "rewrites_requested": 1,
+         "eligible_one_file": 0, "lanes_with_manifest": 0, "proposed": 0, "accepted": 0, "rejected_by_readiness": 0,
+         "unanswered_worse": unanswered}]
+    # unchanged content writes no draft and no row
+    assert _next_slate(tmp_path, monkeypatch, capsys, ax.tables(), "--builds", str(builds))["written"] is False
+    assert (tmp_path / "d" / "next_slate" / "history.jsonl").read_text(encoding="utf-8") == history
