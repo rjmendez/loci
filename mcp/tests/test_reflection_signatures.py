@@ -5,6 +5,7 @@ Mnemosyne write (recording), and the ledger's clock.
 """
 import json
 import os
+from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -289,6 +290,61 @@ def test_a_credential_in_an_error_reaches_neither_the_ledger_nor_the_gap(loop):
     assert "login" not in gap["text"]
 
 
+# ---- the line a shell failure is named by ----
+
+def test_different_failures_behind_exit_code_lines_open_no_gap(loop):
+    for session, message in (("a", "Exit code 1\nfatal: not a git repository"),
+                             ("b", "Exit code 2\nls: no such file"),
+                             ("c", "Exit code 127\nfoo: command not found")):
+        loop.transcript(session, errors=[("Bash", message)])
+    out = loop.run()
+
+    assert (out["reflection_gaps"]["opened"], loop.gaps()) == (0, [])
+    assert sorted((e["canon"], len(e["sessions"])) for e in loop.ledger()["signatures"].values()) == [
+        ("fatal: not a git repository", 1), ("foo: command not found", 1), ("ls: no such file", 1)]
+
+
+def test_the_same_failure_behind_different_exit_codes_opens_one_gap(loop):
+    for session, code in (("a", 1), ("b", 2), ("c", 128)):
+        loop.transcript(session, errors=[("Bash", f"Exit code {code}\nfatal: not a git repository")])
+    out = loop.run()
+
+    assert out["reflection_gaps"]["opened"] == 1
+    assert len(loop.gaps()) == 1
+    assert (loop.entry()["canon"], len(loop.entry()["sessions"])) == ("fatal: not a git repository", 3)
+
+
+@pytest.mark.parametrize("message", [
+    "Exit code 1",
+    "Exit code 1\n\n",
+    "Exit code 1\n(Bash returned no output)",
+    "Exit code 2\ntotal 48\ndrwxr-xr-x 1 u g 0 Dec 26 01:00 .\n-rw-r--r-- 1 u g 9 Dec 26 01:00 a.txt",
+    "Exit code 1\n12\n2026-12-26T01:00:00",
+    "Exit code 1\nTraceback (most recent call last):\n  File \"a.py\", line 1, in <module>",
+])
+def test_a_failure_that_names_nothing_is_not_counted_towards_a_gap(loop, message):
+    out = loop.failing(["a", "b", "c"], message=message)
+
+    assert loop.state()["stats"]["errors_seen"] == 3          # still an error to the keyword counter
+    assert out["reflection_gaps"]["opened"] == 0
+    assert loop.ledger()["signatures"] == {}
+
+
+_LONG_FRAMES = "".join(f'  File "m{i}.py", line {i}, in f\n    call()\n    ^^^^^^\n' for i in range(40))
+
+
+@pytest.mark.parametrize("message, canon", [
+    ('Exit code 1\nTraceback (most recent call last):\n  File "a.py", line 1\nKeyError: \'x\'', "keyerror: 'x'"),
+    ("Traceback (most recent call last):\n" + _LONG_FRAMES + "OSError: device gone\n", "oserror: device gone"),
+    ("Exit code 2\ntotal 0\ndrwxr-xr-x 1 u g 0 Dec 26 01:00 .\nls: cannot access 'b'", "ls: cannot access 'b'"),
+    ("Exit code 1\n42\nmake: *** [all] Error", "make: *** [all] error"),
+])
+def test_headers_frames_and_listings_are_passed_over_for_the_line_that_names_the_failure(loop, message, canon):
+    loop.failing(["a", "b", "c"], message=message)
+
+    assert (loop.entry()["canon"], loop.entry()["state"], len(loop.gaps())) == (canon, "open", 1)
+
+
 # ---- opening a gap ----
 
 def test_two_sessions_open_nothing_and_the_third_opens_exactly_one_gap(loop):
@@ -397,6 +453,74 @@ def test_the_ledger_bound_drops_the_oldest_sighting_and_never_a_gap(loop, monkey
     loop.failing(["e"], message="newest sighting", when=day(-1))
 
     assert sorted(e["canon"] for e in loop.ledger()["signatures"].values()) == ["has a gap", "newest sighting"]
+
+
+# ---- a later gap that cannot be written ----
+
+def break_the_gap_lock_after_one_gap(loop, monkeypatch, error) -> dict:
+    """The real lock, except that ``loci-loop-gaps`` raises ``error`` once one gap is on disk."""
+    real = server._locked_file
+    broken = {"on": True}
+
+    @contextmanager
+    def locked(path, *args, **kwargs):
+        if broken["on"] and (path.parent.name, path.name) == ("loci-loop-gaps", ".lock") and loop.gaps():
+            raise error
+        with real(path, *args, **kwargs) as handle:
+            yield handle
+
+    monkeypatch.setattr(server, "_locked_file", locked)
+    return broken
+
+
+def test_a_busy_lock_on_the_second_gap_keeps_the_first_tracked_and_writes_it_once(loop, monkeypatch):
+    busy = server.StoreBusyError(loop.memory / "loci-loop-gaps" / ".lock", timeout_s=1, operation="exclusive")
+    broken = break_the_gap_lock_after_one_gap(loop, monkeypatch, busy)
+    out = many(loop, 2)
+
+    assert (out["reflection_gaps"]["status"], out["reflection_gaps"]["opened"]) == ("ok", 1)
+    assert sorted(e["state"] for e in loop.ledger()["signatures"].values()) == ["none", "open"]
+
+    broken["on"] = False
+    assert loop.clean(["d"])["reflection_gaps"]["opened"] == 1
+    gaps, entries = loop.gaps(), loop.ledger()["signatures"].values()
+    assert (len(gaps), len({gap["tags"][1] for gap in gaps})) == (2, 2)
+    assert sorted(e["gap_finding_id"] for e in entries) == sorted(gap["id"] for gap in gaps)
+    assert [e["hits"] for e in entries] == [3, 3]
+    assert loop.ledger()["opened_by_day"] == {NOW.date().isoformat(): 2}
+
+
+def test_each_gap_is_in_the_ledger_before_the_next_one_is_tried(loop, monkeypatch):
+    broken = break_the_gap_lock_after_one_gap(loop, monkeypatch, OSError("lock file gone"))
+    with pytest.raises(OSError, match="lock file gone"):
+        many(loop, 2)
+
+    (first,) = loop.gaps()
+    assert [e["gap_finding_id"] for e in loop.ledger()["signatures"].values()
+            if e["state"] == "open"] == [first["id"]]
+    assert loop.ledger()["opened_by_day"] == {NOW.date().isoformat(): 1}
+
+    broken["on"] = False
+    assert loop.tick()["reflection_gaps"]["opened"] == 1
+    assert len({gap["tags"][1] for gap in loop.gaps()}) == len(loop.gaps()) == 2
+
+
+def test_a_gap_that_was_not_committed_is_not_recorded_as_open(loop, monkeypatch):
+    real, gone = server._ensure_investigation_exists, {"on": True}
+
+    def ensure(investigation_id, **kwargs):
+        if not (gone["on"] and investigation_id == "loci-loop-gaps"):
+            real(investigation_id, **kwargs)
+
+    monkeypatch.setattr(server, "_ensure_investigation_exists", ensure)
+    out = loop.failing(["a", "b", "c"])
+
+    assert (out["reflection_gaps"]["opened"], loop.gaps(), loop.indexed) == (0, [], [])
+    assert (loop.entry()["state"], loop.entry()["gap_finding_id"]) == ("none", None)
+
+    gone["on"] = False
+    assert loop.clean(["d"])["reflection_gaps"]["opened"] == 1
+    assert loop.entry()["gap_finding_id"] == loop.gaps()[0]["id"]
 
 
 # ---- lifecycle ----

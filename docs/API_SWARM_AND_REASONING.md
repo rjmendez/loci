@@ -378,6 +378,8 @@ and, when asked, stores per-item findings through `investigation_store`.
 - counts structured errors (failed tool results, level-labelled log records) per distinct session
   in `reflection_signatures.json` under the instrumentation directory; 3 sessions in 14 days open
   one `gap` in `loci-loop-gaps` (at most 3 per tick, 10 per day, 50 open)
+- names a failed Claude Code tool result by its first line that says what failed, passing over
+  `Exit code N`, traceback headers and frames, and listings; one with no such line opens no gap
 - follows each gap after it is resolved `fixed`: 3 later sessions with the signature mark it
   `regressed` (new gap), 20 sessions using the same tool or source without it `verified_quiet`,
   fewer than that after 28 days `unobserved`

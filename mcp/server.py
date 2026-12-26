@@ -1564,12 +1564,41 @@ def _reflection_text_of(value: Any) -> str:
         return str(value)
 
 
+# Claude Code heads every failed shell result with "Exit code N", and what follows is often not the failure
+# either: a traceback header, an ``ls -l`` listing, a bare number. Kept as a signature, each such line gathers
+# unrelated commands under one key.
+_REFLECTION_UNNAMING_LINE_RE = re.compile(
+    r"^\s*(?:exit code -?\d+|\((?:bash|powershell)[^)]*no output\)|total \d+[kmg]?|[-dlbcps][-rwxsst]{9}[.+@]?\s.*)"
+    r"\s*$", re.I)
+_REFLECTION_TRACEBACK_RE = re.compile(r"^\s*traceback \(most recent call last\):\s*$", re.I)
+
+
+def _reflection_failure_line(text: str) -> Optional[str]:
+    """The line of a failed result that its signature is made from ("" for an empty result).
+
+    For a Python traceback that is the exception line, not the header or the frames. None when no line names
+    the failure (a bare "Exit code 1" is what a no-match grep looks like): there is nothing to tell one such
+    failure from another, so it is not counted towards a gap.
+    """
+    lines = [ln for ln in text.splitlines() if ln.strip()]
+    in_traceback = False
+    for line in lines:
+        if _REFLECTION_TRACEBACK_RE.match(line):
+            in_traceback = True
+        elif in_traceback and line[0].isspace():
+            continue
+        elif not _REFLECTION_UNNAMING_LINE_RE.match(line) and re.search(r"[A-Za-z]{2}", line):
+            return line
+    return None if lines else ""
+
+
 def _scan_claude_blocks(blocks: list, scan: "_ReflectionScan", when: Optional[datetime] = None) -> None:
     """Signal that lives in non-text blocks: failed tool results and permission denials."""
     for block in blocks:
         if not isinstance(block, dict) or block.get("type") != "tool_result":
             continue
-        text = _reflection_strip_harness_context(_reflection_text_of(block.get("content"))).strip()[:600]
+        full = _reflection_strip_harness_context(_reflection_text_of(block.get("content"))).strip()
+        text = full[:600]
         if _CLAUDE_PERMISSION_DENIED_RE.search(text):
             scan.event_counts["permission_denied"] += 1
             scan.scan_line("claude tool permission denied", severity="warning")
@@ -1581,8 +1610,10 @@ def _scan_claude_blocks(blocks: list, scan: "_ReflectionScan", when: Optional[da
             scan.event_counts["tool_result_error"] += 1
             # A failed result whose only content was harness context still failed; say so readably.
             scan.scan_line(f"claude tool_result error: {first[:160] or '(empty)'}", severity="error")
-            name = scan.call_tools.get(str(block.get("tool_use_id") or ""), "unknown")
-            scan.structured_error(f"tool:{name}", first[:160], when)
+            message = _reflection_failure_line(full)     # a traceback names its exception past the cut
+            if message is not None:
+                name = scan.call_tools.get(str(block.get("tool_use_id") or ""), "unknown")
+                scan.structured_error(f"tool:{name}", message[:160], when)
 
 
 _HERMES_AUDIT_FLAGGED = ("WARN", "DENY", "BLOCK", "INJECTION")
@@ -4056,14 +4087,17 @@ def _store_build_finding(investigation_id, finding_type, text, source, confidenc
 
 
 def _store_commit(investigation_id: str, manifest: dict, finding: dict,
-                  finding_type: str, text: str, tier: str) -> None:
-    """Append the finding and update the manifest under the per-investigation lock."""
+                  finding_type: str, text: str, tier: str) -> bool:
+    """Append the finding and update the manifest under the per-investigation lock.
+
+    False when nothing was written because the manifest was gone.
+    """
     lock_path = _inv_dir(investigation_id) / ".lock"
     with _locked_file(lock_path, "a+", exclusive=True):
         manifest = _load_manifest_fresh(investigation_id)
         if manifest is None:
             logger.debug("_store_commit: manifest vanished before commit for %s", investigation_id)
-            return
+            return False
         _append_jsonl(_inv_dir(investigation_id) / "findings.jsonl", finding)
         counts = manifest.setdefault("finding_counts", {})
         counts[finding_type] = counts.get(finding_type, 0) + 1
@@ -4073,6 +4107,7 @@ def _store_commit(investigation_id: str, manifest: dict, finding: dict,
             notes = manifest.get("notes") or ""
             manifest["notes"] = (notes + "; " + snippet) if notes else snippet
         _save_manifest(manifest)
+    return True
 
 
 def _store_index(investigation_id: str, finding: dict, finding_type: str,
@@ -5576,11 +5611,6 @@ def _reflection_store_gap(text: str, tags: str, metadata: dict) -> Optional[str]
     Not through ``investigation_store``: there ``deterministic_derived`` must cite parent findings, and a count
     taken from logs by this server has none. No tool argument reaches this path.
     """
-    _ensure_investigation_exists(
-        REFLECTION_GAP_INVESTIGATION,
-        title="Loci loop gaps",
-        context="Gaps the Loci feedback loops open for a person to resolve with finding_resolve.",
-    )
     finding, invalid = _store_build_finding(
         REFLECTION_GAP_INVESTIGATION, "gap", text, REFLECTION_GAP_SOURCE, "medium", tags, None, None,
         None, None, None, None, None, None, "warm", "open", [], metadata, DETERMINISTIC_DERIVED,
@@ -5589,9 +5619,17 @@ def _reflection_store_gap(text: str, tags: str, metadata: dict) -> Optional[str]
         logger.warning("reflection_loop: gap not built: %s", invalid)
         return None
     try:
-        _store_commit(REFLECTION_GAP_INVESTIGATION, {}, finding, "gap", text, "warm")
+        _ensure_investigation_exists(
+            REFLECTION_GAP_INVESTIGATION,
+            title="Loci loop gaps",
+            context="Gaps the Loci feedback loops open for a person to resolve with finding_resolve.",
+        )
+        written = _store_commit(REFLECTION_GAP_INVESTIGATION, {}, finding, "gap", text, "warm")
     except StoreBusyError as exc:
         logger.info("reflection_loop: gap not written, store busy: %s", exc)
+        return None
+    if not written:
+        logger.warning("reflection_loop: gap not written, %s is gone", REFLECTION_GAP_INVESTIGATION)
         return None
     _store_index(REFLECTION_GAP_INVESTIGATION, finding, "gap", text, REFLECTION_GAP_SOURCE, "medium", "warm")
     _update_entities_jsonl(REFLECTION_GAP_INVESTIGATION, finding["id"], text)
@@ -5638,9 +5676,10 @@ def _reflection_open_gaps(ledger: dict, now: datetime) -> int:
         opened += 1
         today += 1
         open_now += 1
-    if opened:
         # Today's count alone is ever read, so older days are not kept.
         ledger["opened_by_day"] = {day: today}
+        # Saved with each gap: whatever stops a later one, this one is tracked and not written again.
+        _reflection_save_ledger(ledger)
     return opened
 
 
@@ -5658,8 +5697,6 @@ def _reflection_update_ledger(observations: list[dict]) -> dict:
         # Saved before any gap is written: a ledger that cannot be written must not open the same gap each tick.
         _reflection_save_ledger(ledger)
         opened = _reflection_open_gaps(ledger, now)
-        if opened:
-            _reflection_save_ledger(ledger)
     return {"status": "ok", "opened": opened, "counts": ledger["counts"]}
 
 
