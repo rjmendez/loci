@@ -235,6 +235,22 @@ REFLECTION_LOG_TAIL_MIN_FILE_BYTES = 1_000_000
 REFLECTION_LOG_TAIL_READ_BYTES = 512_000
 REFLECTION_SIGNATURE_OBSERVE_LIMIT = 3
 REFLECTION_SIGNATURE_MAP_LIMIT = 500
+# A queue item that cannot be processed is tried this many times in all, and is not requeued onto a full queue.
+REFLECTION_MAX_ATTEMPTS = 3
+REFLECTION_QUEUE_MAX = 5000
+# Recurring-signature gaps: a structured error seen in enough distinct sessions opens one owned `gap`.
+REFLECTION_GAP_INVESTIGATION = "loci-loop-gaps"
+REFLECTION_GAP_SOURCE = "reflection_signature_gap"
+REFLECTION_LEDGER_NAME = "reflection_signatures.json"
+REFLECTION_LEDGER_MAX = 2000
+REFLECTION_GAP_MIN_SESSIONS = 3
+REFLECTION_GAP_WINDOW_DAYS = 14
+REFLECTION_GAPS_PER_TICK = 3
+REFLECTION_GAPS_PER_DAY = 10
+REFLECTION_GAPS_MAX_OPEN = 50
+REFLECTION_FIX_GRACE_HOURS = 24
+REFLECTION_QUIET_SESSIONS = 20
+REFLECTION_UNOBSERVED_DAYS = 28
 AGENT_ID = os.environ.get("HERMES_AGENT_ID", "")
 
 # ---------------------------------------------------------------------------
@@ -1371,6 +1387,34 @@ class _ReflectionScan:
     lines_scanned: int = 0
     bytes_scanned: int = 0
     sampling_mode: str = "full"
+    # Structured errors only (failed tool results, level-labelled log records): what a gap may be opened from.
+    structured: dict = field(default_factory=dict)   # (tool_or_source, canon) -> [hits, latest datetime | None]
+    call_tools: dict = field(default_factory=dict)   # tool call id -> tool name
+    session_id: str = ""
+    log_source: str = ""                             # what a levelled log record of this file is attributed to
+
+    def structured_error(self, tool_or_source: str, message: str, when: Optional[datetime] = None) -> None:
+        message = _reflection_scrub(_reflection_strip_harness_context(message)).strip()
+        key = (tool_or_source, _canonicalize_reflection_signature(message or "(empty)"))
+        row = self.structured.setdefault(key, [0, None])
+        row[0] += 1
+        if when and (row[1] is None or when > row[1]):
+            row[1] = when
+
+    def log_record(self, tool_or_source: str, raw: str, hermes: bool = False) -> None:
+        """Count ``raw`` when it is a log record labelled as an error; a line that only says "error" is not."""
+        if hermes:
+            stamp = _REFLECTION_LOG_STAMP_RE.match(raw)
+            level = _HERMES_LEVEL_RE.search(raw[:80])
+            if not stamp or not level or level.group(1) not in ("ERROR", "CRITICAL", "FATAL"):
+                return
+            when, message = stamp.group("ts"), raw[level.end():]
+        else:
+            record = _REFLECTION_LOG_ERROR_RE.match(raw)
+            if not record:
+                return
+            when, message = record.group("ts"), record.group("msg")
+        self.structured_error(tool_or_source, "error " + message.strip(" :-]\r\n"), _reflection_parse_ts(when))
 
     def scan_line(self, line: str, severity: str | None = None) -> None:
         line = _reflection_strip_harness_context(line)
@@ -1383,6 +1427,23 @@ class _ReflectionScan:
             self.error_counts[canon] += 1
         elif severity == "warning":
             self.warning_counts[canon] += 1
+
+
+_REFLECTION_STAMP = r"\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:[.,]\d+)?(?:Z|[+-]\d{2}:?\d{2})?"
+_REFLECTION_LOG_STAMP_RE = re.compile(rf"^(?P<ts>{_REFLECTION_STAMP})")
+_REFLECTION_LOG_ERROR_RE = re.compile(
+    rf"^\s*(?P<ts>{_REFLECTION_STAMP})?\s*"
+    r"(?:\[(?i:err|error|critical|fatal)\]|(?:ERROR|CRITICAL|FATAL)\b)(?P<msg>.*)$", re.S)
+
+
+def _reflection_parse_ts(value: Any) -> Optional[datetime]:
+    """An event or log timestamp as aware UTC (a naive one is local time), else None."""
+    if not value:
+        return None
+    try:
+        return datetime.fromisoformat(str(value).replace("Z", "+00:00").replace(",", ".")).astimezone(timezone.utc)
+    except (ValueError, OverflowError, OSError):
+        return None
 
 
 def _scan_temp_ingest(file_path: Path, scan: "_ReflectionScan") -> None:
@@ -1400,7 +1461,7 @@ def _scan_temp_ingest(file_path: Path, scan: "_ReflectionScan") -> None:
 
 
 def _scan_copilot_session_event(event_type: str, data: dict, scan: "_ReflectionScan",
-                                call_tools: dict) -> None:
+                                call_tools: dict, when: Optional[datetime] = None) -> None:
     """Copilot CLI session-state events ({"type": "tool.execution_start", "data": {...}}).
 
     Only the model's own text and real failures are scanned; user, system and hook events are the harness.
@@ -1418,6 +1479,7 @@ def _scan_copilot_session_event(event_type: str, data: dict, scan: "_ReflectionS
             name = call_tools.get(str(data.get("toolCallId") or ""), "unknown")
             scan.event_counts["tool_result_error"] += 1
             scan.scan_line(f"copilot tool error: {name}: {first[:160]}", severity="error")
+            scan.structured_error(f"tool:{name}", first[:160], when)
     elif event_type == "session.error":
         scan.scan_line(
             f"copilot session error: {data.get('errorType') or 'unknown'}: "
@@ -1447,7 +1509,8 @@ def _scan_session_event(file_path: Path, scan: "_ReflectionScan", max_lines: int
             event_type = str(event.get("type") or event.get("event") or "unknown")
             scan.event_counts[event_type] += 1
             if isinstance(event.get("data"), dict):
-                _scan_copilot_session_event(event_type, event["data"], scan, call_tools)
+                _scan_copilot_session_event(event_type, event["data"], scan, call_tools,
+                                            _reflection_parse_ts(event.get("timestamp")))
                 continue
             tool_name = event.get("tool_start_name") or event.get("tool_complete_name") or event.get("tool_name")
             if tool_name:
@@ -1501,12 +1564,41 @@ def _reflection_text_of(value: Any) -> str:
         return str(value)
 
 
-def _scan_claude_blocks(blocks: list, scan: "_ReflectionScan") -> None:
+# Claude Code heads every failed shell result with "Exit code N", and what follows is often not the failure
+# either: a traceback header, an ``ls -l`` listing, a bare number. Kept as a signature, each such line gathers
+# unrelated commands under one key.
+_REFLECTION_UNNAMING_LINE_RE = re.compile(
+    r"^\s*(?:exit code -?\d+|\((?:bash|powershell)[^)]*no output\)|total \d+[kmg]?|[-dlbcps][-rwxsst]{9}[.+@]?\s.*)"
+    r"\s*$", re.I)
+_REFLECTION_TRACEBACK_RE = re.compile(r"^\s*traceback \(most recent call last\):\s*$", re.I)
+
+
+def _reflection_failure_line(text: str) -> Optional[str]:
+    """The line of a failed result that its signature is made from ("" for an empty result).
+
+    For a Python traceback that is the exception line, not the header or the frames. None when no line names
+    the failure (a bare "Exit code 1" is what a no-match grep looks like): there is nothing to tell one such
+    failure from another, so it is not counted towards a gap.
+    """
+    lines = [ln for ln in text.splitlines() if ln.strip()]
+    in_traceback = False
+    for line in lines:
+        if _REFLECTION_TRACEBACK_RE.match(line):
+            in_traceback = True
+        elif in_traceback and line[0].isspace():
+            continue
+        elif not _REFLECTION_UNNAMING_LINE_RE.match(line) and re.search(r"[A-Za-z]{2}", line):
+            return line
+    return None if lines else ""
+
+
+def _scan_claude_blocks(blocks: list, scan: "_ReflectionScan", when: Optional[datetime] = None) -> None:
     """Signal that lives in non-text blocks: failed tool results and permission denials."""
     for block in blocks:
         if not isinstance(block, dict) or block.get("type") != "tool_result":
             continue
-        text = _reflection_strip_harness_context(_reflection_text_of(block.get("content"))).strip()[:600]
+        full = _reflection_strip_harness_context(_reflection_text_of(block.get("content"))).strip()
+        text = full[:600]
         if _CLAUDE_PERMISSION_DENIED_RE.search(text):
             scan.event_counts["permission_denied"] += 1
             scan.scan_line("claude tool permission denied", severity="warning")
@@ -1518,6 +1610,10 @@ def _scan_claude_blocks(blocks: list, scan: "_ReflectionScan") -> None:
             scan.event_counts["tool_result_error"] += 1
             # A failed result whose only content was harness context still failed; say so readably.
             scan.scan_line(f"claude tool_result error: {first[:160] or '(empty)'}", severity="error")
+            message = _reflection_failure_line(full)     # a traceback names its exception past the cut
+            if message is not None:
+                name = scan.call_tools.get(str(block.get("tool_use_id") or ""), "unknown")
+                scan.structured_error(f"tool:{name}", message[:160], when)
 
 
 _HERMES_AUDIT_FLAGGED = ("WARN", "DENY", "BLOCK", "INJECTION")
@@ -1574,6 +1670,7 @@ def _scan_hermes_log_line(raw: str, scan: "_ReflectionScan") -> None:
     scan.bytes_scanned += len(raw.encode("utf-8", errors="ignore"))
     if _scan_hermes_audit_record(raw, scan):
         return
+    scan.log_record(scan.log_source, raw, hermes=True)
     level = _HERMES_LEVEL_RE.search(raw[:80])
     if level:
         lv = level.group(1).upper()
@@ -1597,6 +1694,7 @@ _HERMES_LEVEL_RE = re.compile(r"\b(DEBUG|INFO|WARN|WARNING|ERROR|CRITICAL|FATAL)
 def _scan_hermes_log(file_path: Path, scan: "_ReflectionScan", max_lines: int) -> None:
     """Tail-bounded scan of one Hermes runtime log (plain text, timestamped, levelled)."""
     scan.sampling_mode = "tail"
+    scan.log_source = f"log:hermes:{file_path.name.removesuffix('.1')}"
     for raw in _read_tail_lines(
         file_path,
         max_lines=min(max_lines, REFLECTION_HERMES_TAIL_LINES),
@@ -1623,6 +1721,7 @@ def _scan_claude_code_event(file_path: Path, scan: "_ReflectionScan", max_lines:
             # Claude Code event schema: {"type": "...", "message": {...}, "attachments": [...]}
             event_type = str(event.get("type") or "unknown")
             scan.event_counts[event_type] += 1
+            scan.session_id = scan.session_id or str(event.get("sessionId") or "")
             # "api-request-blob" is the request Claude Code sent: a replay of earlier turns plus the system and
             # user context the harness injected (tool and MCP notices, reminders). Nothing in it is new.
             if event_type == "api-request-blob":
@@ -1642,9 +1741,10 @@ def _scan_claude_code_event(file_path: Path, scan: "_ReflectionScan", max_lines:
                     for block in content:
                         if isinstance(block, dict) and block.get("type") == "tool_use" and block.get("name"):
                             scan.tool_counts[str(block["name"])] += 1
+                            scan.call_tools[str(block.get("id") or "")] = str(block["name"])
                 if isinstance(content, list):
                     # content may be a list of blocks: [{"type": "text", "text": "..."}]
-                    _scan_claude_blocks(content, scan)
+                    _scan_claude_blocks(content, scan, _reflection_parse_ts(event.get("timestamp")))
                     content = " ".join(
                         str(block.get("text") or "") for block in content
                         if isinstance(block, dict)
@@ -1668,6 +1768,7 @@ def _scan_claude_code_event(file_path: Path, scan: "_ReflectionScan", max_lines:
 
 
 def _scan_process_log(file_path: Path, scan: "_ReflectionScan", max_lines: int) -> None:
+    scan.log_source = "log:copilot:process_log"
     file_bytes = int(file_path.stat().st_size)
     if file_bytes > REFLECTION_LOG_TAIL_MIN_FILE_BYTES:
         scan.sampling_mode = "tail"
@@ -1679,6 +1780,7 @@ def _scan_process_log(file_path: Path, scan: "_ReflectionScan", max_lines: int) 
             scan.lines_scanned += 1
             scan.bytes_scanned += len(raw.encode("utf-8", errors="ignore"))
             scan.scan_line(raw)
+            scan.log_record(scan.log_source, raw)
             m = _REFLECTION_TOOL_FIELD_RE.search(raw)
             if m:
                 scan.tool_counts[m.group(1)] += 1
@@ -1690,6 +1792,7 @@ def _scan_process_log(file_path: Path, scan: "_ReflectionScan", max_lines: int) 
                 scan.lines_scanned += 1
                 scan.bytes_scanned += len(raw.encode("utf-8", errors="ignore"))
                 scan.scan_line(raw)
+                scan.log_record(scan.log_source, raw)
                 m = _REFLECTION_TOOL_FIELD_RE.search(raw)
                 if m:
                     scan.tool_counts[m.group(1)] += 1
@@ -1737,6 +1840,7 @@ def _process_reflection_item(kind: str, path: str, max_lines: int) -> dict:
 
     return {
         "status": "processed",
+        "structured": _reflection_structured_view(kind, file_path, scan),
         "kind": kind,
         "path": path,
         "lines_scanned": scan.lines_scanned,
@@ -1746,6 +1850,35 @@ def _process_reflection_item(kind: str, path: str, max_lines: int) -> dict:
         "tools": dict(scan.tool_counts.most_common(8)),
         "errors": dict(scan.error_counts.most_common(8)),
         "warnings": dict(scan.warning_counts.most_common(8)),
+    }
+
+
+def _reflection_structured_view(kind: str, file_path: Path, scan: "_ReflectionScan") -> dict:
+    """What the signature ledger needs from one item: whose session it was, when, what it used and what failed.
+
+    A Claude transcript names its session (subagent files share their parent's); a Copilot session is its
+    directory; a process log is one process; Hermes runtime logs name no session, so one install is one.
+    """
+    if kind == "claude_code_event":
+        session = scan.session_id or file_path.stem
+    elif kind == "session_event":
+        session = file_path.parent.name
+    elif kind == "hermes_log":
+        session = str(file_path.parent.parent)
+    else:
+        session = str(file_path)
+    modified = datetime.fromtimestamp(_reflection_mtime(file_path), timezone.utc)
+    used = {f"tool:{name}" for name in scan.tool_counts} | {tool_or_source for tool_or_source, _ in scan.structured}
+    if scan.log_source:
+        used.add(scan.log_source)
+    return {
+        "session": _hash_path(f"{_reflection_source(kind)}:{session}"),
+        "time": modified,
+        "used": sorted(used),
+        "errors": [
+            {"tool_or_source": tool_or_source, "canon": canon, "hits": hits, "when": when or modified}
+            for (tool_or_source, canon), (hits, when) in scan.structured.items()
+        ],
     }
 
 
@@ -3954,14 +4087,17 @@ def _store_build_finding(investigation_id, finding_type, text, source, confidenc
 
 
 def _store_commit(investigation_id: str, manifest: dict, finding: dict,
-                  finding_type: str, text: str, tier: str) -> None:
-    """Append the finding and update the manifest under the per-investigation lock."""
+                  finding_type: str, text: str, tier: str) -> bool:
+    """Append the finding and update the manifest under the per-investigation lock.
+
+    False when nothing was written because the manifest was gone.
+    """
     lock_path = _inv_dir(investigation_id) / ".lock"
     with _locked_file(lock_path, "a+", exclusive=True):
         manifest = _load_manifest_fresh(investigation_id)
         if manifest is None:
             logger.debug("_store_commit: manifest vanished before commit for %s", investigation_id)
-            return
+            return False
         _append_jsonl(_inv_dir(investigation_id) / "findings.jsonl", finding)
         counts = manifest.setdefault("finding_counts", {})
         counts[finding_type] = counts.get(finding_type, 0) + 1
@@ -3971,6 +4107,7 @@ def _store_commit(investigation_id: str, manifest: dict, finding: dict,
             notes = manifest.get("notes") or ""
             manifest["notes"] = (notes + "; " + snippet) if notes else snippet
         _save_manifest(manifest)
+    return True
 
 
 def _store_index(investigation_id: str, finding: dict, finding_type: str,
@@ -5120,7 +5257,7 @@ def _reflection_llm_triage_metadata(
 def _reflection_item_finding(kind, path, summary, raw_errors, raw_warnings,
                              error_observations, warning_observations, stats,
                              investigation_id, low_signal_session_events,
-                             enable_llm_triage=False, llm_triage_budget=None) -> bool:
+                             enable_llm_triage=False, llm_triage_budget=None, store_row=True) -> bool:
     """Store one reflection finding for a processed queue item.
 
     Returns True when a finding was written. Session events with no errors or
@@ -5156,6 +5293,8 @@ def _reflection_item_finding(kind, path, summary, raw_errors, raw_warnings,
     # neither has one whose every signature is already known (suppressed above): counted, not stored.
     if not visible_errors and not visible_warnings:
         return _low_signal()
+    if not store_row:   # counted above like any other item; only the row (and its triage call) is skipped
+        return False
     top_error = _reflection_signature_summary(
         visible_errors, suppressed_error_signatures, suppressed_error_hits
     )
@@ -5261,9 +5400,14 @@ def _reflection_batch_error_signature(
 
 
 def _reflection_requeue_dropped(
-    queue: list, dropped_items: list[dict], investigation_id: str, store_item_findings: bool
+    queue: list, dropped_items: list[dict], investigation_id: str, store_item_findings: bool,
+    store_rows: bool, processed: dict, stats: dict,
 ) -> int:
-    """Re-queue dropped items and record a gap finding for each, in place.
+    """Re-queue dropped items, in place, and record a gap finding for each when rows are stored.
+
+    An item gets ``REFLECTION_MAX_ATTEMPTS`` attempts; after the last it is marked processed so a reseed does
+    not start it again. Nothing is appended to a queue already at ``REFLECTION_QUEUE_MAX`` (a later reseed can
+    find such an item). A preview tick is not an attempt.
 
     Mutates ``queue`` via ``.append`` -- never rebinds it, since the caller
     persists the same list object via ``state["queue"] = queue``. Returns the
@@ -5271,8 +5415,24 @@ def _reflection_requeue_dropped(
     """
     added = 0
     for dropped in dropped_items:
-        queue.append(dropped)
-        if store_item_findings:
+        if not store_item_findings:
+            queue.append(dropped)
+            continue
+        attempts = int(dropped.get("attempts") or 0) + 1
+        if attempts >= REFLECTION_MAX_ATTEMPTS:
+            stats["items_abandoned"] = int(stats.get("items_abandoned") or 0) + 1
+            processed[f"{dropped.get('kind', '')}|{dropped.get('path', '')}"] = {
+                "kind": str(dropped.get("kind") or ""),
+                "path_hash": _hash_path(str(dropped.get("path") or "")),
+                "processed_at": _now(),
+                "abandoned_after_attempts": attempts,
+            }
+            continue
+        if len(queue) >= REFLECTION_QUEUE_MAX:
+            stats["requeue_over_cap"] = int(stats.get("requeue_over_cap") or 0) + 1
+            continue
+        queue.append({**dropped, "attempts": attempts})
+        if store_rows:
             d_kind = str(dropped.get("kind") or "")
             d_path = str(dropped.get("path") or "")
             gap_text = (
@@ -5290,6 +5450,268 @@ def _reflection_requeue_dropped(
     return added
 
 
+# ---- Reflection: recurring-signature gaps ----
+#
+# reflection_signatures.json holds one entry per structured error signature. States: none (seen, no gap),
+# open (a gap awaits its owner), fixed, wontfix, regressed, verified_quiet, unobserved. A person resolves a gap
+# with finding_resolve; no code path here resolves one.
+
+_REFLECTION_GAP_COUNT_STATES = ("open", "regressed", "verified_quiet", "unobserved")
+_REFLECTION_GAP_WATCHED_STATES = ("fixed", "verified_quiet", "unobserved")
+_REFLECTION_LEDGER_SESSIONS_MAX = 100
+_REFLECTION_LEDGER_ENTRY_KEYS = frozenset({
+    "key", "canon", "tool_or_source", "first_ts", "last_ts", "sessions", "hits", "state",
+    "gap_finding_id", "fixed_at", "observed_sessions", "regressed_sessions",
+})
+
+
+def _reflection_now() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def _reflection_ledger_path() -> Path:
+    return MEMORY_DIR.parent / "instrumentation" / REFLECTION_LEDGER_NAME
+
+
+def _reflection_load_ledger() -> Optional[dict]:
+    """The signature ledger; a fresh one when there is no file; None when the file cannot be trusted."""
+    path = _reflection_ledger_path()
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return {"version": 1, "counts": {s: 0 for s in _REFLECTION_GAP_COUNT_STATES},
+                "opened_by_day": {}, "signatures": {}}
+    except (OSError, ValueError) as exc:
+        logger.warning("reflection_loop: signature ledger unreadable: %s", exc)
+        return None
+    if not (isinstance(data, dict) and isinstance(data.get("signatures"), dict)
+            and isinstance(data.get("opened_by_day"), dict)
+            and all(isinstance(e, dict) and _REFLECTION_LEDGER_ENTRY_KEYS <= e.keys()
+                    and isinstance(e["sessions"], dict) for e in data["signatures"].values())):
+        logger.warning("reflection_loop: signature ledger has an unknown shape: %s", path)
+        return None
+    return data
+
+
+def _reflection_save_ledger(ledger: dict) -> None:
+    states = Counter(entry["state"] for entry in ledger["signatures"].values())
+    ledger["counts"] = {state: states.get(state, 0) for state in _REFLECTION_GAP_COUNT_STATES}
+    _atomic_write_text(_reflection_ledger_path(), json.dumps(ledger, indent=2))
+
+
+def _reflection_sync_resolutions(ledger: dict) -> None:
+    """Fold what people did to the gaps (finding_resolve) into the ledger."""
+    entries = [e for e in ledger["signatures"].values() if e.get("gap_finding_id")]
+    if not entries:
+        return
+    latest: dict[str, dict] = {}
+    for record in _read_jsonl(_finding_updates_path(REFLECTION_GAP_INVESTIGATION)):
+        if isinstance(record, dict) and record.get("record_type") == "resolution":
+            latest[str(record.get("finding_id") or "")] = record
+    for entry in entries:
+        record = latest.get(entry["gap_finding_id"])
+        if not record:
+            continue
+        resolution, state = str(record.get("resolution") or "").lower(), entry["state"]
+        if resolution == "fixed" and state in ("open", "regressed", "wontfix"):
+            entry.update(state="fixed", fixed_at=record.get("ts"), observed_sessions=[], regressed_sessions=[])
+        elif resolution in ("wontfix", "intentional"):
+            entry["state"] = "wontfix"
+        elif resolution == "open" and state in ("fixed", "wontfix", "verified_quiet", "unobserved"):
+            entry.update(state="open", fixed_at=None, observed_sessions=[], regressed_sessions=[])
+
+
+def _reflection_fix_cutoff(entry: dict) -> Optional[datetime]:
+    fixed_at = _reflection_parse_ts(entry.get("fixed_at"))
+    return fixed_at + timedelta(hours=REFLECTION_FIX_GRACE_HOURS) if fixed_at else None
+
+
+def _reflection_apply_observations(ledger: dict, observations: list[dict], now: datetime) -> None:
+    """Record this tick's structured errors and clean sessions, then move the entries they change."""
+    signatures = ledger["signatures"]
+    window_start = now - timedelta(days=REFLECTION_GAP_WINDOW_DAYS)
+    failed: dict[str, set] = {}
+    for seen in observations:
+        session = seen["session"]
+        for error in seen["errors"]:
+            key = _hash_path(f"{error['tool_or_source']}\n{error['canon']}")
+            when = error["when"]
+            failed.setdefault(key, set()).add(session)
+            entry = signatures.get(key)
+            # Before there is a gap, an old sighting counts for nothing: not a session, a hit or a date.
+            if when < window_start and (entry is None or entry["state"] == "none"):
+                continue
+            if entry is None:
+                entry = signatures[key] = {
+                    "key": key, "canon": error["canon"], "tool_or_source": error["tool_or_source"],
+                    "first_ts": when.isoformat(), "last_ts": when.isoformat(), "sessions": {}, "hits": 0,
+                    "state": "none", "gap_finding_id": None, "fixed_at": None,
+                    "observed_sessions": [], "regressed_sessions": [],
+                }
+            entry["hits"] += int(error["hits"])
+            entry["first_ts"] = min(entry["first_ts"], when.isoformat())
+            entry["last_ts"] = max(entry["last_ts"], when.isoformat())
+            entry["sessions"][session] = max(entry["sessions"].get(session, ""), when.isoformat())
+            cutoff = _reflection_fix_cutoff(entry)
+            if entry["state"] in _REFLECTION_GAP_WATCHED_STATES and cutoff and when > cutoff:
+                if session not in entry["regressed_sessions"]:
+                    entry["regressed_sessions"].append(session)
+                if session in entry["observed_sessions"]:
+                    entry["observed_sessions"].remove(session)
+
+    for key, entry in signatures.items():
+        state = entry["state"]
+        cutoff = _reflection_fix_cutoff(entry)
+        if state not in _REFLECTION_GAP_WATCHED_STATES or not cutoff:
+            continue
+        observed, returned = entry["observed_sessions"], entry["regressed_sessions"]
+        for seen in observations:
+            session = seen["session"]
+            if (seen["time"] > cutoff and entry["tool_or_source"] in seen["used"]
+                    and len(observed) < REFLECTION_QUIET_SESSIONS and session not in observed
+                    and session not in returned and session not in failed.get(key, ())):
+                observed.append(session)
+        if len(returned) >= REFLECTION_GAP_MIN_SESSIONS:
+            # The old gap stays resolved; a new one is owed (opened below, within the bounds).
+            entry.update(state="regressed", gap_finding_id=None)
+        elif state == "fixed":
+            if not returned and len(observed) >= REFLECTION_QUIET_SESSIONS:
+                entry["state"] = "verified_quiet"
+            elif (len(observed) < REFLECTION_QUIET_SESSIONS
+                    and now - _reflection_parse_ts(entry["fixed_at"]) >= timedelta(days=REFLECTION_UNOBSERVED_DAYS)):
+                entry["state"] = "unobserved"
+
+
+def _reflection_prune_ledger(ledger: dict, now: datetime) -> None:
+    """Forget sightings that can no longer open a gap, and bound the ledger. A gap under way is never dropped."""
+    window_start = (now - timedelta(days=REFLECTION_GAP_WINDOW_DAYS)).isoformat()
+    signatures = ledger["signatures"]
+    for key, entry in list(signatures.items()):
+        sessions = entry["sessions"]
+        if entry["state"] == "none":
+            sessions = {s: ts for s, ts in sessions.items() if ts >= window_start}
+            if not sessions:
+                del signatures[key]
+                continue
+        newest = sorted(sessions.items(), key=lambda item: item[1])[-_REFLECTION_LEDGER_SESSIONS_MAX:]
+        entry["sessions"] = dict(newest)
+    excess = len(signatures) - REFLECTION_LEDGER_MAX
+    if excess > 0:
+        droppable = sorted(
+            (e["state"] != "none", e["last_ts"], key) for key, e in signatures.items()
+            if e["state"] not in ("open", "regressed", "fixed")
+        )
+        for _, _, key in droppable[:excess]:
+            del signatures[key]
+
+
+def _reflection_store_gap(text: str, tags: str, metadata: dict) -> Optional[str]:
+    """Write one gap into ``loci-loop-gaps``; its finding id, or None when it was not written.
+
+    Not through ``investigation_store``: there ``deterministic_derived`` must cite parent findings, and a count
+    taken from logs by this server has none. No tool argument reaches this path.
+    """
+    finding, invalid = _store_build_finding(
+        REFLECTION_GAP_INVESTIGATION, "gap", text, REFLECTION_GAP_SOURCE, "medium", tags, None, None,
+        None, None, None, None, None, None, "warm", "open", [], metadata, DETERMINISTIC_DERIVED,
+    )
+    if invalid:
+        logger.warning("reflection_loop: gap not built: %s", invalid)
+        return None
+    try:
+        _ensure_investigation_exists(
+            REFLECTION_GAP_INVESTIGATION,
+            title="Loci loop gaps",
+            context="Gaps the Loci feedback loops open for a person to resolve with finding_resolve.",
+        )
+        written = _store_commit(REFLECTION_GAP_INVESTIGATION, {}, finding, "gap", text, "warm")
+    except StoreBusyError as exc:
+        logger.info("reflection_loop: gap not written, store busy: %s", exc)
+        return None
+    if not written:
+        logger.warning("reflection_loop: gap not written, %s is gone", REFLECTION_GAP_INVESTIGATION)
+        return None
+    _store_index(REFLECTION_GAP_INVESTIGATION, finding, "gap", text, REFLECTION_GAP_SOURCE, "medium", "warm")
+    _update_entities_jsonl(REFLECTION_GAP_INVESTIGATION, finding["id"], text)
+    return finding["id"]
+
+
+def _reflection_open_gaps(ledger: dict, now: datetime) -> int:
+    """Open the gaps that are owed, regressions first, within the per-tick, per-day and open bounds."""
+    signatures = ledger["signatures"].values()
+    owed = [e for e in signatures if e["state"] == "regressed" and not e["gap_finding_id"]]
+    owed += sorted(
+        (e for e in signatures if e["state"] == "none" and len(e["sessions"]) >= REFLECTION_GAP_MIN_SESSIONS),
+        key=lambda e: (-len(e["sessions"]), e["first_ts"], e["key"]),
+    )
+    open_now = sum(1 for e in signatures if e["state"] in ("open", "regressed") and e["gap_finding_id"])
+    day = now.date().isoformat()
+    today = int(ledger["opened_by_day"].get(day) or 0)
+    opened = 0
+    for entry in owed:
+        if (opened >= REFLECTION_GAPS_PER_TICK or today >= REFLECTION_GAPS_PER_DAY
+                or open_now >= REFLECTION_GAPS_MAX_OPEN):
+            break
+        regressed = entry["state"] == "regressed"
+        key = entry["key"]
+        sessions = len(entry["regressed_sessions"] if regressed else entry["sessions"])
+        first, last = entry["first_ts"][:10], entry["last_ts"][:10]
+        if regressed:
+            head = (f"Regressed error signature sig-{key}: {sessions} distinct sessions since it was marked "
+                    f"fixed on {str(entry['fixed_at'])[:10]}")
+        else:
+            head = (f"Recurring error signature sig-{key}: {sessions} distinct sessions "
+                    f"within {REFLECTION_GAP_WINDOW_DAYS} days")
+        finding_id = _reflection_store_gap(
+            f"{head}, {entry['hits']} hits, first seen {first}, last seen {last}.",
+            f"recurring-signature,sig-{key}" + (",regressed" if regressed else ""),
+            {"signature_key": key, "sessions": sessions, "hits": entry["hits"],
+             "first_date": first, "last_date": last},
+        )
+        if not finding_id:
+            break
+        entry["gap_finding_id"] = finding_id
+        if not regressed:
+            entry["state"] = "open"
+        opened += 1
+        today += 1
+        open_now += 1
+        # Today's count alone is ever read, so older days are not kept.
+        ledger["opened_by_day"] = {day: today}
+        # Saved with each gap: whatever stops a later one, this one is tracked and not written again.
+        _reflection_save_ledger(ledger)
+    return opened
+
+
+def _reflection_update_ledger(observations: list[dict]) -> dict:
+    """Fold one tick into the signature ledger and open what is owed. Returns the tick's ``reflection_gaps``."""
+    path = _reflection_ledger_path()
+    with _locked_file(path.with_name(path.name + ".lock"), "a+", exclusive=True):
+        ledger = _reflection_load_ledger()
+        if ledger is None:
+            return {"status": "ledger_unreadable", "opened": 0}
+        now = _reflection_now()
+        _reflection_sync_resolutions(ledger)
+        _reflection_apply_observations(ledger, observations, now)
+        _reflection_prune_ledger(ledger, now)
+        # Saved before any gap is written: a ledger that cannot be written must not open the same gap each tick.
+        _reflection_save_ledger(ledger)
+        opened = _reflection_open_gaps(ledger, now)
+    return {"status": "ok", "opened": opened, "counts": ledger["counts"]}
+
+
+def _reflection_ledger_unreadable_result(queue_size: int) -> str:
+    return json.dumps({
+        "processed_items": 0,
+        "findings_written": 0,
+        "remaining_queue": queue_size,
+        "reflection_gaps": {"status": "ledger_unreadable", "opened": 0},
+        "message": (f"{REFLECTION_LEDGER_NAME} is unreadable: nothing was stored and the queue was not "
+                    "touched. Repair or move the file, or set LOCI_REFLECTION_GAPS=0."),
+        "ledger_file": str(_reflection_ledger_path()),
+    }, indent=2)
+
+
 @mcp.tool()
 def reflection_loop_tick(
     max_items: int = 3,
@@ -5298,15 +5720,22 @@ def reflection_loop_tick(
     enable_llm_triage: bool = False,
     max_llm_items: int = 3,
     verbose: bool = False,
+    store_item_rows: bool = False,
 ) -> str:
     """
-    Process a small queue batch for self-reflection and store findings.
+    Process a small queue batch for self-reflection.
 
     Designed to avoid passive burn:
     - bounded by ``max_items`` and ``max_lines_per_file``
     - deterministic parsing only by default (no LLM pass)
     - optional bounded local-model advisory triage when ``enable_llm_triage=True``
     - writes findings through ``investigation_store`` (JSONL + Mnemosyne + Qdrant)
+
+    By default no row is stored per processed item: structured errors (failed tool results, level-labelled log
+    records) are counted in ``reflection_signatures.json``, and a signature seen in 3 distinct sessions within
+    14 days opens one ``gap`` in ``loci-loop-gaps`` (``LOCI_REFLECTION_GAPS=0`` disables). ``store_item_rows=True``
+    also stores the per-item, batch and requeue rows. ``store_item_findings=False`` is a preview: it stores
+    nothing and marks nothing processed.
 
     The returned ``stats`` are counts-only (the signature-observation maps were 158 KB and overflowed
     tool-result limits); ``verbose=True`` returns them whole.
@@ -5325,6 +5754,15 @@ def reflection_loop_tick(
         }, indent=2)
 
     investigation_id = str(state.get("investigation_id") or REFLECTION_DEFAULT_INVESTIGATION)
+    from instrumentation_log import env_enabled
+
+    write_rows = bool(store_item_findings and store_item_rows)
+    gaps_enabled = env_enabled("LOCI_REFLECTION_GAPS", True)
+    track_gaps = bool(store_item_findings and gaps_enabled)
+    # Checked before anything is popped or written: items scanned past a broken ledger would be lost to it.
+    if track_gaps and _reflection_load_ledger() is None:
+        return _reflection_ledger_unreadable_result(len(queue))
+    observations: list[dict] = []
     _ensure_investigation_exists(
         investigation_id,
         title="Agent self-reflection loop",
@@ -5363,6 +5801,7 @@ def reflection_loop_tick(
         kind = str(item.get("kind") or "")
         path = str(item.get("path") or "")
         summary = _process_reflection_item(kind, path, max_lines=max_lines_per_file)
+        structured = summary.pop("structured", None)
         src = _reflection_source(kind, item)
         summary["source"] = src
         src_stats = by_source.setdefault(src, {})
@@ -5375,6 +5814,8 @@ def reflection_loop_tick(
             continue
         batch_sources.add(src)
         src_stats["files_processed"] += 1
+        if structured:
+            observations.append(structured)
 
         key = f"{kind}|{path}"
         stats["files_processed"] += 1
@@ -5405,16 +5846,17 @@ def reflection_loop_tick(
             warning_observations, stats, investigation_id, low_signal_session_events,
             enable_llm_triage=enable_llm_triage,
             llm_triage_budget=llm_triage_budget,
+            store_row=write_rows,
         ):
             findings_written += 1
             src_stats["findings_written"] += 1
 
     if store_item_findings and low_signal_session_events:
         _reflection_note_low_signal(stats, low_signal_session_events)
-        if _reflection_store_low_signal():
+        if write_rows and _reflection_store_low_signal():
             findings_written += _reflection_batch_low_signal(investigation_id, low_signal_session_events)
 
-    if store_item_findings and batch_error_signatures:
+    if write_rows and batch_error_signatures:
         findings_written += _reflection_batch_error_signature(investigation_id, batch_error_signatures, batch_sources)
 
     stats["last_error_signatures"] = [
@@ -5431,8 +5873,21 @@ def reflection_loop_tick(
         warning_observations, protect=set(batch_warning_signatures))
 
     findings_written += _reflection_requeue_dropped(
-        queue, dropped_items, investigation_id, store_item_findings
+        queue, dropped_items, investigation_id, store_item_findings, write_rows, processed, stats
     )
+
+    # Before the state is saved: if the ledger write fails, these items are scanned again rather than forgotten.
+    if not gaps_enabled:
+        reflection_gaps = {"status": "disabled", "opened": 0}
+    elif not track_gaps:
+        reflection_gaps = {"status": "preview", "opened": 0}
+    else:
+        try:
+            reflection_gaps = _reflection_update_ledger(observations)
+        except StoreBusyError as exc:
+            return _busy_result(exc, investigation_id=investigation_id)
+        if reflection_gaps["status"] == "ledger_unreadable":
+            return _reflection_ledger_unreadable_result(len(state.get("queue") or []))
 
     state["stats"] = stats
     state["processed"] = processed
@@ -5450,6 +5905,7 @@ def reflection_loop_tick(
         "processed_items": len(item_reports),
         "findings_written": findings_written,
         "remaining_queue": len(queue),
+        "reflection_gaps": reflection_gaps,
         "batch": item_reports,
         "stats": _reflection_stats_view(stats, verbose),
     }, indent=2)

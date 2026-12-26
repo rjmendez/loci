@@ -221,7 +221,7 @@ with links back here for full signatures.
 
 **Reflection loop:**
 - `reflection_loop_seed(investigation_id?, session_events_limit?, process_logs_limit?, reset_queue?)` — enqueue process logs / session events for bounded self-reflection
-- `reflection_loop_tick(max_items?, max_lines_per_file?, store_item_findings?)` — process a batch: tail-read, classify, dedupe, store findings
+- `reflection_loop_tick(max_items?, max_lines_per_file?, store_item_findings?, store_item_rows?)` — process a batch: tail-read, classify, count recurring errors into `loci-loop-gaps` (`LOCI_REFLECTION_GAPS=0` disables); per-file rows only with `store_item_rows`
 - `reflection_loop_status()` — inspect queue depth and processing stats
 
 **Code graph** (registered from `graph_tools.py`):

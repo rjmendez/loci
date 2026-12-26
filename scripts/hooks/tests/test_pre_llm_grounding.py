@@ -26,11 +26,15 @@ import math
 import os
 import pathlib
 import builtins
+import shutil
 import subprocess
 import sys
+import tempfile
+import threading
 import urllib.error
 import time
 import types
+from datetime import datetime, timedelta, timezone
 from unittest import mock
 
 import pytest
@@ -62,6 +66,35 @@ def load_hook(env: dict | None = None):
 def hook():
     """Fresh module per test -- tests mutate module globals freely."""
     return load_hook()
+
+
+@pytest.fixture(autouse=True)
+def own_temp_dir(monkeypatch, tmp_path):
+    """The hook keeps its recently-injected cache in the temp dir: one per test."""
+    d = tmp_path / "tmpdir"
+    d.mkdir()
+    monkeypatch.setattr(tempfile, "tempdir", str(d))
+    return d
+
+
+def write_list(tmp_path, ids=None, texts=(), age_h=1.0):
+    """A revoked.json built ``age_h`` hours ago; returns the memory dir that leads to it."""
+    hook_mod = load_hook()
+    memory = tmp_path / "loci" / "memory-sessions"
+    out = tmp_path / "loci" / "instrumentation" / "revoked.json"
+    out.parent.mkdir(parents=True, exist_ok=True)
+    memory.mkdir(parents=True, exist_ok=True)
+    built = datetime.now(timezone.utc) - timedelta(hours=age_h)
+    out.write_text(json.dumps({
+        "schema": 1, "built_ts": built.isoformat(), "ids": ids or {},
+        "text_hashes": [hook_mod.revocation.text_hash(t) for t in texts],
+        "counts": {"retracted": 0, "superseded": 0}, "skipped": []}), encoding="utf-8")
+    return memory
+
+
+def use_fresh_list(hook, tmp_path):
+    """An empty, current revocation list, so id-less hits render normally."""
+    hook.REVOCATION_LIST_PATH = hook.revocation.list_path(str(write_list(tmp_path)))
 
 
 class Resp:
@@ -154,7 +187,12 @@ def test_constants_default_when_env_absent():
             h.RANKER_W_TRUST, h.RANKER_W_TYPE) == (0.50, 0.20, 0.15, 0.15)
     assert h.RECENCY_HALFLIFE_DAYS == 7 and h.MMR_LAMBDA == 0.75
     assert (h.PHERO_BETA, h.PHERO_HALFLIFE_H,
-            h.PHERO_DEPOSIT, h.PHERO_EPSILON) == (0.08, 24.0, 1.0, 0.05)
+            h.PHERO_DEPOSIT, h.PHERO_EPSILON) == (0.0, 24.0, 0.0, 0.05)
+    assert (h.FALLBACK_TIMEOUT, h.RECENT_TTL_S, h.INJECT_MODE) == (3.0, 1800.0, "advisory")
+    assert h.REVOCATION_FILTER is True
+    assert h.EXCLUDE_SOURCES == ["reflection_loop_tick", "litellm"]
+    assert h.EXCLUDE_SOURCES_MNEMOSYNE == ["loci-mcp"]
+    assert h.REVOCATION_LIST_PATH is None
     assert h.SA_ENABLED is True and h.SA_TIMEOUT_MS == 25.0
 
 
@@ -457,6 +495,8 @@ def test_hook_deployed_without_the_repo_keeps_the_exported_endpoints(box, tmp_pa
     deployed = tmp_path / "claude" / "hooks" / HOOK_PATH.name
     deployed.parent.mkdir(parents=True)
     deployed.write_bytes(HOOK_PATH.read_bytes())
+    deployed.with_name("revocation.py").write_bytes(
+        HOOK_PATH.with_name("revocation.py").read_bytes())
     box.config.write_text(CONFIG)
     assert box.resolve({"OLLAMA_BASE_URL": "http://exported:9"}, hook_path=deployed) == {
         **UNRESOLVED, "ollama": "http://exported:9/v1"}
@@ -610,7 +650,9 @@ def test_search_collection_named_vector_request_shape(hook):
     assert c["url"] == "http://qdrant.invalid:6333/collections/mnemosyne/points/search"
     # A named vector is {"name": ..., "vector": ...}; {"dense": [...]} is a 400.
     assert c["body"] == {"vector": {"name": "dense", "vector": [1.0, 2.0]}, "limit": 4,
-                         "with_payload": True, "with_vector": False}
+                         "with_payload": True, "with_vector": False,
+                         "filter": {"must_not": [
+                             {"key": "source", "match": {"any": ["loci-mcp"]}}]}}
     assert c["headers"]["Api-key"] == "test-key"
     assert c["timeout"] == 2.0
 
@@ -1012,6 +1054,7 @@ def test_multi_signal_score_derives_relevance_when_fused_is_absent(hook):
 
 
 def test_pheromone_boost_is_added_on_top(hook):
+    hook.PHERO_BETA = 0.08
     now = 1_000_000.0
     plain = {"score": 0.0, "importance": 0.0, "fused": 0.0, "payload": {}}
     hot = {"score": 0.0, "importance": 0.0, "fused": 0.0,
@@ -1047,6 +1090,7 @@ def test_effective_pheromone_evaporates_by_halflife(hook):
 # ---------------------------------------------------------------------------
 
 def test_pheromone_deposit_request_shape(hook):
+    hook.PHERO_DEPOSIT = 1.0
     calls = fake_urlopen(hook, Resp({"result": True}))
     try:
         hook._pheromone_deposit("loci_memory", "pt-1", 2.0, 1_700_000_000.0)
@@ -1064,6 +1108,7 @@ def test_pheromone_deposit_request_shape(hook):
 @pytest.mark.parametrize("pid", [None, "", 0])
 def test_pheromone_deposit_skips_falsy_point_ids(hook, pid):
     """Note: point id 0 is a legal Qdrant id but is skipped here."""
+    hook.PHERO_DEPOSIT = 1.0
     calls = fake_urlopen(hook, Resp({}))
     try:
         hook._pheromone_deposit("c", pid, 1.0, 1.0)
@@ -1073,9 +1118,11 @@ def test_pheromone_deposit_skips_falsy_point_ids(hook, pid):
 
 
 def test_pheromone_deposit_is_fire_and_forget(hook):
+    hook.PHERO_DEPOSIT = 1.0
     calls = fake_urlopen(hook, OSError("qdrant down"))
     try:
         assert hook._pheromone_deposit("c", "p", 1.0, 1.0) is None
+        assert len(calls) == 1
     finally:
         calls.stop()
 
@@ -1412,7 +1459,8 @@ def test_main_dual_failure_still_appends_rules(hook):
     assert ctx.endswith("\n\nACTIVE RULES FILES:\n[rules/x.md]: A")
 
 
-def test_main_beam_fallback_path_labels_source(hook):
+def test_main_beam_fallback_path_labels_source(hook, tmp_path):
+    use_fresh_list(hook, tmp_path)
     hook._embed = lambda t: None
     hook._beam_fallback = lambda q: [{"collection": "mnemosyne_beam", "score": 0.7,
                                       "importance": 0.5, "fused": 0.35,
@@ -1614,7 +1662,8 @@ def _mn_hit(content, mid=None, score=0.9):
             "importance": 0.9, "fused": score * 0.9, "content": content, "payload": p}
 
 
-def test_sa_seeds_come_only_from_mnemosyne_hits_with_ids(hook):
+def test_sa_seeds_come_only_from_mnemosyne_hits_with_ids(hook, tmp_path):
+    use_fresh_list(hook, tmp_path)
     calls = _sa_setup(hook, [_mn_hit("seeded", mid="m-1", score=0.91),
                              _mn_hit("no id here")],
                       [{"content": "linked memory", "activation": 0.4, "importance": 0.6}])
@@ -1667,11 +1716,12 @@ def test_sa_exception_is_swallowed(hook):
     assert "seeded" in context_of(out)
 
 
-def test_sa_hits_compete_for_the_top_k_when_the_pool_is_full(hook):
+def test_sa_hits_compete_for_the_top_k_when_the_pool_is_full(hook, tmp_path):
     """SA results join the candidate pool BEFORE the RECALL_TOP_K selection. When
     the vector search already returned K usable hits -- the normal case -- a
     strongly activated SA memory must still be able to take a slot, instead of
     being appended after selection and cut off by _format_results."""
+    use_fresh_list(hook, tmp_path)
     pool = [_mn_hit("first finding", mid="m-1", score=0.9),
             _mn_hit("second finding", score=0.89),
             _mn_hit("third finding", score=0.88)]
@@ -1808,7 +1858,8 @@ def test_subagent_embed_failure_with_empty_beam_reports_unavailable(hook):
         "[WARNING: memory grounding unavailable in subagent context")
 
 
-def test_subagent_falls_back_to_beam_when_embedding_fails(hook):
+def test_subagent_falls_back_to_beam_when_embedding_fails(hook, tmp_path):
+    use_fresh_list(hook, tmp_path)
     hook._embed = lambda t: None
     hook._beam_fallback = lambda q: [{"collection": "mnemosyne_beam", "score": 0.6,
                                       "importance": 0.5, "fused": 0.3,
@@ -2069,3 +2120,530 @@ def test_claude_context_is_clipped_to_the_documented_limit(hook, capsys):
         hook._HOST_EVENT = ""
     obj = json.loads(capsys.readouterr().out)
     assert len(obj["hookSpecificOutput"]["additionalContext"]) <= 9500   # Claude Code caps a string at 10,000
+
+
+# ---------------------------------------------------------------------------
+# bounded BeamMemory fallback
+# ---------------------------------------------------------------------------
+
+def _beam_with_recall(recall):
+    mods, _ = _install_fake_beam([])
+    mods["mnemosyne.core.beam"].BeamMemory.recall = lambda self, query, **kw: recall()
+    return mods
+
+
+def test_slow_beam_fallback_returns_empty_at_the_deadline():
+    h = load_hook({"HOOK_FALLBACK_TIMEOUT": "0.2"})
+    release = threading.Event()
+
+    def slow():
+        release.wait(10)
+        return [{"content": "too late", "score": 0.8, "importance": 0.5}]
+
+    saved = list(sys.path)
+    with mock.patch.dict(sys.modules, _beam_with_recall(slow)):
+        try:
+            started = time.monotonic()
+            out = h._beam_fallback("q")
+            elapsed = time.monotonic() - started
+        finally:
+            release.set()
+            sys.path[:] = saved
+    assert out == []
+    assert elapsed < 2.0
+    assert h._fallback_abandoned is True
+
+
+def test_fast_beam_fallback_returns_its_row_within_the_same_deadline():
+    h = load_hook({"HOOK_FALLBACK_TIMEOUT": "0.2"})
+    saved = list(sys.path)
+    with mock.patch.dict(sys.modules, _beam_with_recall(
+            lambda: [{"content": "in time", "score": 0.8, "importance": 0.5}])):
+        try:
+            out = h._beam_fallback("q")
+        finally:
+            sys.path[:] = saved
+    assert out == [{"collection": "mnemosyne_beam", "score": 0.8, "importance": 0.5,
+                    "fused": pytest.approx(0.4), "content": "in time"}]
+    assert h._fallback_abandoned is False
+
+
+_BEAM_PACKAGE = """
+import threading, time
+
+class BeamMemory:
+    def __init__(self, session_id=None):
+        pass
+
+    def recall(self, query, **kw):
+        DELAY = {delay}
+        if DELAY:
+            # daemon=False: a thread started from a daemon thread would inherit it
+            threading.Thread(target=time.sleep, args=(DELAY,), daemon=False).start()
+            time.sleep(DELAY)
+        return [{{"content": "beam row", "score": 0.8, "importance": 0.5}}]
+"""
+
+
+def _run_script_with_beam(tmp_path, delay):
+    """The hook as the host runs it, with no embedding backend and a BeamMemory on disk."""
+    home = tmp_path / "home"
+    core = home / ".hermes" / "mnemosyne" / "mnemosyne" / "core"
+    core.mkdir(parents=True)
+    (core.parent / "__init__.py").write_text("")
+    (core / "__init__.py").write_text("")
+    (core / "beam.py").write_text(_BEAM_PACKAGE.format(delay=delay))
+    env = {k: os.environ[k] for k in ("PATH", "SYSTEMROOT") if k in os.environ}
+    env.update({"HOME": str(home), "USERPROFILE": str(home), "TEMP": str(tmp_path),
+                "TMP": str(tmp_path), "TMPDIR": str(tmp_path),
+                "LOCI_CONFIG": str(tmp_path / "absent.toml"),
+                "OLLAMA_BASE_URL": "", "HOOK_FALLBACK_TIMEOUT": "0.3"})
+    started = time.monotonic()
+    done = subprocess.run(
+        [sys.executable, str(HOOK_PATH)],
+        input=json.dumps({"hook_event_name": "UserPromptSubmit", "prompt": "fix the bug"}),
+        env=env, capture_output=True, text=True, timeout=60)
+    assert done.returncode == 0, done.stderr
+    return context_of(done.stdout), time.monotonic() - started
+
+
+def test_script_exits_at_once_when_it_abandons_the_fallback(tmp_path):
+    context, elapsed = _run_script_with_beam(tmp_path, delay=30)
+    assert context.startswith("[WARNING: memory grounding UNAVAILABLE this turn")
+    assert elapsed < 15.0     # without os._exit the 30 s thread is waited for
+
+
+def test_script_prints_the_fallback_row_when_it_is_in_time(tmp_path):
+    context, _ = _run_script_with_beam(tmp_path, delay=0)
+    assert "[mnemosyne-beam|0.80|retraction status unknown] beam row" in context.splitlines()
+
+
+# ---------------------------------------------------------------------------
+# automated prompts
+# ---------------------------------------------------------------------------
+
+AUTOMATED = [
+    '<cross-session-message from="a">status</cross-session-message>',
+    "<agent-message from=\"b\">done</agent-message>",
+    "<task-notification>finished</task-notification>",
+    "<system-reminder>note</system-reminder>",
+    "[SYSTEM NOTIFICATION - NOT USER INPUT] tick",
+    "Another Claude session sent a message: hello",
+]
+
+
+def _search_urls(hook, prompt, env=None):
+    hook._embed = lambda t: [0.1]
+    hook._load_rules_summary = lambda: ""
+    calls = fake_urlopen(hook, _hit_response([]))
+    try:
+        code, out = run_main(hook, {"hook_event_name": "UserPromptSubmit", "prompt": prompt},
+                             env=env)
+    finally:
+        calls.stop()
+    return code, out, sorted(c["url"].split("/")[-3] for c in calls)
+
+
+ALL_THREE = ["loci_memory", "loci_sessions", "mnemosyne"]
+
+
+@pytest.mark.parametrize("prompt", AUTOMATED)
+def test_automated_prompt_prints_nothing_and_searches_nothing(hook, prompt):
+    assert _search_urls(hook, prompt) == (0, "", [])
+
+
+@pytest.mark.parametrize("prompt", AUTOMATED)
+def test_automated_prompt_is_grounded_on_request(hook, prompt):
+    code, out, searched = _search_urls(hook, prompt, env={"HOOK_GROUND_AUTOMATED": "1"})
+    assert (code, searched) == (None, ALL_THREE)
+    assert context_of(out) == hook.GROUNDING_DIRECTIVE
+
+
+@pytest.mark.parametrize("prompt", ["fix the bug", "why did <task-notification> fire?"])
+def test_a_typed_prompt_is_grounded(hook, prompt):
+    code, out, searched = _search_urls(hook, prompt)
+    assert (code, searched) == (None, ALL_THREE)
+    assert context_of(out) == hook.GROUNDING_DIRECTIVE
+
+
+# ---------------------------------------------------------------------------
+# recently injected hits
+# ---------------------------------------------------------------------------
+
+def _memory_point(pid, text, payload=None, score=0.9):
+    return {"id": pid, "score": score,
+            "payload": {"text": text, "numeric_confidence": 0.9, **(payload or {})}}
+
+
+def _turn(hook, points, session="s-1", prompt="loader question", **env_points):
+    """One main-session turn against a fake Qdrant; returns (context, urlopen calls).
+
+    ``points`` answer loci_memory; keyword arguments answer other collections.
+    """
+    hook._embed = lambda t: [0.1]
+    hook._load_rules_summary = lambda: ""
+
+    def respond(req):
+        parts = req.full_url.split("/")
+        if parts[-1] != "search":
+            return Resp({"result": True})
+        col = parts[-3]
+        return _hit_response(points if col == "loci_memory" else env_points.get(col, []))
+
+    calls = fake_urlopen(hook, respond)
+    try:
+        payload = {"hook_event_name": "UserPromptSubmit", "prompt": prompt}
+        if session:
+            payload["session_id"] = session
+        _, out = run_main(hook, payload)
+    finally:
+        calls.stop()
+    return context_of(out), calls
+
+
+def _lines(context):
+    return [ln for ln in context.splitlines() if ln.startswith("[")
+            and not ln.startswith("[GROUNDING") and not ln.startswith("[WARNING")]
+
+
+ROW = _memory_point("p-1", "the loader reads two files")
+ROW_LINE = "[loci-memory|0.90] the loader reads two files"
+
+
+def test_same_hit_is_injected_once_per_session(hook):
+    assert _lines(_turn(hook, [ROW])[0]) == [ROW_LINE]
+    second, _ = _turn(hook, [ROW])
+    assert second == hook.GROUNDING_DIRECTIVE
+    assert _lines(_turn(hook, [ROW], session="s-2")[0]) == [ROW_LINE]
+
+
+def test_recent_hit_returns_after_the_ttl(hook, own_temp_dir):
+    t0 = 1_800_000_000.0
+    seen = []
+    for offset in (0, 1799, 1801):
+        with mock.patch.object(hook.time, "time", lambda: t0 + offset):
+            seen.append(_lines(_turn(hook, [ROW])[0]))
+    assert seen == [[ROW_LINE], [], [ROW_LINE]]
+    assert [p.name for p in own_temp_dir.iterdir()] == ["claude_hook_recent.json"]
+
+
+@pytest.mark.parametrize("ttl,second", [("0", [ROW_LINE]), ("60", [])])
+def test_recent_ttl_is_configurable(ttl, second):
+    h = load_hook({"HOOK_RECENT_TTL_S": ttl})
+    _turn(h, [ROW])
+    assert _lines(_turn(h, [ROW])[0]) == second
+
+
+def test_without_a_session_id_nothing_is_held_back(hook, own_temp_dir):
+    assert _lines(_turn(hook, [ROW], session="")[0]) == [ROW_LINE]
+    assert _lines(_turn(hook, [ROW], session="")[0]) == [ROW_LINE]
+    assert list(own_temp_dir.iterdir()) == []
+
+
+@pytest.mark.parametrize("junk", ["not json", "[1, 2]", '{"k": "not a time"}'])
+def test_damaged_recent_cache_is_replaced(hook, own_temp_dir, junk):
+    cache = own_temp_dir / "claude_hook_recent.json"
+    cache.write_text(junk)
+    assert _lines(_turn(hook, [ROW])[0]) == [ROW_LINE]
+    assert len(json.loads(cache.read_text())) == 1
+    assert _lines(_turn(hook, [ROW])[0]) == []
+
+
+def test_failed_cache_write_keeps_the_old_file_and_no_temp_file(hook, own_temp_dir):
+    cache = own_temp_dir / "claude_hook_recent.json"
+    cache.write_text("{}")
+    with mock.patch.object(hook.os, "replace", side_effect=PermissionError("held open")):
+        assert _lines(_turn(hook, [ROW])[0]) == [ROW_LINE]
+    assert cache.read_text() == "{}"
+    assert [p.name for p in own_temp_dir.iterdir()] == ["claude_hook_recent.json"]
+
+
+def test_a_recent_hit_gets_no_deposit(hook):
+    hook.PHERO_DEPOSIT = 1.0
+    assert len(_deposits(_turn(hook, [ROW])[1])) == 1
+    assert _deposits(_turn(hook, [ROW])[1]) == []
+
+
+# ---------------------------------------------------------------------------
+# layer 1: the Qdrant filter
+# ---------------------------------------------------------------------------
+
+RETRACTED = {"key": "retracted", "match": {"value": True}}
+SUPERSEDED = {"key": "resolution", "match": {"value": "superseded"}}
+
+
+def _source(*names):
+    return {"key": "source", "match": {"any": list(names)}}
+
+
+def _filters(calls):
+    return {c["url"].split("/")[-3]: c["body"].get("filter")
+            for c in calls if c["url"].endswith("/search")}
+
+
+@pytest.mark.parametrize("env,memory,mnemosyne", [
+    ({}, [RETRACTED, SUPERSEDED, _source("reflection_loop_tick", "litellm")],
+     [_source("loci-mcp")]),
+    ({"HOOK_EXCLUDE_SOURCES": "a, b ,", "HOOK_EXCLUDE_SOURCES_MNEMOSYNE": "c"},
+     [RETRACTED, SUPERSEDED, _source("a", "b")], [_source("c")]),
+    ({"HOOK_EXCLUDE_SOURCES": "", "HOOK_EXCLUDE_SOURCES_MNEMOSYNE": ""},
+     [RETRACTED, SUPERSEDED], None),
+])
+def test_filter_body_per_collection(env, memory, mnemosyne):
+    _, calls = _turn(load_hook(env), [])
+    assert _filters(calls) == {
+        "loci_memory": {"must_not": memory},
+        "mnemosyne": None if mnemosyne is None else {"must_not": mnemosyne},
+        "loci_sessions": None,
+    }
+
+
+def test_filter_off_sends_no_filter_at_all():
+    _, calls = _turn(load_hook({"HOOK_REVOCATION_FILTER": "0"}), [])
+    assert _filters(calls) == {"loci_memory": None, "mnemosyne": None, "loci_sessions": None}
+
+
+def test_subagent_search_sends_the_same_filter(hook):
+    hook._embed = lambda t: [0.1]
+    hook._load_rules_summary = lambda: ""
+    calls = fake_urlopen(hook, _hit_response([]))
+    try:
+        run_main(hook, {"hook_event_name": "SubagentStart", "prompt": "loader question",
+                        "session_id": "subagent-1"})
+    finally:
+        calls.stop()
+    assert _filters(calls) == {"loci_memory": {"must_not": [
+        RETRACTED, SUPERSEDED, _source("reflection_loop_tick", "litellm")]}}
+
+
+def _rejecting(reject):
+    def respond(req):
+        col = req.full_url.split("/")[-3]
+        if col in reject:
+            return urllib.error.HTTPError(req.full_url, 400, "bad filter", {}, None)
+        return _hit_response([])
+    return respond
+
+
+@pytest.mark.parametrize("reject,failed", [(set(ALL_THREE), 3), ({"loci_memory"}, 1)])
+def test_rejected_filter_is_reported_and_never_retried(hook, reject, failed):
+    hook._embed = lambda t: [0.1]
+    hook._load_rules_summary = lambda: ""
+    hook._beam_fallback = lambda q: []
+    calls = fake_urlopen(hook, _rejecting(reject))
+    try:
+        _, out = run_main(hook, {"hook_event_name": "UserPromptSubmit", "prompt": "q"})
+    finally:
+        calls.stop()
+    assert sorted(c["url"].split("/")[-3] for c in calls) == ALL_THREE
+    assert context_of(out).startswith(
+        f"[WARNING: memory grounding INCOMPLETE this turn \u2014 {failed} of 3 ")
+
+
+def test_search_filtered_returns_hits_and_the_failure_count(hook):
+    def respond(req):
+        col = req.full_url.split("/")[-3]
+        if col == "mnemosyne":
+            return OSError("down")
+        return _hit_response([ROW] if col == "loci_memory" else [])
+
+    calls = fake_urlopen(hook, respond)
+    try:
+        hits, failed = hook.search_filtered([0.1])
+    finally:
+        calls.stop()
+    assert [(h["collection"], h["point_id"]) for h in hits] == [("loci_memory", "p-1")]
+    assert failed == 1
+
+
+# ---------------------------------------------------------------------------
+# layer 2: the canonical list
+# ---------------------------------------------------------------------------
+
+def test_golden_text_hash(hook):
+    """Pinned also in mcp/tests/test_revocation_list.py: the builder must agree."""
+    assert hook.revocation.norm("A  Retracted   Claim ") == "a retracted claim"
+    assert hook.revocation.text_hash("A  Retracted   Claim ") == "7236fa33ed5be47b"
+
+
+def test_text_hash_covers_the_first_200_characters(hook):
+    h = hook.revocation.text_hash
+    assert h("x" * 200 + "tail") == h("x" * 200)
+    assert h("x" * 199 + "y") != h("x" * 200)
+
+
+@pytest.mark.parametrize("payload", [{}, {"id": "f-9"}])
+def test_listed_point_id_or_payload_id_is_dropped(tmp_path, payload):
+    listed = payload.get("id", "p-1")
+    points = [_memory_point("p-1", "revoked words", payload),
+              _memory_point("p-2", "live words", score=0.8)]
+    h = load_hook({"LOCI_MEMORY_DIR": str(write_list(tmp_path, ids={listed: "s"}))})
+    assert _lines(_turn(h, points)[0]) == ["[loci-memory|0.80] live words"]
+
+
+def test_unlisted_id_is_kept(tmp_path):
+    h = load_hook({"LOCI_MEMORY_DIR": str(write_list(tmp_path, ids={"other": "r"}))})
+    assert _lines(_turn(h, [ROW])[0]) == [ROW_LINE]
+
+
+def test_listed_text_is_dropped_from_an_idless_hit_only(tmp_path):
+    words = "the loader reads two files"
+    copy = [{"id": "mn-uuid", "score": 0.95, "payload": {"content": words, "importance": 0.9}}]
+    h = load_hook({"LOCI_MEMORY_DIR": str(write_list(tmp_path, texts=[words]))})
+    context, _ = _turn(h, [ROW], mnemosyne=copy)
+    assert _lines(context) == [ROW_LINE]
+
+
+def test_unlisted_idless_text_is_kept(tmp_path):
+    copy = [{"id": "mn-uuid", "score": 0.95,
+             "payload": {"content": "another memory", "importance": 0.9}}]
+    h = load_hook({"LOCI_MEMORY_DIR": str(write_list(tmp_path, texts=["something else"]))})
+    context, _ = _turn(h, [], mnemosyne=copy)
+    assert _lines(context) == ["[mnemosyne|0.95] another memory"]
+
+
+@pytest.mark.parametrize("collection", ["mnemosyne", "mnemosyne_sa", "mnemosyne_beam"])
+def test_drop_revoked_matches_text_for_every_idless_source(hook, collection):
+    listed = {"ids": {}, "text_hashes": {hook.revocation.text_hash("old claim")}}, "ok"
+    hits = [{"collection": collection, "content": "  Old   CLAIM"},
+            {"collection": collection, "content": "new claim"}]
+    kept, status = hook.drop_revoked(hits, listed)
+    assert ([h["content"] for h in kept], status) == (["new claim"], "ok")
+
+
+@pytest.mark.parametrize("age_h,expected", [
+    (None, "[mnemosyne|0.95|retraction status unknown] a memory"),
+    (49, "[mnemosyne|0.95|retraction status unknown] a memory"),
+    (1, "[mnemosyne|0.95] a memory"),
+])
+def test_idless_line_says_when_the_list_cannot_vouch_for_it(tmp_path, age_h, expected):
+    memory = (tmp_path / "none" / "memory-sessions" if age_h is None
+              else write_list(tmp_path, age_h=age_h))
+    copy = [{"id": "mn-uuid", "score": 0.95,
+             "payload": {"content": "a memory", "importance": 0.9}}]
+    context, _ = _turn(load_hook({"LOCI_MEMORY_DIR": str(memory)}), [ROW], mnemosyne=copy)
+    # A hit with an id is never marked: layer 1 covers it.
+    assert sorted(_lines(context)) == sorted([expected, ROW_LINE])
+
+
+def test_a_stale_list_still_revokes(tmp_path):
+    memory = write_list(tmp_path, ids={"p-1": "r"}, age_h=200)
+    context, _ = _turn(load_hook({"LOCI_MEMORY_DIR": str(memory)}), [ROW])
+    assert _lines(context) == []
+
+
+def test_filter_off_ignores_the_list(tmp_path):
+    memory = write_list(tmp_path, ids={"p-1": "r"})
+    h = load_hook({"LOCI_MEMORY_DIR": str(memory), "HOOK_REVOCATION_FILTER": "0"})
+    assert _lines(_turn(h, [ROW])[0]) == [ROW_LINE]
+    assert h.drop_revoked([{"collection": "mnemosyne", "content": "x"}]) == (
+        [{"collection": "mnemosyne", "content": "x"}], "off")
+
+
+def test_list_is_found_beside_the_memory_dir_not_under_home(tmp_path):
+    h = load_hook({"LOCI_MEMORY_DIR": str(tmp_path / "data" / "memory-sessions"),
+                   "HOME": str(tmp_path / "home")})
+    assert h.REVOCATION_LIST_PATH == tmp_path / "data" / "instrumentation" / "revoked.json"
+
+
+@pytest.mark.parametrize("text", [
+    "not json", "[]", "{}", '{"schema": 2, "ids": {}, "text_hashes": []}',
+    '{"schema": 1, "ids": [], "text_hashes": []}', '{"schema": 1, "ids": {}}',
+])
+def test_unrecognised_list_is_missing(hook, tmp_path, text):
+    path = tmp_path / "revoked.json"
+    path.write_text(text)
+    assert hook.revocation.load_list(path) == ({"ids": {}, "text_hashes": set()}, "missing")
+
+
+@pytest.mark.parametrize("built,status", [
+    ("2026-01-03T00:00:00+00:00", "ok"), ("2026-01-03T00:00:00", "ok"),
+    ("2026-01-01T00:00:00+00:00", "ok"), ("2025-12-31T23:59:59+00:00", "stale"),
+    ("yesterday", "stale"),
+])
+def test_list_age_limit_is_48_hours(hook, tmp_path, built, status):
+    path = tmp_path / "revoked.json"
+    path.write_text(json.dumps({"schema": 1, "built_ts": built, "ids": {"a": "r"},
+                                "text_hashes": ["h"]}))
+    now = datetime(2026, 1, 3, tzinfo=timezone.utc).timestamp()
+    assert hook.revocation.load_list(path, now=now) == (
+        {"ids": {"a": "r"}, "text_hashes": {"h"}}, status)
+
+
+def test_subagent_drops_a_listed_hit(tmp_path):
+    memory = write_list(tmp_path, ids={"p-1": "r"})
+    h = load_hook({"LOCI_MEMORY_DIR": str(memory)})
+    h._embed = lambda t: [0.1]
+    h._load_rules_summary = lambda: ""
+    calls = fake_urlopen(h, _hit_response(
+        [ROW, _memory_point("p-2", "live words", score=0.8)]))
+    try:
+        _, out = run_main(h, {"hook_event_name": "SubagentStart", "prompt": "q",
+                              "session_id": "subagent-1"})
+    finally:
+        calls.stop()
+    assert _lines(context_of(out)) == ["[loci-memory|0.80] live words"]
+
+
+# ---------------------------------------------------------------------------
+# inject mode
+# ---------------------------------------------------------------------------
+
+@pytest.mark.parametrize("session", ["s-1", "subagent-1"])
+def test_inject_mode_off_emits_no_memory_lines_and_searches_nothing(session):
+    h = load_hook({"HOOK_INJECT_MODE": "off"})
+    context, calls = _turn(h, [ROW], session=session)
+    assert context == h.GROUNDING_DIRECTIVE
+    assert calls == []
+
+
+def test_inject_mode_advisory_emits_the_line():
+    context, _ = _turn(load_hook({"HOOK_INJECT_MODE": "advisory"}), [ROW])
+    assert _lines(context) == [ROW_LINE]
+
+
+# ---------------------------------------------------------------------------
+# pheromone is opt-in
+# ---------------------------------------------------------------------------
+
+def _deposits(calls):
+    return [c["body"]["points"] for c in calls if c["url"].endswith("/points/payload")]
+
+
+TWO_ROWS = [ROW, _memory_point("p-2", "a different subject entirely", score=0.8)]
+
+
+def test_default_run_writes_no_payload(hook):
+    context, calls = _turn(hook, TWO_ROWS)
+    assert len(_lines(context)) == 2
+    assert _deposits(calls) == []
+
+
+def test_opted_in_deposit_writes_once_per_selected_hit():
+    h = load_hook({"HOOK_PHERO_DEPOSIT": "1.0"})
+    _, calls = _turn(h, TWO_ROWS)
+    assert sorted(_deposits(calls)) == [["p-1"], ["p-2"]]
+
+
+def test_default_score_ignores_stored_pheromone(hook):
+    now = 1_000_000.0
+    plain = {"score": 0.0, "importance": 0.0, "fused": 0.0, "payload": {}}
+    hot = {"score": 0.0, "importance": 0.0, "fused": 0.0, "payload": {"pheromone": 3.0}}
+    assert hook._multi_signal_score(hot, now) == hook._multi_signal_score(plain, now)
+
+
+# ---------------------------------------------------------------------------
+# deployment
+# ---------------------------------------------------------------------------
+
+@pytest.mark.skipif(shutil.which("bash") is None, reason="install.sh is a bash script")
+def test_install_sh_deploys_a_hook_that_still_imports(box, tmp_path):
+    dest = tmp_path / "installed"
+    install = HOOK_PATH.with_name("install.sh")
+    done = subprocess.run(
+        [shutil.which("bash"), str(install)], capture_output=True, text=True, timeout=60,
+        env={"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "HOME": str(tmp_path),
+             "CLAUDE_HOOKS_DIR": str(dest),
+             "CLAUDE_SETTINGS": str(tmp_path / "settings.json")})
+    assert done.returncode == 0, done.stderr
+    assert box.resolve(hook_path=dest / HOOK_PATH.name) == UNRESOLVED
