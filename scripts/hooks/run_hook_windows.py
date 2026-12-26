@@ -199,7 +199,11 @@ def log_unreachable(env: dict, subagent: bool) -> None:
             finally:
                 os.close(fd)
     except Exception as error:
-        print(f"run_hook: injection log row not written ({type(error).__name__})", file=sys.stderr)
+        try:    # stderr may be on the same full disk
+            print(f"run_hook: injection log row not written ({type(error).__name__})",
+                  file=sys.stderr)
+        except Exception:
+            pass
 
 
 def warn_unavailable(subagent: bool, reason: str, note: str) -> int:

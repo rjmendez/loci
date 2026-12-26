@@ -3415,6 +3415,23 @@ def test_a_failed_append_is_reported_and_releases_the_lock(
     assert not lock.exists()
 
 
+@pytest.mark.parametrize("which", ["hook", "wrapper"])
+def test_a_report_that_cannot_be_printed_raises_nothing(tmp_path, monkeypatch, which):
+    _, write = _writer(which, monkeypatch)
+    log, _ = _log_and_lock(tmp_path)
+    log.mkdir()
+    tried = []
+
+    class FullDisk:
+        def write(self, text):
+            tried.append(text)
+            raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr(sys, "stderr", FullDisk())
+    assert write(log) is None
+    assert len(tried) == 1
+
+
 _STORM = """
 import importlib.util, sys, time
 from pathlib import Path

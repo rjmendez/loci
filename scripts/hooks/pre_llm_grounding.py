@@ -703,8 +703,11 @@ def _append_log_row(path: Path, row: dict) -> None:
             finally:
                 os.close(fd)
     except Exception as error:
-        print(f"pre_llm_grounding: injection log row not written ({type(error).__name__})",
-              file=sys.stderr)
+        try:    # stderr may be on the same full disk
+            print(f"pre_llm_grounding: injection log row not written ({type(error).__name__})",
+                  file=sys.stderr)
+        except Exception:
+            pass
 
 
 def _log_number(value) -> Optional[float]:
