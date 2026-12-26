@@ -73,6 +73,7 @@ With optional Mnemosyne:
 | `LOCI_TRANSPORT_BROWNOUT_SECONDS` | `20` | Brownout hold window before transport retries are allowed again |
 | `LOCI_MEMORY_DIR` | `~/.hermes/memory-sessions` | Local JSONL storage root |
 | `LOCI_MNEMO_BANK` | `default` | Mnemosyne bank name (optional) |
+| `LOCI_MNEMO_HYDRATE` | `1` | `0` stops reading finding ids back from Mnemosyne; its recall rows then read as unknown provenance. A non-default bank behaves the same way |
 | `LOCI_REFLECTION_INVESTIGATION` | `copilot-self-reflection-loop` | Default investigation for reflection loop |
 
 ## Claude Code / MCP wiring
