@@ -115,7 +115,7 @@ measure = "llm_failed"
 kind = "all"
 action = "fixed_forward"
 ref = "ARTEX image tag main-rsi-20261225 (sha256:d37844412b56)"
-why = "not reverted: replaced by a newer build on 2026-12-25; the rate also fell on this image after 2026-12-24, so the cause is not isolated to the build"
+why = "not reverted: replaced by a newer build on 2026-12-25; the rate also fell on this image later on 2026-12-24, so the build's part in it is uncertain"
 at = 2026-12-26T10:10:00Z
 
 # What a build is expected to move, written down before its look is filled. `expect` is lower or higher (every
