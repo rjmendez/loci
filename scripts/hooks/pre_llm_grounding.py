@@ -38,6 +38,10 @@ scripts/build_revocation_list.py.
 Injection log: each Claude Code turn appends a turn_start and a turn_end row to
 <LOCI_MEMORY_DIR>/../instrumentation/memory_use_hook.jsonl -- ids, text hashes,
 scores and counts, never prompt or memory text. HOOK_USE_LOG=0 turns it off.
+
+Tags: HOOK_BLOCK_TAGS=1 (off by default) adds ``f:<first 8 of the finding id>`` to each
+line that has a finding id and asks the model to name the tag of an item it relied on;
+session_end_sync.py logs those mentions.
 """
 from __future__ import annotations
 
@@ -227,6 +231,10 @@ USE_LOG_PATH = (Path(_MEMORY_DIR).parent / "instrumentation" / "memory_use_hook.
 USE_LOG_MAX_BYTES = 8 * 1024 * 1024
 USE_LOG_KEEP = 4                # rotated files kept beside the live one
 USE_LOG_MAX_CANDIDATES = 16
+
+# Finding tags in the block; off unless exactly 1. Rows then carry block_format 2.
+BLOCK_TAGS = os.environ.get("HOOK_BLOCK_TAGS", "0").strip() == "1"
+_TAG_FOOTER = " If a recalled item changes your answer, name its tag."
 
 # Must sum to 1.0.
 RANKER_W_RELEVANCE = _env_num("HOOK_RANKER_W_RELEVANCE", 0.50)
@@ -625,16 +633,22 @@ def _log_number(value) -> Optional[float]:
     return round(number, 4) if math.isfinite(number) else None
 
 
+def _finding_id(hit: dict) -> str:
+    """The finding a hit came from, or "". A loci_memory point id is the finding id;
+    other collections have their own ids."""
+    if str(hit.get("collection") or "") == "loci_memory":
+        return str(hit.get("point_id") or "")
+    return str((hit.get("payload") or {}).get("finding_id") or "")
+
+
 def _log_candidate(hit: dict, rank: Optional[int], now_ts: float) -> dict:
     """One candidate as ids, a text hash and numbers. ``rank`` is its line in the
     block, None when it was not injected. ``ph`` is the pheromone share of ``ms``."""
     payload = hit.get("payload") or {}
     collection = str(hit.get("collection") or "")
-    # A loci_memory point id is the finding id; other collections have their own ids.
-    finding_id = hit.get("point_id") if collection == "loci_memory" else payload.get("finding_id")
     return {
         "c": collection,
-        "id": str(finding_id or ""),
+        "id": _finding_id(hit),
         "inv": str(payload.get("investigation_id") or ""),
         "src": str(payload.get("source") or ""),
         "tier": str(payload.get("evidence_provenance_tier") or ""),
@@ -710,7 +724,7 @@ class _TurnLog:
                 "hook_sha": hook_sha,
                 "arm": "A",
                 "ranker": "v3",
-                "block_format": 1,
+                "block_format": 2 if BLOCK_TAGS else 1,
                 "outcome": outcome,
                 "reason": reason,
                 "revocation": {"list": self.list_status, "dropped": self.dropped},
@@ -928,7 +942,9 @@ def _format_results(hits: list[dict], query: str, used_fallback: bool,
         col = h["collection"].replace("_", "-")
         score = h["score"]
         unknown = "|retraction status unknown" if h.get("retraction_unknown") else ""
-        lines.append(f"[{col}|{score:.2f}{unknown}] {content}")
+        finding_id = _finding_id(h) if BLOCK_TAGS else ""
+        tag = f"|f:{finding_id[:8]}" if finding_id else ""
+        lines.append(f"[{col}|{score:.2f}{unknown}{tag}] {content}")
         if rendered is not None:
             rendered.append(h)
         if len(lines) >= RECALL_TOP_K:
@@ -951,7 +967,7 @@ def _format_results(hits: list[dict], query: str, used_fallback: bool,
     footer = (
         "Use mcp_mnemosyne_mnemosyne_recall for full content if relevant. "
         "Disclose recalled context to the user if it changes your answer."
-    )
+    ) + (_TAG_FOOTER if BLOCK_TAGS else "")
     return f"{header}\n{body}\n{footer}"
 
 

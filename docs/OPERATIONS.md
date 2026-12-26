@@ -538,6 +538,9 @@ run and labelled with the run's ISO week. Read the last row of each week.
   injection of that id. Contradiction refs are counted as `contradicted_items`, never as
   use. Citations from automated investigations, revoked ids and subagent injections (no
   use can be observed there) are left out.
+- **`referenced_items`** (only with `HOOK_BLOCK_TAGS=1`) counts injected items whose
+  tag the assistant named. It is reported on its own and is never part of `use_rate`;
+  `null` while no turn in the window showed a tag.
 - **`use_rate` is a lower bound.** A finding can only be cited from its own investigation,
   so an injected item from another investigation can hardly be cited. Read every rate with
   the counts beside it (`used_items` / `use_eligible_items`, and `eligible` / `used` per
@@ -1219,6 +1222,18 @@ supplies `QDRANT_URL` and the embedding endpoint and exists in no commit. Those
 lines do not affect the exit status; only file drift does. Grading only the
 shipped files meant `--check` said "hooks in sync" without looking at the file the
 `Stop` hook actually runs.
+
+### Finding tags (off by default)
+
+`HOOK_BLOCK_TAGS=1` turns block lines into `[loci-memory|0.82|f:<first 8 of id>] text`,
+adds a footer sentence asking for the tag of an item that changed the answer, and logs
+`block_format: 2`. `session_end_sync.py` then scans the assistant text and tool inputs
+added since its last run (offsets in `instrumentation/stop_offsets/`) and appends a
+`referenced` row to `memory_use_hook.jsonl`. Both hooks need the variable and
+`LOCI_MEMORY_DIR`, so check the environment of the `Stop` command as well as the prompt
+hook's. The footer can change behaviour by itself, so collect a baseline at format 1
+first, and label a sample of `referenced` rows by hand before reading them as use.
+Undo: `HOOK_BLOCK_TAGS=0`.
 
 Two payload shapes to get right when writing a new hook; both were wrong until
 #228, and all three hooks ran, exited 0, and did nothing:

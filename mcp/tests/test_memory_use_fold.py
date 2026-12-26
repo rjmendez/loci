@@ -1134,3 +1134,63 @@ def test_the_cli_runs_from_a_fresh_interpreter(store):
     row = store.rows()[-1]
     assert row["errors"]["search_probe"] == "LociError"
     assert row["pool"] == {"decisions": 0, "outcomes": 0, "arms": {}}
+
+
+# ── referenced items (finding tags) ───────────────────────────────────────────
+
+def referenced(ago: float, event_id: str, fid: str) -> dict:
+    return {"event": "referenced", "session": "s" * 16, "id": fid, "event_id": event_id,
+            "where": "assistant_text", "ts": iso(ago)}
+
+
+def tagged_turn(event_id: str, ago: float, items=()) -> list[dict]:
+    rows = turn(event_id, ago, items)
+    rows[-1]["block_format"] = 2
+    return rows
+
+
+def test_referenced_items_are_counted_apart_from_use(store):
+    store.findings("f1", "f2", "f3")
+    store.hook(tagged_turn("e1", 2 * DAY, [item("f1"), item("f2"), item("f3")]))
+    store.use(cited(DAY, ["f1"]))
+    _, before = run(store)
+    assert (before["referenced_items"], before["used_items"], before["use_rate"]) == (
+        0, 1, round(1 / 3, 6))
+
+    store.hook(referenced(DAY, "e1", "f2"), referenced(DAY, "e1", "f2"),
+               referenced(DAY, "e1", "f3"),
+               referenced(DAY, "e1", "not-injected"), referenced(DAY, "no-such-turn", "f1"))
+    _, after = run(store)
+    assert after["referenced_items"] == 2
+    assert (after["used_items"], after["use_eligible_items"], after["use_rate"]) == (
+        1, 3, round(1 / 3, 6))
+    assert after["use_rate_by_tier"] == before["use_rate_by_tier"]
+
+
+def test_referenced_items_is_null_while_no_turn_showed_a_tag(store):
+    store.findings("f1")
+    store.hook(turn("e1", DAY, [item("f1")]), referenced(HOUR, "e1", "f1"))
+    _, row = run(store)
+    assert row["referenced_items"] is None
+
+
+def test_a_referenced_revoked_item_is_not_counted(store):
+    store.findings("f1", "f2")
+    store.hook(tagged_turn("e1", 2 * DAY, [item("f1"), item("f2")]),
+               referenced(DAY, "e1", "f1"), referenced(DAY, "e1", "f2"))
+    store.retract("f1", HOUR)
+    _, row = run(store)
+    assert row["referenced_items"] == 1
+
+
+def test_references_survive_log_rotation_and_old_state_files_load(store):
+    store.findings("f1")
+    store.hook(tagged_turn("e1", DAY, [item("f1")]), referenced(HOUR, "e1", "f1"))
+    state = store.instr / "memory_use_state.json"
+    state.write_text(json.dumps({"schema": 1, "turns": {}, "unreachable": {}, "uses": []}))
+    _, first = run(store)
+    store.log.unlink()
+    store.recent_turn()
+    _, second = run(store)
+    assert (first["referenced_items"], second["referenced_items"]) == (1, 1)
+    assert not list(store.instr.glob("memory_use_state.json.corrupt-*"))

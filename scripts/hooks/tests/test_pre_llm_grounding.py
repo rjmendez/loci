@@ -3011,3 +3011,66 @@ def test_log_rotates_past_8_mib_and_keeps_4(tmp_path):
     assert {p.name: p.read_bytes() for p in path.parent.iterdir()} == {
         name: b'{"n":7}\n', f"{name}.1": b'{"n":6}\n', f"{name}.2": b'{"n":5}\n',
         f"{name}.3": b'{"n":4}\n', f"{name}.4": b'{"n":3}\n'}
+
+
+# ---------------------------------------------------------------------------
+# finding tags (HOOK_BLOCK_TAGS)
+# ---------------------------------------------------------------------------
+
+FINDING = "5c9cdbd5-1111-4222-8333-444455556666"
+OTHER_FINDING = "a1b2c3d4-9999-4888-8777-666655554444"
+FOOTER = ("Use mcp_mnemosyne_mnemosyne_recall for full content if relevant. "
+          "Disclose recalled context to the user if it changes your answer.")
+TAGGED_FOOTER = FOOTER + " If a recalled item changes your answer, name its tag."
+
+
+def _tag_turn(tmp_path, env, mnemosyne=None):
+    """One turn over two findings and one id-less note; returns (memory dir, context)."""
+    memory = write_list(tmp_path)
+    h = load_hook({"LOCI_MEMORY_DIR": str(memory), "HOOK_PHERO_EPSILON": "0", **env})
+    note = [{"id": "mn-1", "score": 0.85,
+             "payload": {"content": VIOLIN, "importance": 0.9}}]
+    context, _ = _turn(h, [_memory_point(FINDING, ALPHA),
+                           _memory_point(OTHER_FINDING, LANTERN, score=0.8)],
+                       prompt=PROMPT, mnemosyne=note if mnemosyne is None else mnemosyne)
+    return memory, context
+
+
+def _block(lines, footer):
+    return "\n".join([f'MEMORY MATCH (3 results from 3 Qdrant collections) for "{PROMPT}":',
+                      *lines, footer])
+
+
+@pytest.mark.parametrize("env", [{}, {"HOOK_BLOCK_TAGS": "0"}, {"HOOK_BLOCK_TAGS": ""},
+                                 {"HOOK_BLOCK_TAGS": "true"}])
+def test_tags_off_leaves_the_block_and_format_as_they_were(tmp_path, env):
+    memory, context = _tag_turn(tmp_path, env)
+    assert context == _block([f"[loci-memory|0.90] {ALPHA}", f"[mnemosyne|0.85] {VIOLIN}",
+                              f"[loci-memory|0.80] {LANTERN}"], FOOTER)
+    assert _rows(memory)[-1]["block_format"] == 1
+
+
+def test_tags_on_marks_each_line_that_has_a_finding_id(tmp_path):
+    memory, context = _tag_turn(tmp_path, {"HOOK_BLOCK_TAGS": "1"})
+    assert context == _block([f"[loci-memory|0.90|f:5c9cdbd5] {ALPHA}",
+                              f"[mnemosyne|0.85] {VIOLIN}",
+                              f"[loci-memory|0.80|f:a1b2c3d4] {LANTERN}"], TAGGED_FOOTER)
+    end = _rows(memory)[-1]
+    assert end["block_format"] == 2
+    assert [c["id"] for c in end["candidates"]] == [FINDING, "", OTHER_FINDING]
+
+
+def test_a_mnemosyne_row_that_names_its_finding_is_tagged(tmp_path):
+    note = [{"id": "mn-1", "score": 0.85, "payload": {
+        "content": VIOLIN, "importance": 0.9, "finding_id": "0badcafe-0000"}}]
+    _, context = _tag_turn(tmp_path, {"HOOK_BLOCK_TAGS": "1"}, mnemosyne=note)
+    assert _lines(context)[1] == f"[mnemosyne|0.85|f:0badcafe] {VIOLIN}"
+
+
+def test_the_tag_follows_the_retraction_unknown_mark(hook):
+    hook.BLOCK_TAGS = True
+    hit = {"collection": "mnemosyne", "score": 0.7, "content": VIOLIN,
+           "payload": {"finding_id": FINDING}, "retraction_unknown": True}
+    block = hook._format_results([hit], "q", False)
+    assert block.splitlines()[1] == (
+        f"[mnemosyne|0.70|retraction status unknown|f:5c9cdbd5] {VIOLIN}")

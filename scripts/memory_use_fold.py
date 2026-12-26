@@ -5,7 +5,8 @@
 
 Reads, beside the server's other logs (``<memory dir>/../instrumentation``):
 
-  memory_use_hook.jsonl[.N]   what the grounding hook injected (schema 1)
+  memory_use_hook.jsonl[.N]   what the grounding hook injected (schema 1), and the
+                              ``referenced`` rows of session_end_sync.py
   memory_use.jsonl[.N]        the server's ``cited`` and ``answer_check`` rows
 
 and the investigation logs under ``<memory dir>``, which alone say what was revoked and when.
@@ -15,6 +16,10 @@ Writes there: ``memory_use_state.json`` (so log rotation loses nothing), one row
 ``memory_use_weekly.jsonl`` (the 7 days up to the run; readers take the last row per ISO
 week) and ``would_suppress.jsonl`` (listed only, nothing acts on it). A breached threshold
 stores one ``gap`` in investigation ``loci-loop-gaps``, counts only.
+
+``referenced_items`` counts the injected items whose tag the assistant named
+(HOOK_BLOCK_TAGS=1). It is never part of ``use_rate``, and is null while no turn in the
+window showed a tag.
 
 ``use_rate`` is a lower bound: a finding can only be cited from its own investigation, so an
 injected item from another investigation can hardly be cited. Read it with its counts.
@@ -279,7 +284,7 @@ class Canon:
 # ── state ─────────────────────────────────────────────────────────────────────
 
 def _empty_state() -> dict:
-    return {"schema": 1, "turns": {}, "unreachable": {}, "uses": []}
+    return {"schema": 1, "turns": {}, "unreachable": {}, "uses": [], "referenced": []}
 
 
 def load_state(path: Path, now: float) -> dict:
@@ -292,6 +297,7 @@ def load_state(path: Path, now: float) -> dict:
         data = None
     if (isinstance(data, dict) and data.get("schema") == 1 and isinstance(data.get("turns"), dict)
             and isinstance(data.get("unreachable"), dict) and isinstance(data.get("uses"), list)):
+        data.setdefault("referenced", [])   # a state file from before tags
         return data
     aside = path.with_name(f"{path.name}.corrupt-{int(now)}")
     os.replace(path, aside)
@@ -317,6 +323,7 @@ def _injected_items(row: dict) -> list[dict]:
 
 def ingest_hook(state: dict, rows: list[dict]) -> None:
     """Merge hook rows into the state. Reading a row twice changes nothing."""
+    referenced = {(str(event_id), str(fid)): ts for ts, event_id, fid in state["referenced"]}
     for row in rows:
         ts = _epoch(row.get("ts"))
         event = row.get("event")
@@ -327,6 +334,10 @@ def ingest_hook(state: dict, rows: list[dict]) -> None:
             state["unreachable"][key] = ts
             continue
         event_id = str(row.get("event_id") or "")
+        if event == "referenced":
+            if event_id and row.get("id"):
+                referenced.setdefault((event_id, str(row["id"])), ts)
+            continue
         if event not in ("turn_start", "turn_end") or not event_id:
             continue
         turn = state["turns"].setdefault(event_id, {})
@@ -339,6 +350,9 @@ def ingest_hook(state: dict, rows: list[dict]) -> None:
         turn.update(end=ts, observer=observer is True, outcome=str(row.get("outcome") or ""),
                     list=str(revocation.get("list") or ""),
                     dropped=revocation.get("dropped") or {}, items=_injected_items(row))
+        if row.get("block_format") == 2:
+            turn["tagged"] = True
+    state["referenced"] = sorted([ts, event_id, fid] for (event_id, fid), ts in referenced.items())
 
 
 def ingest_uses(state: dict, rows: list[dict]) -> None:
@@ -366,6 +380,7 @@ def prune(state: dict, now: float) -> None:
                       if max(t.get("start", 0.0), t.get("end", 0.0)) > cutoff}
     state["unreachable"] = {k: ts for k, ts in state["unreachable"].items() if ts > cutoff}
     state["uses"] = [use for use in state["uses"] if use[0] > cutoff]
+    state["referenced"] = [row for row in state["referenced"] if row[0] > cutoff]
 
 
 # ── metrics ───────────────────────────────────────────────────────────────────
@@ -433,6 +448,7 @@ def metrics(state: dict, canon: Canon, now: float) -> dict:
         "dropped": {"retracted": 0, "superseded": 0, "text_match": 0, "source": {}},
     }
     distinct = set()
+    referenced = {(event_id, fid) for _, event_id, fid in state["referenced"]}
     pending = 0
     for event_id, turn in window:
         lost_after = turn.get("end", now) - turn.get("start", now)
@@ -460,6 +476,8 @@ def metrics(state: dict, canon: Canon, now: float) -> dict:
         if not turn["observer"] or not items:
             continue
         out["injected_events"] += 1
+        if turn.get("tagged") and out["referenced_items"] is None:
+            out["referenced_items"] = 0
         for item in items:
             fid = item["id"]
             out["injected_items"] += 1
@@ -471,6 +489,8 @@ def metrics(state: dict, canon: Canon, now: float) -> dict:
                 continue                    # revoked: neither a use nor a chance of one
             tier = out["use_rate_by_tier"].setdefault(
                 item["tier"] or "untagged", {"eligible": 0, "used": 0, "use_rate": None})
+            if turn.get("tagged"):
+                out["referenced_items"] += (event_id, fid) in referenced
             was_used = (event_id, fid) in used
             out["use_eligible_items"] += 1
             tier["eligible"] += 1
