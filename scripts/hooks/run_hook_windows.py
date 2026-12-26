@@ -17,6 +17,7 @@ No WSL home, or a script that cannot be reached, is not an error: the wrapper
 prints a warning as hook context and exits 0. For pre_llm_grounding.py it also
 adds a hook_unreachable row to that hook's injection log (HOOK_USE_LOG=0 to not).
 """
+import contextlib
 import json
 import os
 import random
@@ -79,9 +80,38 @@ def hook_env(config: dict, wsl_home: str) -> dict:
     return env
 
 
-def _lock_log(lock: Path) -> bool:
-    """A copy of log_lock.py, which says why: the two must exclude each other."""
-    deadline = time.monotonic() + LOG_LOCK_WAIT_S
+# A copy of log_lock.py, which says why: the two must exclude each other.
+
+
+def _os_lock(fd: int) -> None:
+    """Lock the first byte of ``fd``; OSError if another holds it."""
+    if os.name == "nt":
+        import msvcrt
+        msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+    else:
+        import fcntl
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+
+def _lock_os(path: str, deadline: float):
+    """The open, locked file at ``path``, or None if it was not had by ``deadline``."""
+    try:
+        fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o666)
+    except OSError:
+        return None
+    while True:
+        try:
+            _os_lock(fd)
+            return fd
+        except OSError:
+            if time.monotonic() >= deadline:
+                os.close(fd)
+                return None
+            time.sleep(random.uniform(0.001, 0.005))
+
+
+def _lock_log(lock: str, deadline: float) -> bool:
+    """Create ``lock`` exclusively; False if that had not worked by ``deadline``."""
     seen, since = None, 0.0
     while True:
         try:
@@ -104,7 +134,7 @@ def _lock_log(lock: Path) -> bool:
         time.sleep(random.uniform(0.001, 0.005))
 
 
-def _unlock_log(lock: Path) -> None:
+def _unlock_log(lock: str) -> None:
     for _ in range(50):
         try:
             os.unlink(lock)
@@ -113,6 +143,25 @@ def _unlock_log(lock: Path) -> None:
             return
         except OSError:
             time.sleep(0.002)    # Windows: a waiter has it open this instant
+
+
+@contextlib.contextmanager
+def _held(log):
+    """Hold both locks while the body appends to, or rotates, ``log``.
+
+    After LOG_LOCK_WAIT_S without them the body runs anyway: a late row beats a lost one.
+    """
+    deadline = time.monotonic() + LOG_LOCK_WAIT_S
+    fd = _lock_os(f"{log}.lock", deadline)
+    lock = f"{log}.excl"
+    locked = fd is not None and _lock_log(lock, deadline)
+    try:
+        yield
+    finally:
+        if locked:
+            _unlock_log(lock)
+        if fd is not None:
+            os.close(fd)    # releases the OS lock
 
 
 def log_unreachable(env: dict, subagent: bool) -> None:
@@ -131,9 +180,7 @@ def log_unreachable(env: dict, subagent: bool) -> None:
             "host_event": "SubagentStart" if subagent else "UserPromptSubmit",
         }, separators=(",", ":")) + "\n").encode("utf-8")
         path.parent.mkdir(parents=True, exist_ok=True)
-        lock = path.with_name(path.name + ".excl")
-        locked = _lock_log(lock)
-        try:
+        with _held(path):
             try:
                 size = path.stat().st_size
                 if size and size + len(line) > USE_LOG_MAX_BYTES:
@@ -151,9 +198,6 @@ def log_unreachable(env: dict, subagent: bool) -> None:
                 os.write(fd, line)
             finally:
                 os.close(fd)
-        finally:
-            if locked:
-                _unlock_log(lock)
     except Exception as error:
         print(f"run_hook: injection log row not written ({type(error).__name__})", file=sys.stderr)
 

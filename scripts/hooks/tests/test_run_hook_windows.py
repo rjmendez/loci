@@ -241,7 +241,7 @@ def test_the_wrapper_rotates_past_8_mib_and_keeps_4(tmp_path):
     _run(tmp_path, HOOK)
     assert _one_row(log) == _unreachable("UserPromptSubmit")
     assert sorted(p.name for p in log.parent.iterdir()) == [log.name] + [
-        f"{log.name}.{n}" for n in range(1, 5)]
+        f"{log.name}.{n}" for n in range(1, 5)] + [f"{log.name}.lock"]
     assert log.with_name(f"{log.name}.1").stat().st_size == 8388608
     assert [log.with_name(f"{log.name}.{n}").read_text("utf-8") for n in range(2, 5)] == [
         "old 1", "old 2", "old 3"]

@@ -28,6 +28,8 @@ import pathlib
 import sqlite3
 import sys
 import threading
+import types
+import time
 import urllib.error
 from unittest import mock
 
@@ -1906,12 +1908,19 @@ def test_the_referenced_row_waits_for_the_log_lock(tagged, monkeypatch):
     _write_jsonl(transcript, [_says("f:5c9cdbd5")])
     lock = _log(tmp_path).with_name("memory_use_hook.jsonl.excl")
     lock.touch()
+    waiting = threading.Event()     # set once the writer has found the lock held
+
+    def sleep(seconds):
+        waiting.set()
+        time.sleep(seconds)
+
+    monkeypatch.setattr(mod.log_lock, "time",
+                        types.SimpleNamespace(monotonic=time.monotonic, sleep=sleep))
     added = []
     writer = threading.Thread(
         target=lambda: added.append(mod.record_references(SESSION, str(transcript))))
     writer.start()
-    writer.join(0.5)
-    assert writer.is_alive()
+    assert waiting.wait(10)
     assert _referenced(tmp_path) == []
     lock.unlink()
     writer.join(10)

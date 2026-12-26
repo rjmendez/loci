@@ -3,10 +3,14 @@
 O_APPEND alone loses rows: Windows Python and WSL on a Windows drive both seek and then
 write, so two writers use the same offset.
 
-The lock is a file created exclusively, not flock or msvcrt: exclusive create is honoured
-between Windows and WSL processes on a Windows drive (9p). A lock is stale when the same
-file has been seen for LOG_LOCK_STALE_S; its mtime is never compared with this clock,
-which can drift between WSL and Windows.
+Two locks, taken in this order:
+* ``<log>.lock``, an OS lock (msvcrt or flock). The kernel releases it if the holder dies,
+  and writers of the same OS queue on it. Windows and WSL do not see each other's.
+* ``<log>.excl``, a file created exclusively, which Windows and WSL processes on a Windows
+  drive (9p) both honour. It is stale when the same file has been seen for
+  LOG_LOCK_STALE_S. Its mtime is never compared with this clock, which can drift between
+  WSL and Windows. Only the holder of the OS lock waits here, so writers of one OS never
+  break a stale file at the same time, or a live one of their own.
 
 run_hook_windows.py is installed alone and carries a copy of this.
 """
@@ -21,9 +25,35 @@ LOG_LOCK_WAIT_S = 2.0    # longest wait for the lock, then the caller writes wit
 LOG_LOCK_STALE_S = 1.0   # a lock file that stays the same this long was left by a dead process
 
 
-def _lock_log(lock: str) -> bool:
-    """Create ``lock`` exclusively; False if that failed for LOG_LOCK_WAIT_S."""
-    deadline = time.monotonic() + LOG_LOCK_WAIT_S
+def _os_lock(fd: int) -> None:
+    """Lock the first byte of ``fd``; OSError if another holds it."""
+    if os.name == "nt":
+        import msvcrt
+        msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+    else:
+        import fcntl
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+
+def _lock_os(path: str, deadline: float):
+    """The open, locked file at ``path``, or None if it was not had by ``deadline``."""
+    try:
+        fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o666)
+    except OSError:
+        return None
+    while True:
+        try:
+            _os_lock(fd)
+            return fd
+        except OSError:
+            if time.monotonic() >= deadline:
+                os.close(fd)
+                return None
+            time.sleep(random.uniform(0.001, 0.005))
+
+
+def _lock_log(lock: str, deadline: float) -> bool:
+    """Create ``lock`` exclusively; False if that had not worked by ``deadline``."""
     seen, since = None, 0.0
     while True:
         try:
@@ -59,14 +89,18 @@ def _unlock_log(lock: str) -> None:
 
 @contextlib.contextmanager
 def held(log):
-    """Hold ``<log>.excl`` while the body appends to, or rotates, ``log``.
+    """Hold both locks while the body appends to, or rotates, ``log``.
 
-    After LOG_LOCK_WAIT_S without it the body runs anyway: a late row beats a lost one.
+    After LOG_LOCK_WAIT_S without them the body runs anyway: a late row beats a lost one.
     """
+    deadline = time.monotonic() + LOG_LOCK_WAIT_S
+    fd = _lock_os(f"{log}.lock", deadline)
     lock = f"{log}.excl"
-    locked = _lock_log(lock)
+    locked = fd is not None and _lock_log(lock, deadline)
     try:
         yield
     finally:
         if locked:
             _unlock_log(lock)
+        if fd is not None:
+            os.close(fd)    # releases the OS lock

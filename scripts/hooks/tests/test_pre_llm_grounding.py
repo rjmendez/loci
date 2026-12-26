@@ -2965,7 +2965,8 @@ def test_the_log_needs_loci_memory_dir_and_never_uses_home(tmp_path, configured)
     assert context_of(done.stdout).startswith("[WARNING: memory grounding UNAVAILABLE")
     written = [p.relative_to(tmp_path).as_posix() for p in tmp_path.rglob("memory_use_hook*")]
     if configured:
-        assert written == ["home/.loci/instrumentation/memory_use_hook.jsonl"]
+        assert sorted(written) == ["home/.loci/instrumentation/memory_use_hook.jsonl",
+                                   "home/.loci/instrumentation/memory_use_hook.jsonl.lock"]
         assert done.stderr == ""
         rows = _rows(home / ".loci" / "memory-sessions")
         assert [r["event"] for r in rows] == ["turn_start", "turn_end"]
@@ -2999,7 +3000,8 @@ def test_log_rotates_past_8_mib_and_keeps_4(tmp_path):
     path.write_bytes(b"x" * (8388608 - len(line)))
     h._append_log_row(path, {"n": 0})  # exactly at the limit: no rotation
     assert path.stat().st_size == 8388608
-    assert [p.name for p in path.parent.iterdir()] == ["memory_use_hook.jsonl"]
+    assert sorted(p.name for p in path.parent.iterdir()) == [
+        "memory_use_hook.jsonl", "memory_use_hook.jsonl.lock"]
     h._append_log_row(path, {"n": 1})  # one row past it
     assert path.read_bytes() == b'{"n":1}\n'
     assert path.with_name(path.name + ".1").stat().st_size == 8388608
@@ -3009,6 +3011,7 @@ def test_log_rotates_past_8_mib_and_keeps_4(tmp_path):
         h._append_log_row(path, {"n": n})
     name = "memory_use_hook.jsonl"
     assert {p.name: p.read_bytes() for p in path.parent.iterdir()} == {
+        f"{name}.lock": b"",
         name: b'{"n":7}\n', f"{name}.1": b'{"n":6}\n', f"{name}.2": b'{"n":5}\n',
         f"{name}.3": b'{"n":4}\n', f"{name}.4": b'{"n":3}\n'}
 
@@ -3254,7 +3257,7 @@ WRAPPER_PATH = HOOK_PATH.with_name("run_hook_windows.py")
 
 
 def _writer(which, monkeypatch):
-    """(set the lock's (wait, stale) seconds, write one row to ``log``)."""
+    """(the module that owns the lock, write one row to ``log``)."""
     if which == "hook":
         hook = load_hook()
         owner = hook.log_lock
@@ -3267,11 +3270,37 @@ def _writer(which, monkeypatch):
             {"LOCI_MEMORY_DIR": str(log.parent.parent / "memory-sessions")}, False)
     assert (owner.LOG_LOCK_WAIT_S, owner.LOG_LOCK_STALE_S) == (2.0, 1.0)
 
-    def limits(wait, stale):
-        monkeypatch.setattr(owner, "LOG_LOCK_WAIT_S", wait)
-        monkeypatch.setattr(owner, "LOG_LOCK_STALE_S", stale)
+    return owner, write
 
-    return limits, write
+
+def _limits(monkeypatch, owner, wait, stale):
+    monkeypatch.setattr(owner, "LOG_LOCK_WAIT_S", wait)
+    monkeypatch.setattr(owner, "LOG_LOCK_STALE_S", stale)
+
+
+def _sleeps(monkeypatch, owner):
+    """An Event set once ``owner`` has slept between tries: proof it found the lock held."""
+    waiting = threading.Event()
+
+    def sleep(seconds):
+        waiting.set()
+        time.sleep(seconds)
+
+    monkeypatch.setattr(owner, "time", types.SimpleNamespace(monotonic=time.monotonic, sleep=sleep))
+    return waiting
+
+
+def _hold_os_lock(owner, log):
+    fd = os.open(f"{log}.lock", os.O_RDWR | os.O_CREAT)
+    owner._os_lock(fd)
+    return fd
+
+
+def _names(log):
+    return sorted(p.name for p in log.parent.iterdir())
+
+
+RELEASED = ["memory_use_hook.jsonl", "memory_use_hook.jsonl.lock"]
 
 
 def _log_and_lock(tmp_path):
@@ -3281,27 +3310,51 @@ def _log_and_lock(tmp_path):
 
 
 @pytest.mark.parametrize("which", ["hook", "wrapper"])
-def test_a_writer_waits_for_the_lock_holder(tmp_path, monkeypatch, which):
-    limits, write = _writer(which, monkeypatch)
-    limits(30.0, 30.0)
+def test_a_writer_waits_for_the_other_os_holder(tmp_path, monkeypatch, which):
+    owner, write = _writer(which, monkeypatch)
+    _limits(monkeypatch, owner, 30.0, 30.0)
+    waiting = _sleeps(monkeypatch, owner)
     log, lock = _log_and_lock(tmp_path)
-    lock.touch()
+    lock.touch()                # the other OS holds only this file
     writer = threading.Thread(target=write, args=(log,))
     writer.start()
-    writer.join(0.5)
-    assert writer.is_alive()
+    assert waiting.wait(10)
     assert not log.exists()
     lock.unlink()
     writer.join(10)
     assert not writer.is_alive()
     assert len(log.read_bytes().splitlines()) == 1
-    assert [p.name for p in log.parent.iterdir()] == ["memory_use_hook.jsonl"]
+    assert _names(log) == RELEASED
+
+
+@pytest.mark.parametrize("which", ["hook", "wrapper"])
+def test_a_live_holder_of_the_same_os_is_never_broken(tmp_path, monkeypatch, which):
+    owner, write = _writer(which, monkeypatch)
+    _limits(monkeypatch, owner, 30.0, 0.1)
+    waiting = _sleeps(monkeypatch, owner)
+    log, lock = _log_and_lock(tmp_path)
+    fd = _hold_os_lock(owner, log)
+    lock.touch()
+    writer = threading.Thread(target=write, args=(log,))
+    writer.start()
+    try:
+        assert waiting.wait(10)
+        writer.join(0.6)        # six times the stale limit
+        assert writer.is_alive()
+        assert lock.exists()
+        assert not log.exists()
+        lock.unlink()
+    finally:
+        os.close(fd)
+    writer.join(10)
+    assert len(log.read_bytes().splitlines()) == 1
+    assert _names(log) == RELEASED
 
 
 @pytest.mark.parametrize("which", ["hook", "wrapper"])
 def test_a_lock_left_by_a_dead_writer_is_broken(tmp_path, monkeypatch, which):
-    limits, write = _writer(which, monkeypatch)
-    limits(30.0, 0.3)
+    owner, write = _writer(which, monkeypatch)
+    _limits(monkeypatch, owner, 30.0, 0.3)
     log, lock = _log_and_lock(tmp_path)
     lock.touch()
     os.utime(lock, (0, 0))      # its age on the clock is not what makes it stale
@@ -3309,18 +3362,22 @@ def test_a_lock_left_by_a_dead_writer_is_broken(tmp_path, monkeypatch, which):
     write(log)
     assert 0.3 <= time.monotonic() - began < 10
     assert len(log.read_bytes().splitlines()) == 1
-    assert [p.name for p in log.parent.iterdir()] == ["memory_use_hook.jsonl"]
+    assert _names(log) == RELEASED
 
 
 @pytest.mark.parametrize("which", ["hook", "wrapper"])
 def test_a_lock_never_released_delays_the_row_but_keeps_it(tmp_path, monkeypatch, which):
-    limits, write = _writer(which, monkeypatch)
-    limits(0.3, 30.0)
+    owner, write = _writer(which, monkeypatch)
+    _limits(monkeypatch, owner, 0.3, 30.0)
     log, lock = _log_and_lock(tmp_path)
+    fd = _hold_os_lock(owner, log)
     lock.touch()
-    began = time.monotonic()
-    write(log)
-    assert 0.3 <= time.monotonic() - began < 10
+    try:
+        began = time.monotonic()
+        write(log)
+        assert 0.3 <= time.monotonic() - began < 10
+    finally:
+        os.close(fd)
     assert len(log.read_bytes().splitlines()) == 1
     assert lock.exists()        # another writer's lock is not removed on giving up
 
