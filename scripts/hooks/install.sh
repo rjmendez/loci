@@ -12,7 +12,7 @@
 set -uo pipefail
 
 HOOKS=(pre_llm_grounding.py pre_tool_grounding.py session_end_sync.py legacy_env.py
-       revocation.py workflow_balanced_models.py)
+       revocation.py log_lock.py workflow_balanced_models.py)
 SRC="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 DEST="${CLAUDE_HOOKS_DIR:-$HOME/.claude/hooks}"
 SETTINGS="${CLAUDE_SETTINGS:-$HOME/.claude/settings.json}"

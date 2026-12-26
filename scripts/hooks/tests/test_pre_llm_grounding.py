@@ -498,8 +498,8 @@ def test_hook_deployed_without_the_repo_keeps_the_exported_endpoints(box, tmp_pa
     deployed = tmp_path / "claude" / "hooks" / HOOK_PATH.name
     deployed.parent.mkdir(parents=True)
     deployed.write_bytes(HOOK_PATH.read_bytes())
-    deployed.with_name("revocation.py").write_bytes(
-        HOOK_PATH.with_name("revocation.py").read_bytes())
+    for sibling in ("revocation.py", "log_lock.py"):
+        deployed.with_name(sibling).write_bytes(HOOK_PATH.with_name(sibling).read_bytes())
     box.config.write_text(CONFIG)
     assert box.resolve({"OLLAMA_BASE_URL": "http://exported:9"}, hook_path=deployed) == {
         **UNRESOLVED, "ollama": "http://exported:9/v1"}
@@ -2965,7 +2965,8 @@ def test_the_log_needs_loci_memory_dir_and_never_uses_home(tmp_path, configured)
     assert context_of(done.stdout).startswith("[WARNING: memory grounding UNAVAILABLE")
     written = [p.relative_to(tmp_path).as_posix() for p in tmp_path.rglob("memory_use_hook*")]
     if configured:
-        assert written == ["home/.loci/instrumentation/memory_use_hook.jsonl"]
+        assert sorted(written) == ["home/.loci/instrumentation/memory_use_hook.jsonl",
+                                   "home/.loci/instrumentation/memory_use_hook.jsonl.lock"]
         assert done.stderr == ""
         rows = _rows(home / ".loci" / "memory-sessions")
         assert [r["event"] for r in rows] == ["turn_start", "turn_end"]
@@ -2999,7 +3000,8 @@ def test_log_rotates_past_8_mib_and_keeps_4(tmp_path):
     path.write_bytes(b"x" * (8388608 - len(line)))
     h._append_log_row(path, {"n": 0})  # exactly at the limit: no rotation
     assert path.stat().st_size == 8388608
-    assert [p.name for p in path.parent.iterdir()] == ["memory_use_hook.jsonl"]
+    assert sorted(p.name for p in path.parent.iterdir()) == [
+        "memory_use_hook.jsonl", "memory_use_hook.jsonl.lock"]
     h._append_log_row(path, {"n": 1})  # one row past it
     assert path.read_bytes() == b'{"n":1}\n'
     assert path.with_name(path.name + ".1").stat().st_size == 8388608
@@ -3009,6 +3011,7 @@ def test_log_rotates_past_8_mib_and_keeps_4(tmp_path):
         h._append_log_row(path, {"n": n})
     name = "memory_use_hook.jsonl"
     assert {p.name: p.read_bytes() for p in path.parent.iterdir()} == {
+        f"{name}.lock": b"",
         name: b'{"n":7}\n', f"{name}.1": b'{"n":6}\n', f"{name}.2": b'{"n":5}\n',
         f"{name}.3": b'{"n":4}\n', f"{name}.4": b'{"n":3}\n'}
 
@@ -3244,3 +3247,222 @@ def test_an_unknown_variant_is_said_and_ignored(tmp_path, capsys):
     assert _deposit_bodies(calls) == []
     assert ("pre_llm_grounding: unknown HOOK_AB_VARIANT, every session stays in arm A"
             in capsys.readouterr().err)
+
+
+# -- concurrent writers --------------------------------------------------------
+# The hook and session_end_sync.py lock through log_lock.py. The Windows wrapper is
+# installed alone and so carries its own copy.
+
+WRAPPER_PATH = HOOK_PATH.with_name("run_hook_windows.py")
+
+
+def _writer(which, monkeypatch):
+    """(the module that owns the lock, write one row to ``log``)."""
+    if which == "hook":
+        hook = load_hook()
+        owner = hook.log_lock
+        write = lambda log: hook._append_log_row(log, {"event": "turn_end"})
+    else:
+        spec = importlib.util.spec_from_file_location("_run_hook_windows_uut", WRAPPER_PATH)
+        owner = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(owner)
+        write = lambda log: owner.log_unreachable(
+            {"LOCI_MEMORY_DIR": str(log.parent.parent / "memory-sessions")}, False)
+    assert (owner.LOG_LOCK_WAIT_S, owner.LOG_LOCK_STALE_S) == (2.0, 1.0)
+
+    return owner, write
+
+
+def _limits(monkeypatch, owner, wait, stale):
+    monkeypatch.setattr(owner, "LOG_LOCK_WAIT_S", wait)
+    monkeypatch.setattr(owner, "LOG_LOCK_STALE_S", stale)
+
+
+def _sleeps(monkeypatch, owner):
+    """An Event set once ``owner`` has slept between tries: proof it found the lock held."""
+    waiting = threading.Event()
+
+    def sleep(seconds):
+        waiting.set()
+        time.sleep(seconds)
+
+    monkeypatch.setattr(owner, "time", types.SimpleNamespace(monotonic=time.monotonic, sleep=sleep))
+    return waiting
+
+
+def _hold_os_lock(owner, log):
+    fd = os.open(f"{log}.lock", os.O_RDWR | os.O_CREAT)
+    owner._os_lock(fd)
+    return fd
+
+
+def _names(log):
+    return sorted(p.name for p in log.parent.iterdir())
+
+
+RELEASED = ["memory_use_hook.jsonl", "memory_use_hook.jsonl.lock"]
+
+
+def _log_and_lock(tmp_path):
+    log = tmp_path / "instrumentation" / "memory_use_hook.jsonl"
+    log.parent.mkdir()
+    return log, log.with_name("memory_use_hook.jsonl.excl")
+
+
+@pytest.mark.parametrize("which", ["hook", "wrapper"])
+def test_a_writer_waits_for_the_other_os_holder(tmp_path, monkeypatch, which):
+    owner, write = _writer(which, monkeypatch)
+    _limits(monkeypatch, owner, 30.0, 30.0)
+    waiting = _sleeps(monkeypatch, owner)
+    log, lock = _log_and_lock(tmp_path)
+    lock.touch()                # the other OS holds only this file
+    writer = threading.Thread(target=write, args=(log,))
+    writer.start()
+    assert waiting.wait(10)
+    assert not log.exists()
+    lock.unlink()
+    writer.join(10)
+    assert not writer.is_alive()
+    assert len(log.read_bytes().splitlines()) == 1
+    assert _names(log) == RELEASED
+
+
+@pytest.mark.parametrize("which", ["hook", "wrapper"])
+def test_a_live_holder_of_the_same_os_is_never_broken(tmp_path, monkeypatch, which):
+    owner, write = _writer(which, monkeypatch)
+    _limits(monkeypatch, owner, 30.0, 0.1)
+    waiting = _sleeps(monkeypatch, owner)
+    log, lock = _log_and_lock(tmp_path)
+    fd = _hold_os_lock(owner, log)
+    lock.touch()
+    writer = threading.Thread(target=write, args=(log,))
+    writer.start()
+    try:
+        assert waiting.wait(10)
+        writer.join(0.6)        # six times the stale limit
+        assert writer.is_alive()
+        assert lock.exists()
+        assert not log.exists()
+        lock.unlink()
+    finally:
+        os.close(fd)
+    writer.join(10)
+    assert len(log.read_bytes().splitlines()) == 1
+    assert _names(log) == RELEASED
+
+
+@pytest.mark.parametrize("which", ["hook", "wrapper"])
+def test_a_lock_that_cannot_be_opened_is_retried(tmp_path, monkeypatch, which):
+    owner, write = _writer(which, monkeypatch)
+    _limits(monkeypatch, owner, 30.0, 30.0)
+    waiting = _sleeps(monkeypatch, owner)
+    log, _ = _log_and_lock(tmp_path)
+    refused = log.with_name("memory_use_hook.jsonl.lock")
+    refused.mkdir()             # opening it fails until it is gone
+    writer = threading.Thread(target=write, args=(log,))
+    writer.start()
+    assert waiting.wait(10)
+    assert not log.exists()
+    refused.rmdir()
+    writer.join(10)
+    assert len(log.read_bytes().splitlines()) == 1
+    assert _names(log) == RELEASED
+
+
+@pytest.mark.parametrize("which", ["hook", "wrapper"])
+def test_a_lock_left_by_a_dead_writer_is_broken(tmp_path, monkeypatch, which):
+    owner, write = _writer(which, monkeypatch)
+    _limits(monkeypatch, owner, 30.0, 0.3)
+    log, lock = _log_and_lock(tmp_path)
+    lock.touch()
+    os.utime(lock, (0, 0))      # its age on the clock is not what makes it stale
+    began = time.monotonic()
+    write(log)
+    assert 0.3 <= time.monotonic() - began < 10
+    assert len(log.read_bytes().splitlines()) == 1
+    assert _names(log) == RELEASED
+
+
+@pytest.mark.parametrize("which", ["hook", "wrapper"])
+def test_a_lock_never_released_delays_the_row_but_keeps_it(tmp_path, monkeypatch, which):
+    owner, write = _writer(which, monkeypatch)
+    _limits(monkeypatch, owner, 0.3, 30.0)
+    log, lock = _log_and_lock(tmp_path)
+    fd = _hold_os_lock(owner, log)
+    lock.touch()
+    try:
+        began = time.monotonic()
+        write(log)
+        assert 0.3 <= time.monotonic() - began < 10
+    finally:
+        os.close(fd)
+    assert len(log.read_bytes().splitlines()) == 1
+    assert lock.exists()        # another writer's lock is not removed on giving up
+
+
+@pytest.mark.parametrize("which,line", [
+    ("hook", "pre_llm_grounding: injection log row not written ("),
+    ("wrapper", "run_hook: injection log row not written ("),
+])
+def test_a_failed_append_is_reported_and_releases_the_lock(
+        tmp_path, monkeypatch, capsys, which, line):
+    _, write = _writer(which, monkeypatch)
+    log, lock = _log_and_lock(tmp_path)
+    log.mkdir()                 # opening it for writing fails
+    write(log)
+    error = "PermissionError" if os.name == "nt" else "IsADirectoryError"
+    assert capsys.readouterr().err == f"{line}{error})\n"
+    assert not lock.exists()
+
+
+@pytest.mark.parametrize("which", ["hook", "wrapper"])
+def test_a_report_that_cannot_be_printed_raises_nothing(tmp_path, monkeypatch, which):
+    _, write = _writer(which, monkeypatch)
+    log, _ = _log_and_lock(tmp_path)
+    log.mkdir()
+    tried = []
+
+    class FullDisk:
+        def write(self, text):
+            tried.append(text)
+            raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr(sys, "stderr", FullDisk())
+    assert write(log) is None
+    assert len(tried) == 1
+
+
+_STORM = """
+import importlib.util, sys, time
+from pathlib import Path
+spec = importlib.util.spec_from_file_location("uut", sys.argv[1])
+hook = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(hook)
+print("ready", flush=True)
+sys.stdin.readline()
+for n in range(25):
+    hook._append_log_row(Path(sys.argv[2]), {"worker": int(sys.argv[3]), "n": n, "pad": "x" * 300})
+"""
+
+
+def test_hooks_appending_at_once_lose_no_row(tmp_path):
+    """Red without the lock on Windows and on a 9p mount; O_APPEND alone is atomic on ext4."""
+    log, _ = _log_and_lock(tmp_path)
+    env = {k: os.environ[k] for k in ("PATH", "SYSTEMROOT", "TEMP", "TMP") if k in os.environ}
+    env.update(BASE_ENV, USERPROFILE=BASE_ENV["HOME"])
+    workers = [subprocess.Popen(
+        [sys.executable, "-I", "-c", _STORM, str(HOOK_PATH), str(log), str(w)], env=env,
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) for w in range(12)]
+    try:
+        assert [w.stdout.readline() for w in workers] == ["ready\n"] * 12
+        for worker in workers:
+            worker.stdin.write("go\n")
+            worker.stdin.flush()
+        assert [w.wait(timeout=60) for w in workers] == [0] * 12
+    finally:
+        for worker in workers:
+            worker.kill()
+            worker.communicate()
+    rows = [json.loads(line) for line in log.read_bytes().splitlines()]
+    assert sorted((r["worker"], r["n"]) for r in rows) == [
+        (w, n) for w in range(12) for n in range(25)]

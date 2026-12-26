@@ -1073,7 +1073,7 @@ def test_probe_runs_the_installed_hooks_search_and_drop(store, backends, tmp_pat
     store.recent_turn()
     installed = tmp_path / "hooks"
     installed.mkdir()
-    for name in ("pre_llm_grounding.py", "revocation.py", "legacy_env.py"):
+    for name in ("pre_llm_grounding.py", "revocation.py", "legacy_env.py", "log_lock.py"):
         shutil.copy(REPO / "scripts" / "hooks" / name, installed / name)
     if listed:
         revocation_list.write(store.memory)
