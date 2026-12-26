@@ -1550,7 +1550,11 @@ _CLAUDE_HARNESS_GUARD_RE = re.compile(
     r"refusing to (?:read|write) |"
     r"the server-side auto mode classifier gave no verdict|"
     r"output does not match required schema|"
-    r"this call has not run, because a message for you came first)",
+    r"this call has not run, because a message for you came first|"
+    r"\[tool call interrupted: the session ended before|"
+    r"\[tool call not completed: your task was stopped|"
+    r"claude code did not run this command:|"
+    r"this is not a judgement against )",
     re.I,
 )
 
@@ -1568,7 +1572,7 @@ def _reflection_text_of(value: Any) -> str:
 # either: a traceback header, an ``ls -l`` listing, a bare number. Kept as a signature, each such line gathers
 # unrelated commands under one key.
 _REFLECTION_UNNAMING_LINE_RE = re.compile(
-    r"^\s*(?:exit code -?\d+|\((?:bash|powershell)[^)]*no output\)|total \d+[kmg]?|[-dlbcps][-rwxsst]{9}[.+@]?\s.*)"
+    r"^\s*(?:exit code -?\d+|\((?:bash|powershell)[^)]*no output\b.*|total \d+[kmg]?|[-dlbcps][-rwxsst]{9}[.+@]?\s.*)"
     r"\s*$", re.I)
 _REFLECTION_TRACEBACK_RE = re.compile(r"^\s*traceback \(most recent call last\):\s*$", re.I)
 

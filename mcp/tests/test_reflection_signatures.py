@@ -235,6 +235,53 @@ def test_permission_denials_and_harness_guards_are_not_errors(loop):
         ("tool:Edit", "string not found in file")]
 
 
+# Notices copied from real Claude Code tool results, as the harness writes them.
+HARNESS_NOTICES = (
+    "[Tool call interrupted: the session ended before this call's result was recorded, so its outcome is unknown. "
+    "Check whether it took effect before relying on it or running it again.]",
+    "[Tool call not completed: your task was stopped. The call may have run in part or in full. Run it again only "
+    "if a later message tells you to continue.]",
+    "Claude Code did not run this command: it is too long to hand to the shell on Windows in one piece, and it does "
+    "not fit when sent in pieces either. Save it as a script file outside /tmp, with the Write tool for example, "
+    "then run that file with a short command.",
+    "This is not a judgement against Bash. Repeat the identical Bash call once now; it will be reviewed with the "
+    "repository it runs in. (The server-side auto mode classifier was not told about that repository, so that "
+    "review does not count.)",
+)
+
+
+@pytest.mark.parametrize("notice", HARNESS_NOTICES)
+def test_a_harness_notice_is_not_an_error_and_the_failure_beside_it_is(loop, notice):
+    loop.transcript("a", errors=[("Bash", notice), ("Bash", BOOM)])
+    loop.run()
+
+    assert [(e["tool_or_source"], e["canon"], e["hits"]) for e in loop.ledger()["signatures"].values()] == [
+        ("tool:Bash", BOOM_CANON, 1)]
+    assert loop.state()["stats"]["errors_seen"] == 1          # the notice is not counted as an error either
+
+
+NO_OUTPUT_NOTICE = ("(Bash returned no output. A program that `timeout` stops can lose what it has printed but not "
+                    "yet written out. `python -u` writes at once.)")
+
+
+@pytest.mark.parametrize("result", [
+    f"Exit code 124\n\n\n{NO_OUTPUT_NOTICE}",
+    "Exit code 1\n(PowerShell completed with no output)",
+])
+def test_a_no_output_notice_names_no_failure(loop, result):
+    loop.transcript("a", errors=[("Bash", result)])
+    loop.run()
+
+    assert loop.ledger()["signatures"] == {}
+
+
+def test_output_printed_beside_a_no_output_notice_still_names_the_failure(loop):
+    loop.transcript("a", errors=[("Bash", f"Exit code 124\n\n{NO_OUTPUT_NOTICE}\n{BOOM}")])
+    loop.run()
+
+    assert loop.entry()["canon"] == BOOM_CANON
+
+
 def test_only_level_labelled_log_records_count(loop):
     loop.log("process-1.log", [
         "2026-01-01T00:00:00.000Z [INFO] 0 errors, the error handler ran",
