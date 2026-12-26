@@ -14,8 +14,10 @@ A payload flag is never read.
 
 Writes there: ``memory_use_state.json`` (so log rotation loses nothing), one row per run in
 ``memory_use_weekly.jsonl`` (the 7 days up to the run; readers take the last row per ISO
-week) and ``would_suppress.jsonl`` (listed only, nothing acts on it). A breached threshold
-stores one ``gap`` in investigation ``loci-loop-gaps``, counts only.
+week), ``would_suppress.jsonl`` (listed only, nothing acts on it), ``use_prior.json`` (uses
+and injections per finding before today, for the hook's v3+use_prior arm) and, once per
+ranker experiment, one verdict in ``ab_verdicts.jsonl``. Nothing changes a default.
+A breached threshold stores one ``gap`` in investigation ``loci-loop-gaps``, counts only.
 
 ``referenced_items`` counts the injected items whose tag the assistant named
 (HOOK_BLOCK_TAGS=1). It is never part of ``use_rate``, and is null while no turn in the
@@ -24,9 +26,9 @@ window showed a tag.
 ``use_rate`` is a lower bound: a finding can only be cited from its own investigation, so an
 injected item from another investigation can hardly be cited. Read it with its counts.
 
-stdout: ``{"log_path", "rows_read", "state"}``. Exit 0 ok; 1 a gap could not be stored or the
-revocation probe could not search; 2 no usable injection log (``use_rate`` is then null, never
-0) or no usable memory dir.
+stdout: ``{"log_path", "rows_read", "state"}``, plus ``ab`` while the log holds experiment
+rows. Exit 0 ok; 1 a gap could not be stored or the revocation probe could not search; 2 no
+usable injection log (``use_rate`` is then null, never 0) or no usable memory dir.
 """
 from __future__ import annotations
 
@@ -38,6 +40,7 @@ import os
 import random
 import sys
 import tempfile
+from collections.abc import Collection
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
@@ -62,6 +65,15 @@ STATE_NAME = "memory_use_state.json"
 WEEKLY_NAME = "memory_use_weekly.jsonl"
 WOULD_SUPPRESS_NAME = "would_suppress.jsonl"
 REFLECTION_LEDGER_NAME = "reflection_signatures.json"
+USE_PRIOR_NAME = "use_prior.json"
+AB_VERDICTS_NAME = "ab_verdicts.jsonl"
+
+# Ranker A/B: one look, when both arms have this many selected items.
+AB_MIN_ITEMS = 1100
+AB_SHUFFLES = 10_000
+AB_SEED = 20261226
+AB_ALPHA = 0.05
+AB_TEST = "session-label permutation, one-sided"
 
 GAPS_INVESTIGATION = "loci-loop-gaps"
 GAPS_TITLE = "Loci loop gaps"
@@ -350,6 +362,9 @@ def ingest_hook(state: dict, rows: list[dict]) -> None:
         turn.update(end=ts, observer=observer is True, outcome=str(row.get("outcome") or ""),
                     list=str(revocation.get("list") or ""),
                     dropped=revocation.get("dropped") or {}, items=_injected_items(row))
+        if row.get("variant"):
+            turn.update(variant=str(row["variant"]), arm=str(row.get("arm") or ""),
+                        session=str(row.get("session") or ""), prior=str(row.get("prior") or ""))
         if row.get("block_format") == 2:
             turn["tagged"] = True
     state["referenced"] = sorted([ts, event_id, fid] for (event_id, fid), ts in referenced.items())
@@ -374,12 +389,19 @@ def ingest_uses(state: dict, rows: list[dict]) -> None:
     state["uses"] = sorted(list(use) for use in uses)
 
 
-def prune(state: dict, now: float) -> None:
+def prune(state: dict, now: float, judged: Collection[str] = ()) -> None:
+    """Drop rows older than ``RETAIN_S``. An experiment still being collected (seen within
+    that time, not in ``judged``) keeps all its turns and the uses after them."""
     cutoff = now - RETAIN_S
+    collecting = {t["variant"] for t in state["turns"].values()
+                  if t.get("variant") and t.get("end", 0.0) > cutoff} - set(judged)
     state["turns"] = {k: t for k, t in state["turns"].items()
-                      if max(t.get("start", 0.0), t.get("end", 0.0)) > cutoff}
+                      if max(t.get("start", 0.0), t.get("end", 0.0)) > cutoff
+                      or t.get("variant") in collecting}
     state["unreachable"] = {k: ts for k, ts in state["unreachable"].items() if ts > cutoff}
-    state["uses"] = [use for use in state["uses"] if use[0] > cutoff]
+    oldest = min([cutoff] + [t["end"] for t in state["turns"].values()
+                             if t.get("variant") in collecting])
+    state["uses"] = [use for use in state["uses"] if use[0] > oldest]
     state["referenced"] = [row for row in state["referenced"] if row[0] > cutoff]
 
 
@@ -532,6 +554,126 @@ def would_suppress(state: dict, canon: Canon, now: float) -> list[dict]:
             continue
         out.append({"id": fid, "inv": investigation, "injections": len(items)})
     return out
+
+
+# ── use prior and ranker A/B ──────────────────────────────────────────────────
+
+def fit_use_prior(state: dict, canon: Canon, now: datetime) -> dict:
+    """Uses and injections per finding, from the events before the current UTC day."""
+    today = now.astimezone(timezone.utc).replace(hour=0, minute=0, second=0, microsecond=0)
+    before = today.timestamp()
+    since = now.timestamp() - RETAIN_S
+    turns = {k: t for k, t in state["turns"].items() if since < t.get("end", 0.0) < before}
+    used, _ = credit(turns, [use for use in state["uses"] if use[0] < before], canon)
+    ids: dict[str, dict] = {}
+    for event_id, turn in turns.items():
+        if not turn.get("observer"):
+            continue
+        for item in turn["items"]:
+            fid = item["id"]
+            if fid and not canon.state_at(fid):
+                entry = ids.setdefault(fid, {"uses": 0, "injections": 0})
+                entry["injections"] += 1
+                entry["uses"] += (event_id, fid) in used
+    return {"schema": 1, "fitted_ts": now.isoformat(), "cutoff_ts": today.isoformat(), "ids": ids}
+
+
+def ab_sessions(state: dict, canon: Canon, variant: str) -> tuple[dict, int]:
+    """``({session: {arm, items, used, contradicted}}, leaks)`` over the experiment's
+    observed turns. A turn whose use prior was stale or missing is left out in both arms:
+    arm B ran as arm A there."""
+    used, contradicted = credit(state["turns"], state["uses"], canon)
+    sessions: dict[str, dict] = {}
+    leaks = 0
+    for event_id, turn in state["turns"].items():
+        if not (turn.get("variant") == variant and turn.get("observer") and turn.get("session")
+                and turn.get("arm") in ("A", "B") and turn.get("prior", "") in ("", "ok")):
+            continue
+        for item in turn["items"]:
+            fid = item["id"]
+            leaks += leak_kind(item, canon, turn["end"]) is not None
+            if fid and canon.state_at(fid):
+                continue                    # as in use_rate: neither a use nor a chance of one
+            counts = sessions.setdefault(turn["session"], {
+                "arm": turn["arm"], "items": 0, "used": 0, "contradicted": 0})
+            counts["items"] += 1
+            counts["used"] += (event_id, fid) in used
+            counts["contradicted"] += (event_id, fid) in contradicted
+    return sessions, leaks
+
+
+def permutation_p(sessions: dict) -> tuple[float, float]:
+    """``(use_rate_B - use_rate_A, one-sided p)`` in the direction of the difference.
+    The arm labels are shuffled over sessions, not items: a session's items are not
+    independent. Both arms need a session with an item."""
+    counts = [(sessions[k]["used"], sessions[k]["items"]) for k in sorted(sessions)]
+    in_b = [i for i, k in enumerate(sorted(sessions)) if sessions[k]["arm"] == "B"]
+    used = sum(u for u, _ in counts)
+    items = sum(n for _, n in counts)
+
+    def difference(chosen) -> float:
+        used_b = sum(counts[i][0] for i in chosen)
+        items_b = sum(counts[i][1] for i in chosen)
+        return used_b / items_b - (used - used_b) / (items - items_b)
+
+    observed = difference(in_b)
+    sign = 1 if observed >= 0 else -1
+    rng = random.Random(AB_SEED)
+    order = list(range(len(counts)))
+    extreme = 0
+    for _ in range(AB_SHUFFLES):
+        rng.shuffle(order)
+        extreme += sign * difference(order[:len(in_b)]) >= sign * observed - 1e-12
+    return observed, (extreme + 1) / (AB_SHUFFLES + 1)
+
+
+def ab_result(variant: str, sessions: dict, leaks: int, now: datetime) -> dict:
+    """The counts so far; once both arms reach ``AB_MIN_ITEMS``, the verdict too."""
+    out = {"variant": variant, "state": "collecting", "test": AB_TEST}
+    for arm in ("A", "B"):
+        mine = [s for s in sessions.values() if s["arm"] == arm]
+        for key in ("used", "items", "contradicted"):
+            out[f"{key}_{arm.lower()}"] = sum(s[key] for s in mine)
+        out[f"sessions_{arm.lower()}"] = len(mine)
+    out["leaks"] = leaks
+    if min(out["items_a"], out["items_b"]) < AB_MIN_ITEMS:
+        return out
+    difference, p = permutation_p(sessions)
+    no_more_contradicted = (out["contradicted_b"] / out["items_b"]
+                            <= out["contradicted_a"] / out["items_a"])
+    if difference > 0 and p < AB_ALPHA and no_more_contradicted and not leaks:
+        verdict = "pass"
+    elif difference < 0 and p < AB_ALPHA:
+        verdict = "fail"
+    else:
+        verdict = "no_difference"
+    out.update(state=verdict, diff=round(difference, 6), p=p, shuffles=AB_SHUFFLES, seed=AB_SEED,
+               judged_ts=now.isoformat())
+    return out
+
+
+def stored_verdicts(instrumentation: Path) -> dict:
+    return {str(row.get("variant")): row
+            for row in _rows(_generations(instrumentation / AB_VERDICTS_NAME))}
+
+
+def ab_section(state: dict, canon: Canon, instrumentation: Path, now: datetime) -> dict:
+    """Take any verdict that is due, once per variant; report the latest experiment.
+    A variant with a stored verdict is never judged again: move the file aside to rerun it."""
+    seen = [t for t in state["turns"].values() if t.get("variant")]
+    if not seen:
+        return {"variant": "", "state": "none"}
+    verdicts = stored_verdicts(instrumentation)
+    results = {}
+    for variant in sorted({t["variant"] for t in seen}):
+        if variant in verdicts:
+            results[variant] = verdicts[variant]
+            continue
+        results[variant] = ab_result(variant, *ab_sessions(state, canon, variant), now)
+        if results[variant]["state"] != "collecting":
+            with open(instrumentation / AB_VERDICTS_NAME, "a", encoding="utf-8", newline="\n") as f:
+                f.write(json.dumps(results[variant]) + "\n")
+    return results[max(seen, key=lambda t: t["end"])["variant"]]
 
 
 # ── the other loops' numbers ──────────────────────────────────────────────────
@@ -810,7 +952,7 @@ def fold(args, client, now: datetime) -> tuple[int, dict]:
     state = load_state(instrumentation / STATE_NAME, now_ts)
     ingest_hook(state, hook_rows)
     ingest_uses(state, _rows(_generations(instrumentation / USE_LOG_NAME)))
-    prune(state, now_ts)
+    prune(state, now_ts, stored_verdicts(instrumentation))
     _write_atomic(instrumentation / STATE_NAME, json.dumps(state))
 
     if not files:
@@ -828,6 +970,11 @@ def fold(args, client, now: datetime) -> tuple[int, dict]:
     _write_atomic(instrumentation / WOULD_SUPPRESS_NAME,
                   "".join(json.dumps(row) + "\n" for row in suppress))
 
+    if status == "ok":          # otherwise the last fit stays and ages out
+        _write_atomic(instrumentation / USE_PRIOR_NAME,
+                      json.dumps(fit_use_prior(state, canon, now)))
+    ab = _section(errors, "ab", ab_section, state, canon, instrumentation, now)
+
     probe = None
     if args.hook_path:
         probe = _section(errors, "revocation_probe", _probe_hook,
@@ -840,7 +987,7 @@ def fold(args, client, now: datetime) -> tuple[int, dict]:
         "rows_read": len(hook_rows),
         **counts,
         "revocation_probe": probe, "would_suppress": len(suppress),
-        "ab": {"variant": "", "state": "none"},
+        "ab": ab or {"variant": "", "state": "none"},
         "reflection": _section(errors, "reflection", reflection_section, instrumentation),
         "search_probe": _section(errors, "search_probe", search_probe, client),
         "pool": _section(errors, "pool", pool_section, instrumentation),
@@ -895,7 +1042,10 @@ def main(argv: Optional[list[str]] = None, client=None, now: Optional[datetime] 
     except MemoryDirUnreadable as exc:
         print(f"memory_use_fold: {exc}; nothing was written", file=sys.stderr)
         return 2
-    print(json.dumps({key: row[key] for key in ("log_path", "rows_read", "state")}))
+    shown = {key: row[key] for key in ("log_path", "rows_read", "state")}
+    if row["ab"]["variant"]:
+        shown["ab"] = row["ab"]         # the four counts and the test name, every run
+    print(json.dumps(shown))
     return code
 
 

@@ -1235,6 +1235,29 @@ hook's. The footer can change behaviour by itself, so collect a baseline at form
 first, and label a sample of `referenced` rows by hand before reading them as use.
 Undo: `HOOK_BLOCK_TAGS=0`.
 
+### Ranker A/B (off by default)
+
+`HOOK_AB_VARIANT` is empty, `v3+phero` or `v3+use_prior`. With a variant, half the sessions
+(`sha256(session_id)`, first 8 hex, mod 2) run it as arm B; the rest are arm A. A turn that
+is not logged or has no session id stays on the current ranker. Run one variant at a time,
+after four weekly baseline rows exist, and record the start in Loci.
+
+- `v3+phero`: arm B has pheromone boost 0.08 and deposit 1.0; arm A has both at 0.
+- `v3+use_prior`: arm B multiplies relevance by `0.85 + 0.6p`, held within 0.85-1.15, with
+  `p = (uses+1)/(injections+5)` from `instrumentation/use_prior.json`. The fold fits that
+  file from events before the current day; a file older than 14 days is ignored, and those
+  turns are left out of the experiment in both arms.
+
+The fold takes one verdict, when each arm has 1,100 selected items: `use_rate_B -
+use_rate_A`, tested by permuting the arm labels over sessions (10,000 shuffles, fixed
+seed). `pass` needs a positive difference with one-sided p < 0.05, a contradicted rate in B
+not above A and no leaks; `fail` a negative difference with p < 0.05; anything else is
+`no_difference`. The verdict is appended to `ab_verdicts.jsonl` and never recomputed. Each
+run prints the four counts and the test name. A use is matched to an injection by finding
+id and time, not by session, so a finding injected in both arms can be credited across them.
+
+Nothing changes the default: after `pass`, a person does. Undo: `HOOK_AB_VARIANT=""`.
+
 Two payload shapes to get right when writing a new hook; both were wrong until
 #228, and all three hooks ran, exited 0, and did nothing:
 

@@ -635,6 +635,8 @@ def _new_mentions(transcript_path: str, offset: int):
             if not raw.endswith(b"\n"):
                 break
             offset += len(raw)
+            if b"f:" not in raw:        # no tag in it: not worth parsing
+                continue
             try:
                 rec = json.loads(raw.decode("utf-8", errors="replace"))
             except ValueError:

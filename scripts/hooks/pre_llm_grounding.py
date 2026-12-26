@@ -42,6 +42,10 @@ scores and counts, never prompt or memory text. HOOK_USE_LOG=0 turns it off.
 Tags: HOOK_BLOCK_TAGS=1 (off by default) adds ``f:<first 8 of the finding id>`` to each
 line that has a finding id and asks the model to name the tag of an item it relied on;
 session_end_sync.py logs those mentions.
+
+Ranker A/B: HOOK_AB_VARIANT=v3+phero or v3+use_prior (empty by default) puts half of the
+sessions, by hash of the session id, on the variant. The arm is logged, and
+scripts/memory_use_fold.py takes the one verdict. Nothing here changes the default.
 """
 from __future__ import annotations
 
@@ -59,7 +63,7 @@ import urllib.error
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Optional
+from typing import NamedTuple, Optional
 
 # Accept the legacy HERMES_* spelling. Deployed copies sit in ~/.claude/hooks
 # next to legacy_env.py and revocation.py; the repo copy finds them as siblings too.
@@ -253,6 +257,20 @@ PHERO_BETA         = _env_num("HOOK_PHERO_BETA", 0.0)  # score boost coefficient
 PHERO_HALFLIFE_H   = _env_num("HOOK_PHERO_HALFLIFE_H", 24.0, positive=True)    # pheromone half-life in hours
 PHERO_DEPOSIT      = _env_num("HOOK_PHERO_DEPOSIT", 0.0)   # per retrieval; <= 0 writes nothing
 PHERO_EPSILON      = _env_num("HOOK_PHERO_EPSILON", 0.05)  # ε-exploration probability
+
+# Ranker A/B. Arm A is the ranker above. v3+phero turns pheromone on in arm B and holds
+# it off in arm A, so the two differ whatever the settings above say. v3+use_prior scales
+# arm B's relevance by how often a finding was used when injected, as the fold fitted it.
+AB_VARIANTS = ("v3+phero", "v3+use_prior")
+AB_VARIANT = os.environ.get("HOOK_AB_VARIANT", "").strip()
+if AB_VARIANT and AB_VARIANT not in AB_VARIANTS:
+    print("pre_llm_grounding: unknown HOOK_AB_VARIANT, every session stays in arm A",
+          file=sys.stderr)
+    AB_VARIANT = ""
+AB_PHERO_BETA = 0.08
+AB_PHERO_DEPOSIT = 1.0
+USE_PRIOR_PATH = USE_LOG_PATH.parent / "use_prior.json" if USE_LOG_PATH else None
+USE_PRIOR_MAX_AGE_S = 14 * 86400
 
 # Project-specific collections are added via GROUNDING_EXTRA_COLLECTIONS=name1,name2.
 _EXTRA_FIELD_MAP: dict[str, tuple] = {
@@ -591,6 +609,67 @@ def _write_atomic(path: Path, text: str) -> None:
                 pass
 
 
+# ── ranker arm ────────────────────────────────────────────────────────────────
+
+class _Ranker(NamedTuple):
+    arm: str
+    name: str
+    beta: float                 # pheromone boost
+    deposit: float              # pheromone per retrieval
+    priors: Optional[dict]      # finding id -> (uses, injections); None: no multiplier
+    variant: str                # "" for a turn that is in no experiment
+    prior_status: str           # ok, stale or missing under v3+use_prior, else ""
+
+
+def _current_ranker() -> _Ranker:
+    return _Ranker("A", "v3", PHERO_BETA, PHERO_DEPOSIT, None, "", "")
+
+
+def _load_use_prior() -> tuple[Optional[dict], str]:
+    """``(priors, status)``. A file fitted more than USE_PRIOR_MAX_AGE_S ago is not used."""
+    try:
+        data = json.loads(USE_PRIOR_PATH.read_text(encoding="utf-8"))
+        fitted = datetime.fromisoformat(data["fitted_ts"].replace("Z", "+00:00"))
+        if fitted.tzinfo is None:
+            fitted = fitted.replace(tzinfo=timezone.utc)
+        priors = {str(k): (int(v["uses"]), int(v["injections"])) for k, v in data["ids"].items()}
+        if any(min(counts) < 0 for counts in priors.values()):
+            raise ValueError("negative count")
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, OverflowError):
+        return None, "missing"
+    if time.time() - fitted.timestamp() > USE_PRIOR_MAX_AGE_S:
+        return None, "stale"
+    return priors, "ok"
+
+
+def _ranker_for(session_id: str, logged: bool) -> _Ranker:
+    """The session's arm. A turn that is not logged cannot be measured, and one without a
+    session id cannot be assigned: both keep the current ranker."""
+    current = _current_ranker()
+    if not (AB_VARIANT and session_id and logged):
+        return current
+    arm_b = int(hashlib.sha256(session_id.encode("utf-8", "replace")).hexdigest()[:8], 16) % 2
+    if AB_VARIANT == "v3+phero":
+        if arm_b:
+            return _Ranker("B", AB_VARIANT, AB_PHERO_BETA, AB_PHERO_DEPOSIT, None, AB_VARIANT, "")
+        return _Ranker("A", "v3", 0.0, 0.0, None, AB_VARIANT, "")
+    priors, status = _load_use_prior()
+    if arm_b:
+        return current._replace(arm="B", name=AB_VARIANT, priors=priors, variant=AB_VARIANT,
+                                prior_status=status)
+    return current._replace(variant=AB_VARIANT, prior_status=status)
+
+
+def _use_prior(priors: dict, finding_id: str) -> float:
+    """Smoothed use rate of a finding; one never injected reads 1/5."""
+    uses, injections = priors.get(finding_id, (0, 0))
+    return (uses + 1) / (injections + 5)
+
+
+def _prior_multiplier(prior: float) -> float:
+    return min(1.15, max(0.85, 0.85 + 0.6 * prior))
+
+
 # ── injection log ─────────────────────────────────────────────────────────────
 # Read by the memory-use fold. Nothing here may raise into main() or change the block.
 
@@ -641,7 +720,7 @@ def _finding_id(hit: dict) -> str:
     return str((hit.get("payload") or {}).get("finding_id") or "")
 
 
-def _log_candidate(hit: dict, rank: Optional[int], now_ts: float) -> dict:
+def _log_candidate(hit: dict, rank: Optional[int], now_ts: float, beta: float) -> dict:
     """One candidate as ids, a text hash and numbers. ``rank`` is its line in the
     block, None when it was not injected. ``ph`` is the pheromone share of ``ms``."""
     payload = hit.get("payload") or {}
@@ -655,7 +734,7 @@ def _log_candidate(hit: dict, rank: Optional[int], now_ts: float) -> dict:
         "th": revocation.text_hash(str(hit.get("content") or "").strip()),
         "s": _log_number(hit.get("score")),
         "ms": _log_number(hit.get("_ms_score")),
-        "ph": _log_number(PHERO_BETA * math.log1p(_effective_pheromone(payload, now_ts))),
+        "ph": _log_number(beta * math.log1p(_effective_pheromone(payload, now_ts))),
         "sel": rank is not None,
         "rank": rank,
         "explored": bool(hit.get("_explored")),
@@ -682,6 +761,7 @@ class _TurnLog:
         # "source" stays empty: rows the Qdrant filter excludes never reach the hook.
         self.dropped: dict = {"retracted": 0, "superseded": 0, "text_match": 0, "source": {}}
         self.fallback = False
+        self.ranker = _ranker_for(session_id, self.path is not None)
         self.epsilon = 0.0          # exploration probability of this turn's selection
         self.pool: list[dict] = []  # the hits selection chose from
         self.rendered: list[dict] = []  # the hits that became lines, in line order
@@ -703,7 +783,7 @@ class _TurnLog:
         claim = sorted(range(len(self.pool)), key=lambda i: (
             id(self.pool[i]) not in ranks, not self.pool[i].get("_explored"), i))
         now_ts = time.time()
-        return [_log_candidate(self.pool[i], ranks.get(id(self.pool[i])), now_ts)
+        return [_log_candidate(self.pool[i], ranks.get(id(self.pool[i])), now_ts, self.ranker.beta)
                 for i in sorted(claim[:USE_LOG_MAX_CANDIDATES])]
 
     def start(self) -> None:
@@ -722,8 +802,8 @@ class _TurnLog:
                 **self._row("turn_end"),
                 "observer": self.observer,
                 "hook_sha": hook_sha,
-                "arm": "A",
-                "ranker": "v3",
+                "arm": self.ranker.arm,
+                "ranker": self.ranker.name,
                 "block_format": 2 if BLOCK_TAGS else 1,
                 "outcome": outcome,
                 "reason": reason,
@@ -733,6 +813,10 @@ class _TurnLog:
                 "pool_size": len(self.pool),
                 "candidates": self._candidates(),
             }
+            if self.ranker.variant:
+                row.update(variant=self.ranker.variant, arm_p=0.5)
+                if self.ranker.prior_status:
+                    row["prior"] = self.ranker.prior_status
         except Exception:
             return
         _append_log_row(self.path, row)
@@ -772,12 +856,16 @@ _TYPE_WEIGHT = {"observed": 1.0, "inferred": 0.8, "assumed": 0.6, "gap": 0.4}
 _LN2 = math.log(2)
 
 
-def _multi_signal_score(hit: dict, now_ts: float) -> float:
-    """Score a hit on four axes plus stigmergic pheromone boost."""
+def _multi_signal_score(hit: dict, now_ts: float, ranker: Optional[_Ranker] = None) -> float:
+    """Score a hit on four axes plus stigmergic pheromone boost, under ``ranker``
+    (default: the current one)."""
+    ranker = ranker or _current_ranker()
     payload = hit.get("payload") or {}
 
     relevance = (hit["fused"] if "fused" in hit
                  else hit["score"] * hit.get("importance", 0.5))
+    if ranker.priors is not None:
+        relevance *= _prior_multiplier(_use_prior(ranker.priors, _finding_id(hit)))
 
     created = payload.get("created_at_ts") or payload.get("ts_epoch")
     if created:
@@ -799,7 +887,7 @@ def _multi_signal_score(hit: dict, now_ts: float) -> float:
 
     # Prior use is a mild advantage; evaporation keeps cold paths from permanent suppression.
     phero = _effective_pheromone(payload, now_ts)
-    return base + PHERO_BETA * math.log1p(phero)
+    return base + ranker.beta * math.log1p(phero)
 
 
 def _mmr_select(hits: list[dict], top_k: int) -> list[dict]:
@@ -856,11 +944,13 @@ def _effective_pheromone(payload: dict, now_ts: float) -> float:
     return stored * math.exp(-_LN2 * age_h / PHERO_HALFLIFE_H)
 
 
-def _pheromone_deposit(collection: str, point_id, current_phero: float, now_ts: float) -> None:
+def _pheromone_deposit(collection: str, point_id, current_phero: float, now_ts: float,
+                       deposit: Optional[float] = None) -> None:
     """Bump pheromone on a retrieved point via Qdrant set_payload. Fire-and-forget."""
-    if not point_id or PHERO_DEPOSIT <= 0:
+    deposit = PHERO_DEPOSIT if deposit is None else deposit
+    if not point_id or deposit <= 0:
         return
-    new_phero = current_phero + PHERO_DEPOSIT
+    new_phero = current_phero + deposit
     url = f"{QDRANT_URL}/collections/{collection}/points/payload"
     body = json.dumps({
         "points": [point_id],
@@ -1084,7 +1174,7 @@ def main() -> None:
                 sub_hits, log.list_status = drop_revoked(sub_hits, dropped=log.dropped)
                 _sub_ts = time.time()
                 for h in sub_hits:
-                    h["_ms_score"] = _multi_signal_score(h, _sub_ts)
+                    h["_ms_score"] = _multi_signal_score(h, _sub_ts, log.ranker)
                 log.pool = sorted(sub_hits, key=lambda h: h["_ms_score"], reverse=True)
                 sub_hits = log.pool[:2]
             else:
@@ -1152,7 +1242,7 @@ def main() -> None:
         hits = [h for h in hits if h["importance"] >= MIN_IMPORTANCE]
         _now_ts = time.time()
         for h in hits:
-            h["_ms_score"] = _multi_signal_score(h, _now_ts)
+            h["_ms_score"] = _multi_signal_score(h, _now_ts, log.ranker)
         hits = sorted(hits, key=lambda h: h["_ms_score"], reverse=True)
 
         # ── Optional spreading activation enrichment ──────────────────────
@@ -1191,7 +1281,8 @@ def main() -> None:
                                     "content": _r["content"],
                                     "payload": {},
                                 }
-                                _sa_hit["_ms_score"] = _multi_signal_score(_sa_hit, _now_ts)
+                                _sa_hit["_ms_score"] = _multi_signal_score(_sa_hit, _now_ts,
+                                                                            log.ranker)
                                 _sa_hits.append(_sa_hit)
                         if _sa_hits:
                             hits = sorted(hits + _sa_hits,
@@ -1206,11 +1297,14 @@ def main() -> None:
         hits = _drop_recent(hits, str(payload.get("session_id") or extra.get("task_id") or ""))
 
         # Only loci_memory points have mutable payloads we own; fire-and-forget.
+        # An experiment turn deposits its arm's amount, any other the configured one.
+        _amount = (log.ranker.deposit,) if log.ranker.variant else ()
         for _h in hits:
             if _h.get("collection") in ("loci_memory",) and _h.get("point_id"):
                 _phero_now = _now_ts
                 _current   = _effective_pheromone(_h.get("payload") or {}, _phero_now)
-                _pheromone_deposit(_h["collection"], _h["point_id"], _current, _phero_now)
+                _pheromone_deposit(_h["collection"], _h["point_id"], _current, _phero_now,
+                                   *_amount)
 
     outcome = "no_match"
     if hits:
