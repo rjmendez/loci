@@ -10,10 +10,13 @@ from __future__ import annotations
 import json
 import logging
 import os
+from pathlib import Path
 from typing import Any, Optional
 
+import inv_store
+import recall_filter
 from inv_store import _safe_float
-from provenance_firewall import provenance_fields
+from provenance_firewall import MODEL_ASSERTED, provenance_fields
 from quarantine import names_quarantine
 
 logger = logging.getLogger("loci-mcp")
@@ -110,6 +113,63 @@ def _coerce_mnemo_results(raw: Any) -> list[dict]:
     return out
 
 
+# --- hydration ----------------------------------------------------------------
+#
+# mnemosyne recall() rows carry ``id`` and ``tier`` ('working' | 'episodic') but
+# no metadata, so the finding id and provenance Loci stored with a memory are
+# read back from working_memory by row id. A row that cannot be tied to a stored
+# finding has unknown provenance: lowest tier, not usable as evidence.
+
+def _mnemo_hydrate_enabled() -> bool:
+    """Off with LOCI_MNEMO_HYDRATE=0, and for a non-default bank: _mnemo_db_path() names the default one only."""
+    return os.environ.get("LOCI_MNEMO_HYDRATE", "1") != "0" and _mnemo_bank() == "default"
+
+
+def _working_metadata(ids: list[str]) -> dict[str, dict]:
+    """``{row id: metadata}`` from working_memory, over a read-only connection. Fail-open to ``{}``."""
+    if not ids:
+        return {}
+    import sqlite3
+
+    marks = ",".join("?" for _ in ids)
+    out: dict[str, dict] = {}
+    try:
+        uri = Path(_mnemo_db_path()).resolve().as_uri() + "?mode=ro"
+        conn = sqlite3.connect(uri, uri=True, timeout=2.0)
+        try:
+            rows = conn.execute(f"SELECT id, metadata_json FROM working_memory WHERE id IN ({marks})", ids).fetchall()
+        finally:
+            conn.close()
+    except (sqlite3.Error, OSError, ValueError) as exc:
+        logger.warning("Mnemosyne hydration failed; recall rows read as unknown provenance: %r", exc)
+        return {}
+    for row_id, raw in rows:
+        try:
+            metadata = json.loads(raw)
+        except (TypeError, ValueError):
+            continue
+        if isinstance(metadata, dict):
+            out[str(row_id)] = metadata
+    return out
+
+
+def _canonical_findings(investigation_id: str) -> dict[str, dict]:
+    """``{finding_id: finding}`` as the investigation log holds it, backfilled tiers folded in.
+
+    Creates no directory. Fail-open to ``{}``, which reads as unknown provenance.
+    """
+    try:
+        path = recall_filter._safe_child(inv_store._root(), investigation_id)
+        if path is None:
+            return {}
+        findings = inv_store._fold_provenance_overrides(
+            inv_store._read_jsonl(path / "findings.jsonl"), investigation_id)
+        return {str(f["id"]): f for f in findings if isinstance(f, dict) and f.get("id")}
+    except Exception as exc:  # noqa: BLE001 - recall must not fail on one unreadable log
+        logger.warning("canonical findings unreadable for %r: %r", investigation_id, exc)
+        return {}
+
+
 def _mnemo_recall(query: str, *, top_k: int = 10, investigation_id: Optional[str] = None) -> list[dict]:
     _, recall = _get_mnemo_funcs()
     if recall is None or not query.strip():
@@ -126,17 +186,39 @@ def _mnemo_recall(query: str, *, top_k: int = 10, investigation_id: Optional[str
         logger.debug("Mnemo recall failed: %s", exc)
         return []
 
+    items = _coerce_mnemo_results(result)
+    hydrate = _mnemo_hydrate_enabled()
+    stored = _working_metadata(
+        [str(i["id"]) for i in items
+         if i.get("tier") == "working" and i.get("id") and not isinstance(i.get("metadata"), dict)]
+    ) if hydrate else {}
+    canon: dict[str, dict[str, dict]] = {}
+
     rows = []
-    for item in _coerce_mnemo_results(result):
+    for item in items:
         metadata = item.get("metadata")
         if not isinstance(metadata, dict):
-            metadata = {}
+            metadata = stored.get(str(item.get("id"))) if item.get("tier") == "working" else None
+            metadata = metadata or {}
         inv_from_meta = metadata.get("investigation_id") or metadata.get("investigation")
         if investigation_id and str(inv_from_meta or "") != investigation_id:
             continue
-        text = str(item.get("content") or item.get("text") or item.get("memory") or "")
+        finding = None
+        finding_id = str(metadata.get("finding_id") or "")
+        if hydrate and finding_id and inv_from_meta and item.get("tier") != "episodic":
+            inv = str(inv_from_meta)
+            if inv not in canon:
+                canon[inv] = _canonical_findings(inv)
+            finding = canon[inv].get(finding_id)
+        text = str((finding or {}).get("text")
+                   or item.get("content") or item.get("text") or item.get("memory") or "")
         if not text:
             continue
+        if finding is not None:
+            provenance = provenance_fields(finding)
+        else:
+            provenance = {"evidence_provenance_tier": MODEL_ASSERTED, "provenance_defaulted": True,
+                          "provenance_unknown": True, "evidence_usable": False}
         score = _safe_float(item.get("score", item.get("similarity", 0.0)), default=0.0)
         row = {
             "score": round(score, 4),
@@ -146,18 +228,14 @@ def _mnemo_recall(query: str, *, top_k: int = 10, investigation_id: Optional[str
             "ts": item.get("ts") or item.get("created_at"),
             "text": text,
             "origin": "mnemosyne",
-            # Surface the provenance tier the finding was stored with (see
-            # _store_index) instead of leaving it out — an absent field here
-            # would otherwise let a model-asserted finding read back as the
-            # legacy tool_verified default without any way to tell the two
-            # apart. provenance_fields() still applies that default for truly
-            # untagged (pre-fix) rows, but flags it via provenance_defaulted.
-            **provenance_fields(metadata),
+            # The canonical finding's tier, or unknown: an absent field here would
+            # let a model-asserted finding read back as the legacy tool_verified default.
+            **provenance,
         }
         # _store_index stores the finding id; without it, resolution and
         # retraction lookups fall back to "open" and exact-text matching.
-        if metadata.get("finding_id"):
-            row["finding_id"] = str(metadata["finding_id"])
+        if finding_id:
+            row["finding_id"] = finding_id
         claim_scope = metadata.get("claim_scope")
         if isinstance(claim_scope, dict):
             row["claim_scope"] = dict(claim_scope)
@@ -165,6 +243,7 @@ def _mnemo_recall(query: str, *, top_k: int = 10, investigation_id: Optional[str
         if isinstance(flybrain_provenance, dict):
             row["flybrain_provenance"] = dict(flybrain_provenance)
         rows.append(row)
+    rows.sort(key=lambda r: bool(r.get("provenance_unknown")))  # stable: unknown provenance last
     return rows
 
 

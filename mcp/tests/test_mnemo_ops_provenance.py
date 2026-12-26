@@ -8,6 +8,7 @@ tool_verified default with no way to tell the two apart.
 
 Run: pytest mcp/tests/test_mnemo_ops_provenance.py -v
 """
+import json
 import sys
 import tempfile
 import unittest
@@ -98,22 +99,27 @@ class MnemoRecallProvenanceTest(unittest.TestCase):
             "content": "The reflection loop is fixed by model agreement.",
             "metadata": {
                 "investigation_id": "inv-x",
+                "finding_id": "f-1",
                 "record_type": "inferred",
                 "source": "test-model",
-                "evidence_provenance_tier": "model_asserted",
-                "provenance_defaulted": False,
             },
             "score": 0.9,
         }]
-        with mock.patch.object(mnemo_ops, "_get_mnemo_funcs", return_value=(None, lambda **k: raw)):
-            rows = mnemo_ops._mnemo_recall("query", investigation_id="inv-x")
+        finding = {"id": "f-1", "text": raw[0]["content"],
+                   "evidence_provenance_tier": "model_asserted", "provenance_defaulted": False}
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / "inv-x").mkdir()
+            (Path(tmp) / "inv-x" / "findings.jsonl").write_text(json.dumps(finding) + "\n", encoding="utf-8")
+            with mock.patch.object(server, "MEMORY_DIR", Path(tmp)), \
+                    mock.patch.object(mnemo_ops, "_get_mnemo_funcs", return_value=(None, lambda **k: raw)):
+                rows = mnemo_ops._mnemo_recall("query", investigation_id="inv-x")
         self.assertEqual(len(rows), 1)
         self.assertEqual(rows[0]["evidence_provenance_tier"], "model_asserted")
         self.assertFalse(rows[0]["provenance_defaulted"])
 
-    def test_recall_flags_untagged_legacy_row_as_defaulted(self):
+    def test_recall_reads_a_row_without_a_finding_as_unknown(self):
         raw = [{
-            "content": "Legacy finding with no provenance tag.",
+            "content": "Legacy memory with no finding id.",
             "metadata": {
                 "investigation_id": "inv-x",
                 "record_type": "observed",
@@ -124,11 +130,11 @@ class MnemoRecallProvenanceTest(unittest.TestCase):
         with mock.patch.object(mnemo_ops, "_get_mnemo_funcs", return_value=(None, lambda **k: raw)):
             rows = mnemo_ops._mnemo_recall("query", investigation_id="inv-x")
         self.assertEqual(len(rows), 1)
-        # Fails open to the legacy default...
-        self.assertEqual(rows[0]["evidence_provenance_tier"], "tool_verified")
-        # ...but the defaulted flag says this was never actually asserted as
-        # tool_verified, so a caller can tell the two apart.
+        # No stored finding vouches for it: lowest tier, never the legacy tool_verified default.
+        self.assertEqual(rows[0]["evidence_provenance_tier"], "model_asserted")
         self.assertTrue(rows[0]["provenance_defaulted"])
+        self.assertTrue(rows[0]["provenance_unknown"])
+        self.assertFalse(rows[0]["evidence_usable"])
 
 
 if __name__ == "__main__":

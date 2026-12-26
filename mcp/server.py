@@ -5971,6 +5971,8 @@ def _search_resolution_maps(rows: list[dict]) -> tuple[dict[str, str], dict[str,
         _invs_in_results = {str(r.get("investigation_id", "")) for r in rows}
         _invs_in_results.discard("")
         for _inv in _invs_in_results:
+            if recall_filter._safe_child(MEMORY_DIR, _inv) is None:
+                continue  # nothing on disk; the overrides loader below would create the directory
             for _f in _read_jsonl(MEMORY_DIR / _inv / "findings.jsonl"):
                 _fid = str(_f.get("id", ""))
                 if _fid:
@@ -6123,6 +6125,16 @@ def _search_row_is_superseded(row: dict) -> bool:
     return str(row.get("resolution") or "").lower() == "superseded"
 
 
+def _search_provenance_summary(rows: list[dict]) -> dict:
+    """How many returned rows name their finding, carry only a defaulted tier, or have unknown provenance."""
+    return {
+        "rows": len(rows),
+        "identified": sum(1 for r in rows if recall_filter.RecallFilter.row_finding_id(r)),
+        "defaulted": sum(1 for r in rows if provenance_fields(r)["provenance_defaulted"]),
+        "unknown": sum(1 for r in rows if r.get("provenance_unknown")),
+    }
+
+
 def _search_empty_response(
     qdrant: dict,
     mnemo_enabled: bool,
@@ -6145,6 +6157,7 @@ def _search_empty_response(
         "excluded_retracted": excluded_retracted,
         "include_retracted": include_retracted,
         "retraction_filter": retraction_filter or {"status": "ok"},
+        "provenance_summary": _search_provenance_summary([]),
     }
     # rag_required only when Qdrant is down; empty results with Qdrant up is a normal no-match.
     if not qdrant_avail or (qdrant.get("reason") == "qdrant_unavailable"):
@@ -6200,6 +6213,10 @@ def investigation_search(
     Search findings by similarity.
     Resolution order: Mnemosyne recall (primary) → Qdrant semantic/hybrid
     enrichment (secondary, when needed) → local keyword scoring fallback.
+    Mnemosyne rows that cannot be tied to a stored finding (``provenance_unknown``)
+    are listed last and do not count toward ``limit`` when deciding whether to
+    query Qdrant; every filter is applied before that decision.
+    ``provenance_summary`` counts the returned rows.
     A slow cross-session neuromodulation layer may gently bias recall/query
     overfetch limits while preserving the same fail-open retrieval semantics.
 
@@ -6292,9 +6309,25 @@ def investigation_search(
     )
 
     deduped: list[dict] = []
+    unidentified: list[dict] = []  # unknown provenance: listed last, never counted toward limit
     seen: set[str] = set()
 
-    def _add_row(row: dict) -> None:
+    def _row_keys(row: dict) -> set[str]:
+        keys = {"|".join([
+            str(row.get("investigation_id", "")),
+            str(row.get("record_type", "")),
+            str(row.get("source", "")),
+            str(row.get("text", ""))[:220],
+        ])}
+        if recall_filter.RecallFilter.row_finding_id(row):
+            # one finding seen through both lanes is one result
+            keys.add("finding:" + recall_filter.RecallFilter.finding_key(row))
+        return keys
+
+    def _resolutions(rows: list[dict]) -> dict[str, str]:
+        return _search_resolution_maps(rows)[0] if resolution is not None else {}
+
+    def _add_row(row: dict, resolution_map: dict[str, str]) -> None:
         if _quarantine_item(row):  # quarantine rows never count toward limit nor reach the results
             return
         if _rfilter is not None and _rfilter.is_retracted(row):
@@ -6309,19 +6342,22 @@ def investigation_search(
         if _drop_superseded and _search_row_is_superseded(row):
             _excluded_superseded.add(recall_filter.RecallFilter.finding_key(row))
             return
-        key = "|".join([
-            str(row.get("investigation_id", "")),
-            str(row.get("record_type", "")),
-            str(row.get("source", "")),
-            str(row.get("text", ""))[:220],
-        ])
-        if key in seen:
+        if not _search_apply_confidence_floor([row], min_confidence):
             return
-        seen.add(key)
+        if resolution is not None and _search_row_resolution(row, resolution_map) != resolution:
+            return
+        if row.get("provenance_unknown"):
+            unidentified.append(row)
+            return
+        keys = _row_keys(row)
+        if seen & keys:
+            return
+        seen.update(keys)
         deduped.append(row)
 
+    _mnemo_resolutions = _resolutions(mnemo_rows)
     for row in sorted(mnemo_rows, key=lambda r: _safe_float(r.get("score", 0.0), default=0.0), reverse=True):
-        _add_row(row)
+        _add_row(row, _mnemo_resolutions)
 
     qdrant = {"ok": False, "reason": "not_attempted", "results": []}
     _pre_qdrant_count = len(deduped)
@@ -6334,8 +6370,9 @@ def investigation_search(
             min_confidence=min_confidence if min_confidence != "low" else None,
         )
         if qdrant.get("ok"):
+            _qdrant_resolutions = _resolutions(qdrant.get("results", []))
             for row in qdrant.get("results", []):
-                _add_row(row)
+                _add_row(row, _qdrant_resolutions)
                 if len(deduped) >= limit:
                     break
             # Dropped rows took result slots: ask once more with those sources filtered
@@ -6350,17 +6387,22 @@ def investigation_search(
                     min_confidence=min_confidence if min_confidence != "low" else None,
                     exclude_sources=_excluded_sources,
                 )
-                for row in refill.get("results", []) if refill.get("ok") else []:
+                _refill_rows = refill.get("results", []) if refill.get("ok") else []
+                _refill_resolutions = _resolutions(_refill_rows)
+                for row in _refill_rows:
                     if len(deduped) >= limit:
                         break
-                    _add_row(row)
+                    _add_row(row, _refill_resolutions)
 
-    deduped = _search_apply_confidence_floor(deduped, min_confidence)
+    _qdrant_gain = max(0, len(deduped) - _pre_qdrant_count)
+    for row in unidentified:
+        keys = _row_keys(row)
+        if not seen & keys:
+            seen.update(keys)
+            deduped.append(row)
 
-    # Surface each row's resolution and optionally filter by it.
+    # Surface each row's resolution.
     _search_annotate_rows(deduped)
-    if resolution is not None:
-        deduped = [r for r in deduped if r.get("resolution") == resolution]
     for row in deduped:
         text = str(row.get("text") or "")
         if not text:
@@ -6389,7 +6431,6 @@ def investigation_search(
     if qdrant.get("ok"):
         mode = f"mnemo+{qdrant.get('reason')}" if mnemo_rows else str(qdrant.get("reason"))
     try:
-        _qdrant_gain = max(0, len(deduped) - _pre_qdrant_count)
         _routing_signal = 0.0
         if _qdrant_gain > 0:
             _routing_signal = min(0.35, 0.08 * _qdrant_gain)
@@ -6399,9 +6440,11 @@ def investigation_search(
     except Exception as exc:
         logger.debug("investigation_search slow-neuromod update failed (fail-open): %r", exc)
 
+    results = deduped[: max(1, min(limit, 200))]
     return json.dumps({
         "mode": mode,
-        "results": deduped[: max(1, min(limit, 200))],
+        "results": results,
+        "provenance_summary": _search_provenance_summary(results),
         "excluded_retracted": len(_excluded_retracted),
         "excluded_superseded": len(_excluded_superseded),
         "excluded_self_reflection": len(_excluded_reflection),
