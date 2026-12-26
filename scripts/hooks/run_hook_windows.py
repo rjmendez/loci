@@ -14,7 +14,8 @@ A variable already set in the environment is never overwritten; [hooks.env] wins
 over the defaults set here.
 
 No WSL home, or a script that cannot be reached, is not an error: the wrapper
-prints a warning as hook context and exits 0.
+prints a warning as hook context and exits 0. For pre_llm_grounding.py it also
+adds a hook_unreachable row to that hook's injection log (HOOK_USE_LOG=0 to not).
 """
 import json
 import os
@@ -22,9 +23,16 @@ import subprocess
 import sys
 import time
 import tomllib
+from datetime import datetime, timezone
 from pathlib import Path
 
 USAGE = "usage: run_hook_windows.py <script.py> [subagent]"
+
+# The hook's injection log; same path, size and rotation as in pre_llm_grounding.py.
+# This file is installed alone, so it cannot import them.
+LOGGED_SCRIPT = "pre_llm_grounding.py"
+USE_LOG_MAX_BYTES = 8 * 1024 * 1024
+USE_LOG_KEEP = 4
 
 
 def _table(parent: dict, name: str) -> dict:
@@ -67,6 +75,43 @@ def hook_env(config: dict, wsl_home: str) -> dict:
     return env
 
 
+def log_unreachable(env: dict, subagent: bool) -> None:
+    """One injection-log row for a turn the hook never ran. Every error is swallowed."""
+    try:
+        memory_dir = env.get("LOCI_MEMORY_DIR")
+        if not memory_dir or env.get("HOOK_USE_LOG", "1").strip() == "0":
+            return
+        path = Path(memory_dir).parent / "instrumentation" / "memory_use_hook.jsonl"
+        line = (json.dumps({
+            "schema": 1,
+            "ts": datetime.now(timezone.utc).isoformat(),
+            "event": "hook_unreachable",
+            "event_id": os.urandom(8).hex(),
+            "session": "",      # stdin, which names it, is not read here
+            "host_event": "SubagentStart" if subagent else "UserPromptSubmit",
+        }, separators=(",", ":")) + "\n").encode("utf-8")
+        path.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            size = path.stat().st_size
+            if size and size + len(line) > USE_LOG_MAX_BYTES:
+                for n in range(USE_LOG_KEEP - 1, 0, -1):
+                    older = path.with_name(f"{path.name}.{n}")
+                    if older.exists():
+                        os.replace(older, path.with_name(f"{path.name}.{n + 1}"))
+                os.replace(path, path.with_name(f"{path.name}.1"))
+        except OSError:
+            pass    # no file yet, or a reader holds one open: append anyway
+        flags = (os.O_WRONLY | os.O_APPEND | os.O_CREAT
+                 | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0))
+        fd = os.open(path, flags, 0o666)
+        try:
+            os.write(fd, line)
+        finally:
+            os.close(fd)
+    except Exception:
+        pass
+
+
 def warn_unavailable(subagent: bool, reason: str, note: str) -> int:
     print(json.dumps({"hookSpecificOutput": {
         "hookEventName": "SubagentStart" if subagent else "UserPromptSubmit",
@@ -89,6 +134,8 @@ def main(argv: list[str]) -> int:
     config = load_config()
     wsl_home = os.environ.get("LOCI_HOOK_WSL_HOME") or _table(config, "hooks").get("wsl_home")
     if not isinstance(wsl_home, str) or not wsl_home:
+        if argv[0] == LOGGED_SCRIPT:
+            log_unreachable(hook_env(config, ""), subagent)
         return warn_unavailable(
             subagent,
             "no WSL home is configured (set LOCI_HOOK_WSL_HOME or [hooks] wsl_home in ~/.loci/backends.toml)",
@@ -109,6 +156,8 @@ def main(argv: list[str]) -> int:
             break
         time.sleep(0.5)
     else:
+        if argv[0] == LOGGED_SCRIPT:
+            log_unreachable(env, subagent)
         return warn_unavailable(
             subagent,
             "the hook script is unreachable at " + script + " (WSL share not mounted?)",
