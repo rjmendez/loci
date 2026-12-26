@@ -91,6 +91,35 @@ What happens to a rewrite:
 - Any other proven goal that asks the same question (older, in another lane, at another place) never closes a
   rewrite: the slate marks it `CHECK FIRST` for a person, and the rewrite counts as `check`.
 
+### Review list and proposals
+
+Each draft also holds `review_top.jsonl`, at most 10 items: the `label` rows first, then the rewrite requests that name
+exactly one candidate file, fewest reasons first. Each item carries `paste`, the line to paste, with the judgement left
+empty (`is`, `why`, `question`, `acceptance`, `proposed_by`, and the symbol after the file name): pasted unfilled, it
+is refused.
+
+A narrow goal written by an agent session is a proposal until a person accepts it:
+
+1. Write `<data-dir>/proposed/rewrites/<draft>.jsonl`, at most 10 lines, each a rewrite line with `proposed_by`, for
+   requests of that draft. next-slate, recall and the scorecard never read this folder.
+2. `python -m mlops.artex_distill next-slate --data-dir D --check-proposed <draft>` checks every line
+   (`rewrites.problems` and `readiness.assess` against `<data-dir>/inputs/staging/<lane>.jsonl`). stdout carries line
+   numbers and codes. Exit 0 all pass, 1 one is refused. A lane without a manifest refuses with `no_staging_manifest`;
+   write one with `stage-manifest` from the source folder first.
+3. A person reads them and runs
+   `python -m mlops.artex_distill rewrites accept <draft> --data-dir D --lines 1 3 --by NAME`. The checks run again;
+   the passing lines are copied to `<data-dir>/inputs/rewrites/<draft>.jsonl` with `accepted_by`. A refused line is
+   never copied (exit 1).
+
+Besides the codes above, a proposal is refused with `bad_line`, `no_proposed_by`, `not_requested` (its `original` is
+no request of the draft), `no_staging_manifest`, `duplicate_question`, `not_plain_text` or `no_such_line`. None of
+these commands runs an extract or submits a goal.
+
+`<data-dir>/next_slate/history.jsonl` gets a row per draft, and another when checking or accepting changes its counts
+(the last row of a draft is its state): `draft`, `ready`, `labels_open`, `labels_answered`, `rewrites_requested`,
+`eligible_one_file`, `lanes_with_manifest`, `proposed`, `accepted`, `rejected_by_readiness` (proposed lines refused,
+for any reason) and `unanswered_worse` (recorded worse scorecard verdicts without a `[[response]]`).
+
 Known limits of the word rules, found by reading the live candidates:
 
 - "Report X, including A and B" reads as several questions, even when it is one listing question.

@@ -37,6 +37,12 @@ All ARTEX text is model output quoting target data. It is redacted, stripped of 
 one line and cut before it reaches a file; stdout carries counts and hashes only.
 
 Unchanged content writes nothing. A draft folder that exists is never changed or deleted, whatever is in it.
+
+``review_top.jsonl`` is the short list of a draft: at most ``REVIEW_TOP`` items, ``label`` rows first, then the
+requests that name exactly one candidate file, fewest reasons first, each with the line to paste. ``--check-proposed``
+checks the narrow goals proposed for a draft (rewrites.py); only an accepted one is ever read here.
+``<data-dir>/next_slate/history.jsonl`` gets a row when a draft is written, and again when checking or accepting
+changes its counts: the last row of a draft is its state.
 """
 from __future__ import annotations
 
@@ -59,8 +65,8 @@ from .errors import ArtexDistillError
 from .extract_artex import fetch, psql_argv
 from .gate import load_gate
 from .ingest import _int, serves
-from .rewrites import (AMBIGUOUS, LABEL, MARK, Links, Rewrite, claim_key, lanes_by_node, load as load_rewrites,
-                       load_staged, problems as rewrite_problems)
+from .rewrites import (AMBIGUOUS, LABEL, MARK, Links, Rewrite, check_proposed, claim_key, draft_dir, lanes_by_node,
+                       load as load_rewrites, load_staged, problems as rewrite_problems, proposal_lines, proposal_path)
 from .rows_common import dumps
 
 SCHEMA = "artex-next-slate/v1"
@@ -68,6 +74,7 @@ ENDED = ("done", "timeout", "failed")          # task states that need no cancel
 RECORDED = "recorded_activity"
 ENDED_CLASSES = frozenset((*recall.ENDINGS, recall.ENDING_UNSTATED))     # also valid in a [[change]]
 CANDIDATE_FILES = 10
+REVIEW_TOP = 10
 QUESTION_CHARS = 1000
 ACCEPTANCE_CHARS = 1000
 ANCHOR_CHARS = 300
@@ -659,6 +666,31 @@ def no_effect(items: list[Item], pol: Policy) -> list[int]:
                   if (got.get(i) != "answered" if said == "answered" else got.get(i) not in ("run", "held", "split")))
 
 
+def review_top(items: list[Item], requests: list[Mapping]) -> list[dict]:
+    """What a person reads first. A label row needs one verdict; a request with one candidate file needs one narrow
+    goal. The line to paste leaves the judgement empty: pasted as it is, it is refused."""
+    out = [{"kind": "label", "artex_goal": it.goal.id, "artex_task": it.goal.task, "lane": it.goal.lane,
+            "question": clean(it.goal.question, QUESTION_CHARS), "to": "next_slate.toml (the file --config names)",
+            "paste": f'[[verdict]]\ngoal = {it.goal.id}\nis = ""\nwhy = ""\n'}
+           for it in items if it.disposition == "label"]
+
+    def codes(r: Mapping) -> list[str]:
+        return [x["code"] for part in (r, *r["returned"]) for x in part["not_ready"]]
+    seen = set()
+    for r in sorted((r for r in requests if len(r["candidate_files"]) == 1),
+                    key=lambda r: (len(codes(r)), r["write"]["line"]["original"])):
+        original, file = r["write"]["line"]["original"], r["candidate_files"][0]["file"]
+        if original in seen:
+            continue
+        seen.add(original)
+        line = {"original": original, "question": "", "path": f"{file}:", "acceptance": "", "proposed_by": ""}
+        out.append({"kind": "rewrite", "artex_goal": original, "artex_task": r["artex_task"], "lane": r["lane"],
+                    "question": r["question"], "candidate_file": file, "reasons": codes(r),
+                    "to": "<data-dir>/proposed/rewrites/<draft>.jsonl, <draft> being this folder's name",
+                    "paste": json.dumps(line, ensure_ascii=False)})
+    return out[:REVIEW_TOP]
+
+
 def _jsonl(rows: Iterable[Mapping]) -> bytes:
     return "".join(dumps(r) + "\n" for r in rows).encode("utf-8")
 
@@ -832,6 +864,8 @@ def render(items: list[Item], pairs: list[dict], graph: Graph, pol: Policy, stag
     known = {name for name, _ in recall.REDACTIONS}
     redacted = Counter(m if m in known else "other" for b in files.values()
                        for m in re.findall(r"\[REDACTED:(\w+)\]", b.decode("utf-8")))
+    # added after the count: it repeats text the files above already hold
+    files["review_top.jsonl"] = _jsonl(review_top(items, sorted(requests, key=lambda r: r["original"])))
     return files, {
         "candidates": {"open": sum(not (it.goal.weak or it.goal.ending) for it in items),
                        "weak_proof": sum(it.goal.weak for it in items),
@@ -847,6 +881,9 @@ def render(items: list[Item], pairs: list[dict], graph: Graph, pol: Policy, stag
                                                      for s in ("new", "check", "returned", "asked", "answered")},
                      "waiting": len(graph.rewrites) - sum(len(it.parts) for it in items)},
         "verdicts_without_effect": no_effect(items, pol), "anchors": ANCHOR_NOTE,
+        # goals that would wait for a label if a person had not given the verdict
+        "labels_answered": sum(bool(it.goal.said) and unlabelled(replace(it.goal, said=""), graph.facts[it.goal.id])
+                               for it in items),
         "uncertain_pairs": len(pairs), "redactions": dict(sorted(redacted.items()))}
 
 
@@ -891,6 +928,81 @@ def publish(out_root: Path, files: Mapping[str, bytes], body: Mapping, now: date
     return dict(man, written=True, dir=name)
 
 
+# ------------------------------------------------------------------ history and proposals
+
+def _objects(path: Path) -> list[dict]:
+    """The JSON objects of a file's lines; [] when there is no file, and a damaged line is none."""
+    try:
+        lines = path.read_text(encoding="utf-8", errors="replace").split("\n")
+    except FileNotFoundError:
+        return []
+    out = []
+    for line in lines:
+        try:
+            row = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(row, dict):
+            out.append(row)
+    return out
+
+
+def _unanswered_worse(data_dir: Path, responses: Iterable[Mapping]) -> int:
+    """Worse verdicts the scorecard has recorded that no [[response]] answers."""
+    from . import scorecard                                    # it imports this module lazily too
+    records, _ = scorecard._read_jsonl(data_dir / "scorecard" / "verdicts.jsonl", scorecard._good_verdict)
+    first: dict[tuple, dict] = {}
+    for v in records:                                          # the first look of (build, kind) is the one that counts
+        first.setdefault((v["new"], v["kind"]), dict(v, state="judged"))
+    return len(scorecard.unanswered_worse(list(first.values()), list(responses), {}))
+
+
+def history_row(data_dir: Path, draft: str, responses: Iterable[Mapping]) -> dict:
+    data_dir = Path(data_dir)
+    folder = draft_dir(data_dir, draft)
+    man = json.loads((folder / "manifest.json").read_text(encoding="utf-8"))
+    requests = _objects(folder / "rewrite.jsonl")
+    proposed = proposal_lines(data_dir, draft)
+    return {"draft": draft, "ready": man["slate"]["ready"], "labels_open": man["dispositions"]["label"],
+            "labels_answered": man.get("labels_answered"),     # None: a draft from before it was counted
+            "rewrites_requested": len(requests),
+            "eligible_one_file": sum(len(r["candidate_files"]) == 1 for r in requests),
+            "lanes_with_manifest": len(load_staged(data_dir / "inputs" / "staging")),
+            "proposed": len(proposed),
+            "accepted": sum(bool(r.get("accepted_by")) for r in _objects(data_dir / "inputs" / "rewrites" / f"{draft}.jsonl")),
+            "rejected_by_readiness": sum(bool(c.codes) for c in check_proposed(data_dir, draft)) if proposed else 0,
+            "unanswered_worse": _unanswered_worse(data_dir, responses)}
+
+
+def record_history(data_dir: Path, draft: str, builds: Path) -> bool:
+    """Append the draft's row to next_slate/history.jsonl, unless its last row there says the same."""
+    from . import scorecard
+    row = history_row(data_dir, draft, scorecard.load_responses(builds))
+    path = Path(data_dir) / "next_slate" / "history.jsonl"
+    last = [r for r in _objects(path) if r.get("draft") == draft][-1:]
+    if last == [row]:
+        return False
+    scorecard._append_jsonl(path, [row])
+    return True
+
+
+def run_check_proposed(a) -> tuple[dict, int]:
+    """(codes and counts, exit code): 0 every proposal passes, 1 one is refused. Reads files only."""
+    if a.stage_manifest or a.rewrites:
+        raise ArtexDistillError("--check-proposed reads <data-dir>/inputs only: leave out --stage-manifest and --rewrites")
+    draft = a.check_proposed
+    draft_dir(a.data_dir, draft)
+    if not proposal_lines(a.data_dir, draft):
+        raise ArtexDistillError(f"no proposals: {proposal_path(a.data_dir, draft).name} is missing or empty")
+    checked = check_proposed(a.data_dir, draft)
+    failed = sum(bool(c.codes) for c in checked)
+    out = {"schema": "artex-rewrite-check/v1", "draft": draft, "proposed": len(checked), "passed": len(checked) - failed,
+           "failed": failed, "lines": [{"line": c.line, "original": c.row.original if c.row else None, "lane": c.lane,
+                                        "problems": list(c.codes)} for c in checked],
+           "history_appended": record_history(a.data_dir, draft, a.builds)}
+    return out, 1 if failed else 0
+
+
 def add_parser(sub) -> None:
     p = sub.add_parser("next-slate", help="open and weakly proven goals -> a slate to review (submits nothing)")
     p.add_argument("--data-dir", required=True, type=Path, help="writes <data-dir>/next_slate/<date>_<sha8>/")
@@ -901,6 +1013,10 @@ def add_parser(sub) -> None:
     p.add_argument("--rewrites", type=Path, help="narrow goals written by hand (default <data-dir>/inputs/rewrites)")
     p.add_argument("--stage-manifest", action="append", default=[], metavar="LANE=FILE",
                    help="staging manifest of a lane: a goal whose file it does not list is not ready")
+    p.add_argument("--check-proposed", metavar="DRAFT",
+                   help="check <data-dir>/proposed/rewrites/DRAFT.jsonl and nothing else: no extract, no draft")
+    p.add_argument("--builds", type=Path, default=CONFIG_DIR / "scorecard_builds.toml",
+                   help="whose [[response]] tables answer worse verdicts (counted in history.jsonl)")
     p.add_argument("--distro", default="Debian")
     p.add_argument("--container", default="artex-postgres-1")
     p.add_argument("--timeout", type=float, default=120.0, help="seconds per extract query")
@@ -925,4 +1041,7 @@ def run(a, runner) -> dict:
     body.update(config_sha256=pol.sha256,
                 tasks_without_lane=sorted({g.task for g in graph.goals.values()} - set(pol.lane_of)),
                 source_slates={"read": len(paths), "no_lane": sum(p.name not in pol.slate_lane for p in paths)})
-    return publish(Path(a.data_dir) / "next_slate", files, body, datetime.now())     # local day, as scheduled.py
+    out = publish(Path(a.data_dir) / "next_slate", files, body, datetime.now())      # local day, as scheduled.py
+    if out["written"]:
+        record_history(a.data_dir, out["dir"], a.builds)
+    return out
