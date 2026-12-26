@@ -7,8 +7,10 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import subprocess
 import sys
+from datetime import datetime, timedelta
 from pathlib import Path
 
 import pytest
@@ -150,3 +152,93 @@ def test_bad_arguments_print_usage_and_run_nothing(tmp_path, args):
     assert proc.returncode == 1
     assert proc.stdout == ""
     assert proc.stderr.strip() == "usage: run_hook_windows.py <script.py> [subagent]"
+
+
+# ---------------------------------------------------------------------------
+# the hook's injection log, written for turns the hook never ran
+# ---------------------------------------------------------------------------
+
+HOOK = "pre_llm_grounding.py"
+
+
+def _log(home: Path) -> Path:
+    return home / ".loci" / "instrumentation" / "memory_use_hook.jsonl"
+
+
+def _one_row(path: Path) -> dict:
+    [line] = path.read_text("utf-8").splitlines()
+    row = json.loads(line)
+    assert re.fullmatch(r"[0-9a-f]{16}", row.pop("event_id"))
+    assert datetime.fromisoformat(row.pop("ts")).utcoffset() == timedelta(0)
+    return row
+
+
+def _unreachable(event: str) -> dict:
+    return {"schema": 1, "event": "hook_unreachable", "session": "", "host_event": event}
+
+
+@pytest.mark.parametrize("configured", [False, True])
+@pytest.mark.parametrize("extra,event", [((), "UserPromptSubmit"), (("subagent",), "SubagentStart")])
+def test_each_fail_open_turn_writes_one_hook_unreachable_row(tmp_path, configured, extra, event):
+    env = {"LOCI_HOOK_WSL_HOME": str(_wsl_home(tmp_path / "wsl"))} if configured else {}
+    proc = _run(tmp_path, HOOK, *extra, env=env)
+    assert proc.returncode == 0
+    assert json.loads(proc.stdout)["hookSpecificOutput"]["hookEventName"] == event
+    assert _one_row(_log(tmp_path)) == _unreachable(event)
+
+
+def test_the_row_goes_beside_the_memory_dir_in_the_environment(tmp_path):
+    memory = tmp_path / "data" / "memory-sessions"
+    _run(tmp_path, HOOK, env={"LOCI_MEMORY_DIR": str(memory)})
+    assert _one_row(tmp_path / "data" / "instrumentation" / "memory_use_hook.jsonl") == (
+        _unreachable("UserPromptSubmit"))
+    assert not _log(tmp_path).exists()
+
+
+def test_a_hook_that_runs_gets_no_row_from_the_wrapper(tmp_path):
+    wsl = _wsl_home(tmp_path / "wsl")
+    (wsl / ".claude" / "hooks" / HOOK).write_text("print('ran')\n", encoding="utf-8")
+    proc = _run(tmp_path, HOOK, env={"LOCI_HOOK_WSL_HOME": str(wsl)})
+    assert proc.stdout == "ran\n"
+    assert not _log(tmp_path).exists()
+
+
+def test_another_scripts_fail_open_is_not_an_injection_turn(tmp_path):
+    proc = _run(tmp_path, "pre_tool_grounding.py")
+    assert proc.returncode == 0
+    assert not _log(tmp_path).exists()
+
+
+@pytest.mark.parametrize("where", ["environment", "config"])
+def test_hook_use_log_0_writes_no_row(tmp_path, where):
+    env = {}
+    if where == "environment":
+        env = {"HOOK_USE_LOG": "0"}
+    else:
+        _config(tmp_path, '[hooks.env]\nHOOK_USE_LOG = "0"\n')
+    proc = _run(tmp_path, HOOK, env=env)
+    assert proc.returncode == 0
+    assert not _log(tmp_path).exists()
+
+
+def test_an_unwritable_log_still_fails_open(tmp_path):
+    _log(tmp_path).mkdir(parents=True)
+    proc = _run(tmp_path, HOOK)
+    assert proc.returncode == 0
+    assert json.loads(proc.stdout) == _warning("UserPromptSubmit", NO_HOME)
+    assert proc.stderr.strip() == "run_hook: no WSL home configured, failing open"
+
+
+def test_the_wrapper_rotates_past_8_mib_and_keeps_4(tmp_path):
+    log = _log(tmp_path)
+    log.parent.mkdir(parents=True)
+    log.write_bytes(b"x" * 8388608)
+    for n in range(1, 5):
+        log.with_name(f"{log.name}.{n}").write_text(f"old {n}", encoding="utf-8")
+    _run(tmp_path, HOOK)
+    assert _one_row(log) == _unreachable("UserPromptSubmit")
+    assert sorted(p.name for p in log.parent.iterdir()) == [log.name] + [
+        f"{log.name}.{n}" for n in range(1, 5)]
+    assert log.with_name(f"{log.name}.1").stat().st_size == 8388608
+    assert [log.with_name(f"{log.name}.{n}").read_text("utf-8") for n in range(2, 5)] == [
+        "old 1", "old 2", "old 3"]

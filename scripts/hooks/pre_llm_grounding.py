@@ -34,6 +34,10 @@ v3 changes vs v2:
 Revocation (see revocation.py): retracted and superseded rows are filtered out of the
 Qdrant searches, then checked against the canonical list built by
 scripts/build_revocation_list.py.
+
+Injection log: each Claude Code turn appends a turn_start and a turn_end row to
+<LOCI_MEMORY_DIR>/../instrumentation/memory_use_hook.jsonl -- ids, text hashes,
+scores and counts, never prompt or memory text. HOOK_USE_LOG=0 turns it off.
 """
 from __future__ import annotations
 
@@ -49,6 +53,7 @@ import time
 import urllib.request
 import urllib.error
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Optional
 
@@ -213,6 +218,15 @@ EXCLUDE_SOURCES_MNEMOSYNE = revocation.parse_sources(
 # server does not write to.
 _MEMORY_DIR = os.environ.get("LOCI_MEMORY_DIR", "")
 REVOCATION_LIST_PATH = revocation.list_path(_MEMORY_DIR) if _MEMORY_DIR else None
+
+# Injection log, beside the server's memory_use.jsonl. Like the list above it is
+# never derived from "~".
+USE_LOG_ENABLED = os.environ.get("HOOK_USE_LOG", "1").strip() != "0"
+USE_LOG_PATH = (Path(_MEMORY_DIR).parent / "instrumentation" / "memory_use_hook.jsonl"
+                if _MEMORY_DIR else None)
+USE_LOG_MAX_BYTES = 8 * 1024 * 1024
+USE_LOG_KEEP = 4                # rotated files kept beside the live one
+USE_LOG_MAX_CANDIDATES = 16
 
 # Must sum to 1.0.
 RANKER_W_RELEVANCE = _env_num("HOOK_RANKER_W_RELEVANCE", 0.50)
@@ -418,12 +432,16 @@ _IDLESS_COLLECTIONS = ("mnemosyne", "mnemosyne_sa", "mnemosyne_beam")
 
 
 def drop_revoked(hits: list[dict],
-                 revocation_list: Optional[tuple] = None) -> tuple[list[dict], str]:
+                 revocation_list: Optional[tuple] = None,
+                 dropped: Optional[dict] = None) -> tuple[list[dict], str]:
     """Drop the hits the canonical list revokes. Returns ``(kept, list status)``.
 
     Status is ``ok``, ``stale``, ``missing`` or ``off``. Unless it is ``ok``, a kept
     id-less hit is marked ``retraction_unknown``. Text hashes are never applied to a
     hit that has an id: a live finding may repeat a retracted one's words.
+
+    ``dropped``, when given, has its ``retracted``, ``superseded`` and ``text_match``
+    counts raised for the hits removed here.
     """
     if not REVOCATION_FILTER:
         return list(hits), "off"
@@ -433,11 +451,16 @@ def drop_revoked(hits: list[dict],
         payload = h.get("payload") or {}
         finding_ids = [str(v) for v in (payload.get("id"), payload.get("finding_id")) if v]
         point_id = str(h.get("point_id") or "")
-        if any(i in data["ids"] for i in finding_ids + [point_id]):
+        listed = next((i for i in finding_ids + [point_id] if i in data["ids"]), None)
+        if listed is not None:
+            if dropped is not None:
+                dropped["superseded" if data["ids"][listed] == "s" else "retracted"] += 1
             continue
         if not finding_ids and (h.get("collection") in _IDLESS_COLLECTIONS or not point_id):
             text = str(h.get("content") or "").strip()
             if revocation.text_hash(text) in data["text_hashes"]:
+                if dropped is not None:
+                    dropped["text_match"] += 1
                 continue
             if status != "ok":
                 h = {**h, "retraction_unknown": True}
@@ -560,6 +583,147 @@ def _write_atomic(path: Path, text: str) -> None:
                 pass
 
 
+# ── injection log ─────────────────────────────────────────────────────────────
+# Read by the memory-use fold. Nothing here may raise into main() or change the block.
+
+def _rotate_log(path: Path) -> None:
+    """``name`` -> ``name.1`` -> ... -> ``name.<USE_LOG_KEEP>``; the oldest is replaced."""
+    for n in range(USE_LOG_KEEP - 1, 0, -1):
+        older = path.with_name(f"{path.name}.{n}")
+        if older.exists():
+            os.replace(older, path.with_name(f"{path.name}.{n + 1}"))
+    os.replace(path, path.with_name(f"{path.name}.1"))
+
+
+def _append_log_row(path: Path, row: dict) -> None:
+    """Append one row with a single non-blocking write. Every error is swallowed."""
+    try:
+        line = (json.dumps(row, separators=(",", ":")) + "\n").encode("utf-8")
+        path.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            size = path.stat().st_size
+            if size and size + len(line) > USE_LOG_MAX_BYTES:
+                _rotate_log(path)
+        except OSError:
+            pass    # no file yet, or a reader holds one open: append anyway
+        flags = (os.O_WRONLY | os.O_APPEND | os.O_CREAT
+                 | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0))
+        fd = os.open(path, flags, 0o666)
+        try:
+            os.write(fd, line)
+        finally:
+            os.close(fd)
+    except Exception:
+        pass
+
+
+def _log_number(value) -> Optional[float]:
+    try:
+        number = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return round(number, 4) if math.isfinite(number) else None
+
+
+def _log_candidate(hit: dict, rank: Optional[int], now_ts: float) -> dict:
+    """One candidate as ids, a text hash and numbers. ``rank`` is its line in the
+    block, None when it was not injected. ``ph`` is the pheromone share of ``ms``."""
+    payload = hit.get("payload") or {}
+    collection = str(hit.get("collection") or "")
+    # A loci_memory point id is the finding id; other collections have their own ids.
+    finding_id = hit.get("point_id") if collection == "loci_memory" else payload.get("finding_id")
+    return {
+        "c": collection,
+        "id": str(finding_id or ""),
+        "inv": str(payload.get("investigation_id") or ""),
+        "src": str(payload.get("source") or ""),
+        "tier": str(payload.get("evidence_provenance_tier") or ""),
+        "th": revocation.text_hash(str(hit.get("content") or "").strip()),
+        "s": _log_number(hit.get("score")),
+        "ms": _log_number(hit.get("_ms_score")),
+        "ph": _log_number(PHERO_BETA * math.log1p(_effective_pheromone(payload, now_ts))),
+        "sel": rank is not None,
+        "rank": rank,
+        "explored": bool(hit.get("_explored")),
+    }
+
+
+class _TurnLog:
+    """The two rows of one turn. main() fills the fields as it goes."""
+
+    def __init__(self, host_event: str, session_id: str, subagent: bool):
+        # Only the Claude Code events are in the row schema; a Hermes turn is not logged.
+        logged = USE_LOG_ENABLED and host_event in _CLAUDE_CONTEXT_EVENTS
+        self.path = USE_LOG_PATH if logged else None
+        if logged and self.path is None:
+            print("pre_llm_grounding: LOCI_MEMORY_DIR is not set, injection log off",
+                  file=sys.stderr)
+        self.host_event = host_event
+        self.event_id = os.urandom(8).hex()
+        self.session = (hashlib.sha256(session_id.encode("utf-8", "replace")).hexdigest()[:16]
+                        if session_id else "")
+        # A subagent has no use observer: its rows are never in a use denominator.
+        self.observer = host_event == "UserPromptSubmit" and not subagent
+        self.list_status = ""       # stays "" on a turn that never consulted the list
+        # "source" stays empty: rows the Qdrant filter excludes never reach the hook.
+        self.dropped: dict = {"retracted": 0, "superseded": 0, "text_match": 0, "source": {}}
+        self.fallback = False
+        self.epsilon = 0.0          # exploration probability of this turn's selection
+        self.pool: list[dict] = []  # the hits selection chose from
+        self.rendered: list[dict] = []  # the hits that became lines, in line order
+
+    def _row(self, event: str) -> dict:
+        return {
+            "schema": 1,
+            "ts": datetime.now(timezone.utc).isoformat(),
+            "event": event,
+            "event_id": self.event_id,
+            "session": self.session,
+            "host_event": self.host_event,
+        }
+
+    def _candidates(self) -> list[dict]:
+        """At most USE_LOG_MAX_CANDIDATES of the pool, in pool order: the injected
+        ones first claim a place, then an explored one, then the best ranked."""
+        ranks = {id(h): n for n, h in enumerate(self.rendered)}
+        claim = sorted(range(len(self.pool)), key=lambda i: (
+            id(self.pool[i]) not in ranks, not self.pool[i].get("_explored"), i))
+        now_ts = time.time()
+        return [_log_candidate(self.pool[i], ranks.get(id(self.pool[i])), now_ts)
+                for i in sorted(claim[:USE_LOG_MAX_CANDIDATES])]
+
+    def start(self) -> None:
+        if self.path is not None:
+            _append_log_row(self.path, self._row("turn_start"))
+
+    def end(self, outcome: str, reason: str = "") -> None:
+        if self.path is None:
+            return
+        try:
+            try:
+                hook_sha = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()[:12]
+            except OSError:
+                hook_sha = ""
+            row = {
+                **self._row("turn_end"),
+                "observer": self.observer,
+                "hook_sha": hook_sha,
+                "arm": "A",
+                "ranker": "v3",
+                "block_format": 1,
+                "outcome": outcome,
+                "reason": reason,
+                "revocation": {"list": self.list_status, "dropped": self.dropped},
+                "fallback": self.fallback,
+                "epsilon": self.epsilon,
+                "pool_size": len(self.pool),
+                "candidates": self._candidates(),
+            }
+        except Exception:
+            return
+        _append_log_row(self.path, row)
+
+
 # ── helpers ───────────────────────────────────────────────────────────────────
 
 def _load_rules_summary() -> str:
@@ -652,6 +816,7 @@ def _mmr_select(hits: list[dict], top_k: int) -> list[dict]:
                 and len(remaining) > 1
                 and _random.random() < PHERO_EPSILON):
             best = _random.choice(remaining)
+            best["_explored"] = True
         elif not selected:
             best = max(remaining, key=lambda h: h["_ms_score"])
         else:
@@ -739,13 +904,15 @@ def _clean_content(content: str) -> str:
 
 
 def _format_results(hits: list[dict], query: str, used_fallback: bool,
-                    unreachable: int = 0, searched: int | None = None) -> str:
+                    unreachable: int = 0, searched: int | None = None,
+                    rendered: Optional[list] = None) -> str:
     """Render the recall block. ``unreachable`` is the number of collections whose
     search failed this turn; the header states real coverage, because the model is
     asked to trust it as "this is what memory holds". ``searched`` overrides
     len(COLLECTIONS) for a caller that queries a subset — the subagent path below
     searches loci_memory only, and claiming all of COLLECTIONS answered is the same
-    kind of over-statement as hiding an outage."""
+    kind of over-statement as hiding an outage. ``rendered``, when given, receives
+    the hits that became lines."""
     lines = []
     seen = set()
     for h in hits:
@@ -762,6 +929,8 @@ def _format_results(hits: list[dict], query: str, used_fallback: bool,
         score = h["score"]
         unknown = "|retraction status unknown" if h.get("retraction_unknown") else ""
         lines.append(f"[{col}|{score:.2f}{unknown}] {content}")
+        if rendered is not None:
+            rendered.append(h)
         if len(lines) >= RECALL_TOP_K:
             break
 
@@ -850,16 +1019,23 @@ def main() -> None:
         user_message = ""
     msg_stripped = user_message.strip()
 
+    log = _TurnLog(event_name, str(payload.get("session_id") or extra.get("task_id") or ""),
+                   is_subagent)
+    log.start()
+
     if not msg_stripped:
+        log.end("skipped", "no_prompt")
         sys.exit(0)
 
     # Set HOOK_GROUND_AUTOMATED=1 to ground these too.
     if _AUTOMATED_RE.match(msg_stripped) and not os.environ.get("HOOK_GROUND_AUTOMATED"):
+        log.end("skipped", "automated")
         sys.exit(0)
 
     if msg_stripped.startswith("/"):
         cmd = msg_stripped.split()[0].lower()
         if cmd in NAVIGATION_SLASH_COMMANDS:
+            log.end("skipped", "navigation")
             sys.exit(0)
 
     # No length guard: "fix the bug" is 13 chars and still needs grounding.
@@ -869,6 +1045,7 @@ def main() -> None:
         rules_summary = _load_rules_summary()
         _emit_context((GROUNDING_DIRECTIVE + "\n\n" + rules_summary)
                       if rules_summary else GROUNDING_DIRECTIVE)
+        log.end("skipped", "inject_off")
         return
 
     # ── Lightweight subagent path ─────────────────────────────────────────────
@@ -888,18 +1065,21 @@ def main() -> None:
                     sub_hits = _beam_fallback(intent)
                     sub_used_fallback = True
                 sub_hits = [h for h in sub_hits if h["importance"] >= MIN_IMPORTANCE]
-                sub_hits, _ = drop_revoked(sub_hits)
+                sub_hits, log.list_status = drop_revoked(sub_hits, dropped=log.dropped)
                 _sub_ts = time.time()
                 for h in sub_hits:
                     h["_ms_score"] = _multi_signal_score(h, _sub_ts)
-                sub_hits = sorted(sub_hits, key=lambda h: h["_ms_score"], reverse=True)[:2]
+                log.pool = sorted(sub_hits, key=lambda h: h["_ms_score"], reverse=True)
+                sub_hits = log.pool[:2]
             else:
-                sub_hits, _ = drop_revoked(_beam_fallback(intent))
+                sub_hits, log.list_status = drop_revoked(_beam_fallback(intent),
+                                                         dropped=log.dropped)
+                log.pool = sub_hits
                 sub_used_fallback = True
 
         if sub_hits:
             recall_block = _format_results(sub_hits, intent, sub_used_fallback,
-                                           searched=1)
+                                           searched=1, rendered=log.rendered)
         elif QDRANT_URL and not sub_used_fallback:
             # The search answered and nothing matched: a genuine miss, not an outage.
             recall_block = GROUNDING_DIRECTIVE
@@ -913,6 +1093,13 @@ def main() -> None:
         rules_summary = _load_rules_summary()
         context = (recall_block + "\n\n" + rules_summary) if rules_summary else recall_block
         _emit_context(context)
+        log.fallback = sub_used_fallback
+        if log.rendered:
+            log.end("injected")
+        elif sub_hits or (QDRANT_URL and not sub_used_fallback):
+            log.end("no_match")
+        else:
+            log.end("unavailable")
         return
 
     # ── v3: embed → parallel Qdrant fan-out (main session) ───────────────────
@@ -921,7 +1108,8 @@ def main() -> None:
     failed = 0
 
     if vector is None:
-        hits, _ = drop_revoked(_beam_fallback(intent))
+        hits, log.list_status = drop_revoked(_beam_fallback(intent), dropped=log.dropped)
+        log.pool = hits
         used_fallback = True
         if not hits:
             # Memory is dark this turn: warn visibly rather than proceeding ungrounded.
@@ -935,6 +1123,8 @@ def main() -> None:
             rules_summary = _load_rules_summary()
             context = (warning + "\n\n" + rules_summary) if rules_summary else warning
             _emit_context(context)
+            log.fallback = True
+            log.end("unavailable")
             return
     else:
         all_hits, failed = search_filtered(vector)
@@ -994,7 +1184,8 @@ def main() -> None:
                 pass
 
         # Before selection, so a revoked hit does not take a slot.
-        hits, _ = drop_revoked(hits)
+        hits, log.list_status = drop_revoked(hits, dropped=log.dropped)
+        log.pool, log.epsilon = hits, PHERO_EPSILON
         hits = _mmr_select(hits, RECALL_TOP_K)
         hits = _drop_recent(hits, str(payload.get("session_id") or extra.get("task_id") or ""))
 
@@ -1005,9 +1196,12 @@ def main() -> None:
                 _current   = _effective_pheromone(_h.get("payload") or {}, _phero_now)
                 _pheromone_deposit(_h["collection"], _h["point_id"], _current, _phero_now)
 
+    outcome = "no_match"
     if hits:
-        recall_block = _format_results(hits, intent, used_fallback, failed)
+        recall_block = _format_results(hits, intent, used_fallback, failed,
+                                       rendered=log.rendered)
     elif failed:
+        outcome = "incomplete"
         # Nothing came back AND part of memory was dark: an empty result is what a
         # genuine miss looks like too, so say which one this was.
         recall_block = (
@@ -1024,6 +1218,8 @@ def main() -> None:
     context = (recall_block + "\n\n" + rules_summary) if rules_summary else recall_block
 
     _emit_context(context)
+    log.fallback = used_fallback
+    log.end("injected" if log.rendered else outcome)
 
 
 if __name__ == "__main__":
