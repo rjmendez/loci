@@ -11,6 +11,7 @@ schema = "artex-distill/scorecard-builds/v1"
 "sha256:6eb9b68ce019" = "pre-batch"
 "sha256:1f7de0bdebfd" = "batch-96f3c0c"
 "sha256:65b933161e7a" = "batch-cdc3a88"
+"sha256:7d702ac30008" = "build-20261222"
 
 # The two starts at 02:15 on 2026-12-20 are left out: the container inspected later was created at 02:18:45,
 # so nothing recorded shows their image.
@@ -107,6 +108,15 @@ evidence = "server_logs: listening 18:21:00.16Z; image checked live on 2026-12-2
 #   ref = "<commit, PR or record>"
 #   why = "<one line>"
 #   at = 2026-12-26T12:00:00Z
+
+[[response]]
+build = "build-20261222"
+measure = "llm_failed"
+kind = "all"
+action = "fixed_forward"
+ref = "ARTEX image tag main-rsi-20261225 (sha256:d37844412b56)"
+why = "not reverted: replaced by a newer build on 2026-12-25; the rate also fell on this image later on 2026-12-24, so the build's part in it is uncertain"
+at = 2026-12-26T10:10:00Z
 
 # What a build is expected to move, written down before its look is filled. `expect` is lower or higher (every
 # measure is better when lower). An entry never makes a verdict: the JSON section `loop` sets it beside one.
