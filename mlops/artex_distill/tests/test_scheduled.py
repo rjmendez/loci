@@ -20,6 +20,9 @@ Mutations run by hand; each turned the named test red:
   * drafted_today: folder without manifest, any day          -> test_a_failed_draft_is_retried, test_one_draft_a_day
   * run_step: let OSError out                                -> test_a_step_without_a_temporary_file_fails_alone
   * _previous: do not catch OverflowError                    -> test_an_odd_health_file_does_not_stop_the_count
+  * _worse: no age limit, warn every pass, forget after a failed step, count a failed warning as sent
+                                                             -> the tests on an unanswered worse verdict
+  * _result: drop unanswered_worse                           -> the tests on an unanswered worse verdict
 """
 from __future__ import annotations
 
@@ -296,3 +299,72 @@ def test_default_steps_are_real_subcommands(monkeypatch):
     assert (recall.write, recall.limit, ingest.write, card.write) == (True, 7, True, True)
     assert [str(a.data_dir).replace("\\", "/") for a in (ingest, export, card, slate)] == ["D:/x"] * 4
     assert (S.ROOT / "mlops" / "artex_distill" / "scheduled.py").is_file()
+
+
+HOUR = 3600
+WORSE = {"build": "beta", "kind": "goal:source:plain", "measure": "tool_errors", "against": "alpha", "filled": 1000.0}
+KEY = "beta|goal:source:plain|tool_errors"
+SAID = "ARTEX scorecard: 1 worse verdict(s) unanswered for over 48 h: beta tool_errors (goal:source:plain)"
+
+
+def card(*worse, loci=None, code=0):
+    """A scorecard step that prints these unanswered verdicts."""
+    out = {"loci": loci or {"write": None}, "warnings": [], "unanswered_worse": list(worse)}
+    return [sys.executable, "-c", f"import sys; print({json.dumps(out)!r}); sys.exit({code})"]
+
+
+def one_pass(d, cmd, age_h, said, answer=True):
+    code = S.run_pass((("scorecard", cmd, 60),), d, lambda m: said.append(m) or answer,
+                      clock=lambda: 1000.0 + age_h * HOUR)
+    return code, health(d)
+
+
+@pytest.mark.parametrize("age_h, said_want", [(47, []), (48, []), (49, [SAID])])
+def test_a_worse_verdict_unanswered_for_over_48_hours_is_warned_about(tmp_path, age_h, said_want):
+    said: list[str] = []
+    code, h = one_pass(tmp_path, card(WORSE), age_h, said)
+    assert (said, code, h["ok"], h["failures_in_a_row"]) == (said_want, 0, True, 0)
+    assert h.get("worse_alerted") == ([KEY] if said_want else None)
+    assert h["steps"]["scorecard"]["result"] == {"write": None, "warnings": [], "unanswered_worse": [WORSE]}
+
+
+def test_an_unanswered_verdict_is_warned_about_once(tmp_path):
+    said: list[str] = []
+    later = dict(WORSE, build="gamma", filled=1000.0 + 10 * HOUR)
+    one_pass(tmp_path, card(WORSE, later), 49, said)
+    one_pass(tmp_path, card(WORSE, later), 50, said)
+    assert said == [SAID]
+    one_pass(tmp_path, BAD, 51, said)                           # no result: nothing is known to be answered
+    assert health(tmp_path)["worse_alerted"] == [KEY]
+    one_pass(tmp_path, card(WORSE, later), 52, said)
+    assert said == [SAID]
+    _, h = one_pass(tmp_path, card(WORSE, later), 59, said)     # the second one is 49 h old now
+    assert said[1:] == ["ARTEX scorecard: 2 worse verdict(s) unanswered for over 48 h: "
+                        "beta tool_errors (goal:source:plain); gamma tool_errors (goal:source:plain)"]
+    assert h["worse_alerted"] == [KEY, "gamma|goal:source:plain|tool_errors"]
+    _, h = one_pass(tmp_path, card(later), 60, said)            # the first was answered
+    assert (h["worse_alerted"], len(said)) == (["gamma|goal:source:plain|tool_errors"], 2)
+    _, h = one_pass(tmp_path, card(), 61, said)
+    assert ("worse_alerted" in h, len(said)) == (False, 2)
+
+
+def test_a_warning_about_a_verdict_that_failed_is_tried_again(tmp_path):
+    said: list[str] = []
+    _, h = one_pass(tmp_path, card(WORSE), 49, said, answer=False)
+    assert (h["worse_alert"], "worse_alerted" in h) == ("failed", False)
+    _, h = one_pass(tmp_path, card(WORSE), 50, said)
+    assert (said, h["worse_alerted"], "worse_alert" in h) == ([SAID, SAID], [KEY], False)
+
+
+def test_a_verdict_is_warned_about_while_loci_is_down(tmp_path):
+    said: list[str] = []
+    code, h = one_pass(tmp_path, card(WORSE, loci="unreachable", code=2), 49, said)
+    assert (code, said, h["failures_in_a_row"], h["worse_alerted"]) == (1, [SAID], 1, [KEY])
+
+
+@pytest.mark.parametrize("content", ["null", "[]", '{"worse_alerted": 3}', '{"worse_alerted": [3]}', "{"])
+def test_an_odd_health_file_does_not_stop_the_verdict_warning(tmp_path, content):
+    (tmp_path / "artex_ingest_health.json").write_text(content, encoding="utf-8")
+    said: list[str] = []
+    assert one_pass(tmp_path, card(WORSE), 49, said)[1]["worse_alerted"] == [KEY]
+    assert said == [SAID]

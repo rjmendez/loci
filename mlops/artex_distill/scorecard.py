@@ -45,7 +45,10 @@ comes from ``docker inspect`` of the running panel, remembered in ``build_starts
 ``scorecard_builds.toml``. Two known images in one run is ``mixed``; a start of unknown image makes the task
 ``unattributed``. Neither is credited to a build.
 
-Comparison: a build against the latest earlier build that has ``tasks_per_build`` tasks of the kind. The kind
+Comparison: a build against the latest earlier build that has ``tasks_per_build`` tasks of the kind. A build
+judged worse for a kind is no such baseline for that kind until every worse measure of it has a ``[[response]]``
+with action ``accepted`` in ``scorecard_builds.toml``; with no earlier build left the look waits
+(``no_eligible_baseline``). LOCI_SCORECARD_SKIP_WORSE_BASELINE=0 turns that skip off. The kind
 comes from the task text the operator wrote, never from the goals, which the build under test writes. There
 is one look per build and kind: when both sides have ``tasks_per_build`` attributed tasks, the first that
 many of each are tested once and the result is kept in ``verdicts.jsonl``; later tasks never change it. A
@@ -72,6 +75,11 @@ least one tool result). tokens_per_proven_goal closes only when each window also
 that are not dead: a run that dies early costs little and proves nothing. A measure a person closed
 (wontfix, intentional, or superseded by something that is not this command's own replacement) or retracted is
 never stored again. A dry run, the default, writes nothing: no history, no start, no verdict, no Loci.
+
+A worse verdict that no ``[[response]]`` (any action) answers is listed in ``unanswered_worse`` and, with
+``--write``, holds one open gap in investigation ``loci-loop-gaps``, tag ``metric-artex-unanswered-worse``; the
+response resolves it. A gap a person closed as wontfix, intentional or superseded, or retracted, is not stored
+again. The scheduled pass alerts on a verdict unanswered for over 48 h.
 """
 from __future__ import annotations
 
@@ -79,6 +87,7 @@ import argparse
 import itertools
 import json
 import math
+import os
 import random
 import re
 import sys
@@ -112,6 +121,12 @@ STRONG = ("verified", "negative")
 REFUSING = {"prove_goal": "prove_goal_refused", "report_planning_wait": "planning_wait_refused"}
 CLOSED = ("wontfix", "intentional")
 NOTE = f"{TAG}: "
+ACTIONS = ("reverted", "fixed_forward", "accepted")     # of a [[response]]; only "accepted" makes a baseline again
+SKIP_ENV = "LOCI_SCORECARD_SKIP_WORSE_BASELINE"
+GAPS_INVESTIGATION = "loci-loop-gaps"
+GAPS_TITLE = "Loci loop gaps: what a loop found and nobody has answered"
+GAP_TAG = "metric-artex-unanswered-worse"
+KIND_NAME = re.compile(r"[A-Za-z][A-Za-z0-9_-]{0,63}:(?:binary|source|varied|free):(?:coverage|plain)")
 START_BEFORE_S, START_AFTER_S = 5.0, 120.0      # container start -> "listening" line
 SAME_START_S = 2.0                              # one start, recorded to the second and to the fraction
 MAX_SPLITS = 20000
@@ -211,6 +226,30 @@ def load_changes(path: Path) -> list[dict]:
             raise ArtexDistillError(f"{where}: registered (a time with an offset) and source are required")
         out.append({"build": images[c["build"]], "measure": c["measure"], "expect": c["expect"],
                     "source": str(c["source"]), "registered": at.timestamp()})
+    return out
+
+
+def load_responses(path: Path) -> list[dict]:
+    """The [[response]] table: what a person did about a worse verdict of (build, measure, kind)."""
+    d, _ = _load(Path(path))
+    images = {str(v): _image(k, "[images]") for k, v in (d.get("images") or {}).items()}
+    out = []
+    for n, r in enumerate(d.get("response") or [], start=1):
+        where, at = f"{Path(path).name} response {n}", r.get("at")
+        build, measure, kind = r.get("build"), r.get("measure"), r.get("kind")
+        if build not in images:
+            raise ArtexDistillError(f"{where}: build must be a name from [images]")
+        if measure not in MEASURES or r.get("action") not in ACTIONS:
+            raise ArtexDistillError(f"{where}: measure must be a scorecard measure and action one of {ACTIONS}")
+        if measure in ACROSS:
+            if kind != ALL_KINDS:
+                raise ArtexDistillError(f'{where}: kind of {measure} is "{ALL_KINDS}"')
+        elif not isinstance(kind, str) or not KIND_NAME.fullmatch(kind):
+            raise ArtexDistillError(f"{where}: kind of {measure} must be a task kind, mode:about:coverage|plain")
+        if not isinstance(at, datetime) or at.tzinfo is None or not r.get("ref") or not r.get("why"):
+            raise ArtexDistillError(f"{where}: ref, why and at (a time with an offset) are required")
+        out.append({"build": images[build], "measure": measure, "kind": kind, "action": r["action"],
+                    "ref": str(r["ref"]), "why": str(r["why"]), "at": at.timestamp()})
     return out
 
 
@@ -620,10 +659,18 @@ def judge(sides: Sequence[Sequence[Mapping]], kind: str, cfg: Mapping, test: boo
     return res
 
 
-def compare(rows: Sequence[Mapping], cfg: Mapping, order: Sequence[str],
-            records: Sequence[Mapping] = ()) -> list[dict]:
+def worse_verdicts(looks: Sequence[Mapping]) -> list[tuple[str, str, str, Mapping]]:
+    """(build, kind, measure, its look) of every worse verdict taken."""
+    return [(c["new"], c["kind"], m, c) for c in looks if c["state"] == "judged"
+            for m, v in c["measures"].items() if v["verdict"] == WORSE]
+
+
+def compare(rows: Sequence[Mapping], cfg: Mapping, order: Sequence[str], records: Sequence[Mapping] = (),
+            responses: Sequence[Mapping] = (), skip_worse: bool = True) -> list[dict]:
     """The looks of every build, oldest build first. ``order``: images by first start; ``records``: looks
-    already taken, which are repeated as they are. state: judged, waiting (too few tasks), no_look_left."""
+    already taken, which are repeated as they are. state: judged, waiting (too few tasks, or with ``reason``
+    no_eligible_baseline and ``old`` None), no_look_left. ``skip_worse``: a build with a worse verdict for a
+    kind, recorded or taken in this pass, is no baseline for that kind unless ``responses`` accept it."""
     ok, n = [r for r in rows if r["build_state"] == "attributed"], cfg["tasks_per_build"]
     seen: dict[str, float] = {}
     for r in ok:
@@ -633,6 +680,12 @@ def compare(rows: Sequence[Mapping], cfg: Mapping, order: Sequence[str],
     for v in records:
         done.setdefault((v["new"], v["kind"]), v)
     out = [dict(v, state="judged", recorded=True) for v in done.values()]
+    accepted = {(r["build"], r["kind"], r["measure"]) for r in responses if r["action"] == "accepted"}
+
+    def barred(looks: Sequence[Mapping]) -> set[tuple[str, str]]:
+        return {(b, k) for b, k, m, _ in worse_verdicts(looks) if skip_worse and (b, k, m) not in accepted}
+
+    skip = barred(out)                                  # (build, kind) that is no baseline
     for i, new in enumerate(builds[1:], start=1):
         filled = []
         for kind in [ALL_KINDS, *sorted({r["kind"] for r in ok if r["build"] in (builds[i - 1], new)})]:
@@ -640,15 +693,17 @@ def compare(rows: Sequence[Mapping], cfg: Mapping, order: Sequence[str],
                 continue
             by = {b: [r for r in ok if r["build"] == b and (
                 kind == ALL_KINDS or (r["kind"] == kind and not outage(r, cfg)))] for b in builds[:i + 1]}
-            old = next((b for b in reversed(builds[:i]) if len(by[b]) >= n), builds[i - 1])
+            eligible = [b for b in builds[:i] if (b, kind) not in skip]
+            old = next((b for b in reversed(eligible) if len(by[b]) >= n), eligible[-1] if eligible else None)
             look = {"schema": SCHEMA, "kind": kind, "old": old, "new": new, "recorded": False}
-            if min(len(by[old]), len(by[new])) >= n:
+            if old and min(len(by[old]), len(by[new])) >= n:
                 sides = [by[old][:n], by[new][:n]]
                 filled.append((sides[1][-1]["finished"], look, sides))
             else:
-                sides = [by[old], by[new]]
+                sides = [by[old] if old else [], by[new]]
                 out.append(dict(look, state="waiting", tasks=[[r["task"] for r in s] for s in sides],
-                                measures=judge(sides, kind, cfg, False)))
+                                measures=judge(sides, kind, cfg, False),
+                                **({} if old else {"reason": "no_eligible_baseline"})))
         left = cfg["looks"] - 1 - sum(b == new and k != ALL_KINDS for b, k in done)
         for at, look, sides in sorted(filled, key=lambda f: (f[0], f[1]["kind"])):
             may = look["kind"] == ALL_KINDS or left > 0
@@ -656,6 +711,7 @@ def compare(rows: Sequence[Mapping], cfg: Mapping, order: Sequence[str],
             out.append(dict(look, state="judged" if may else "no_look_left", filled=at,
                             alpha=cfg["alpha"] / cfg["looks"], tasks=[[r["task"] for r in s] for s in sides],
                             measures=judge(sides, look["kind"], cfg, may)))
+            skip |= barred(out[-1:])                    # a later build of this pass must not compare with it
     rank = {b: i for i, b in enumerate(builds)}
     return sorted(out, key=lambda c: (rank.get(c["new"], -1), c["new"], c["kind"] != ALL_KINDS, c["kind"]))
 
@@ -850,6 +906,60 @@ def write(client: LociClient, acts: Sequence[Mapping], cfg: Mapping, inv: str, n
     return {k: done[k] for k in ("open", "supersede", "resolve", "reconcile", "failed")}
 
 
+def unanswered_worse(looks: Sequence[Mapping], responses: Sequence[Mapping], names: Mapping[str, str]) -> list[dict]:
+    """Every worse verdict no [[response]] answers, oldest first. ``filled``: when its last task finished."""
+    answered = {(r["build"], r["kind"], r["measure"]) for r in responses}
+    out = [{"build": names.get(b, b), "kind": k, "measure": m, "against": names.get(c["old"], c["old"]),
+            "filled": c["filled"]} for b, k, m, c in worse_verdicts(looks) if (b, k, m) not in answered]
+    return sorted(out, key=lambda w: (w["filled"], w["build"], w["kind"], w["measure"]))
+
+
+def gap_args(build: str, kind: str, measure: str, look: Mapping, inv: str, names: Mapping[str, str]) -> dict:
+    """The gap of one unanswered worse verdict: build names and counts only."""
+    v, old = look["measures"][measure], look["old"]
+    text = (f"[ARTEX scorecard] {names.get(build, build)} is worse than {names.get(old, old)} in {measure} for "
+            f"{kind} tasks ({v.get('old')} -> {v.get('new')}, p {v.get('p')}) and no [[response]] in "
+            "scorecard_builds.toml answers it. Add one with build, measure, kind, action (reverted, fixed_forward "
+            "or accepted), ref, why and at.")
+    return {"investigation_id": inv, "finding_type": "gap", "text": text, "source": SOURCE, "confidence": "high",
+            "tags": f"artex,{GAP_TAG}", "code_refs": [], "evidence_provenance_tier": "model_asserted",
+            "metadata": {"kind": "unanswered_worse", "schema": SCHEMA, "gap_key": f"{build}|{kind}|{measure}",
+                         "build": build, "against": old, "task_kind": kind, "measure": measure,
+                         "filled": look["filled"]}}
+
+
+def hold_gaps(client: LociClient, looks: Sequence[Mapping], responses: Sequence[Mapping], names: Mapping[str, str],
+              inv: str = GAPS_INVESTIGATION) -> dict:
+    """One open gap per unanswered worse verdict; the gap of an answered one is resolved. Counts of what was done."""
+    done: Counter = Counter()
+    answered = {(r["build"], r["kind"], r["measure"]): r for r in responses}
+    try:
+        client.start(inv, GAPS_TITLE)                           # idempotent: a store needs the investigation
+        bundle = client.export(inv)
+    except LociError as ex:
+        sys.stderr.write(f"artex_distill: {ex}; no gap was held\n")
+        return {"open": 0, "resolve": 0, "failed": 1}
+    mine = [f for f in bundle.get("findings") or [] if isinstance(f, dict) and f.get("id")
+            and f.get("source") == SOURCE and isinstance(f.get("tags"), list) and GAP_TAG in f["tags"]]
+    folded = fold(dict(bundle, findings=mine))
+    for build, kind, measure, look in worse_verdicts(looks):
+        have = [str(f["id"]) for f in mine if _meta(f).get("gap_key") == f"{build}|{kind}|{measure}"]
+        live = [f for f in have if folded.is_open(f)]
+        response = answered.get((build, kind, measure))
+        try:
+            if response:
+                for fid in live:
+                    client.resolve(inv, fid, "fixed", f"{NOTE}{response['action']}: {response['ref']}")
+                    done["resolve"] += 1
+            # None: retracted. A gap resolved "fixed" with no response is held again.
+            elif not live and not any(folded.resolution.get(f) in (None, "superseded", *CLOSED) for f in have):
+                client.store(**gap_args(build, kind, measure, look, inv, names))
+                done["open"] += 1
+        except LociError:
+            done["failed"] += 1
+    return {k: done[k] for k in ("open", "resolve", "failed")}
+
+
 # ------------------------------------------------------------------ command
 
 def add_parser(sub) -> None:
@@ -912,6 +1022,7 @@ def run(a: argparse.Namespace, runner: Callable, make_client: Callable[[], LociC
     cfg = load_config(a.config)
     labels, names = load_builds(a.builds)
     changes = load_changes(a.builds)
+    responses = load_responses(a.builds)
     psql = psql_argv(a.distro, a.container)
     tables = {t: fetch(runner, psql, a.timeout, t)[0] for t in TABLES}
     folder, bad = Path(a.data_dir) / "scorecard", {}
@@ -930,7 +1041,7 @@ def run(a: argparse.Namespace, runner: Callable, make_client: Callable[[], LociC
     since = next((s["at"] for s in tables["scorecard_starts"] if s["kind"] == "since"), None)
     rows, states = compute(tables, cfg, starts, since)
     pool, fresh = merge(rows, tables["scorecard_tasks"], history)
-    looks = compare(pool, cfg, _order(starts), records)
+    looks = compare(pool, cfg, _order(starts), records, responses, os.environ.get(SKIP_ENV) != "0")
     rewrites, bad_rewrites = load_rewrites(Path(a.data_dir) / "inputs" / "rewrites")
     new_looks = [{k: v for k, v in c.items() if k not in ("state", "recorded")}
                  for c in looks if c["state"] == "judged" and not c["recorded"]]
@@ -947,7 +1058,8 @@ def run(a: argparse.Namespace, runner: Callable, make_client: Callable[[], LociC
            "rewrites": dict(rewritten(tables, rewrites, links=_shared_links(rewrites, tables, Path(a.data_dir) / "inputs")),
                             bad_lines=bad_rewrites),
            "history": {"rows": len(history), "append": len(fresh)},
-           "verdicts": {"rows": len(records), "append": len(new_looks)}}
+           "verdicts": {"rows": len(records), "append": len(new_looks)},
+           "unanswered_worse": unanswered_worse(looks, responses, names)}
     for w in warnings:
         sys.stderr.write(f"artex_distill: warning: {w}\n")
     if a.write:
@@ -967,5 +1079,8 @@ def run(a: argparse.Namespace, runner: Callable, make_client: Callable[[], LociC
         if a.write:
             out["loci"]["write"] = write(client, acts, cfg, a.investigation, names)
             failed = out["loci"]["write"]["failed"]
+    if a.write and worse_verdicts(looks):
+        out["worse_gaps"] = hold_gaps(client, looks, responses, names)
+        failed += out["worse_gaps"]["failed"]
     sys.stdout.write(json.dumps(out, indent=2, sort_keys=True) + "\n")
     return 2 if a.write and failed else 0
