@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import math
+import os
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -121,7 +122,12 @@ def observe(
 
 
 def routing_policy(state: dict, *, mnemo_top_k: int, qdrant_limit: int) -> dict:
-    """Return biased but bounded retrieval limits from slow routing tone."""
+    """Return biased but bounded retrieval limits from slow routing tone.
+
+    ``LOCI_SLOW_NEUROMOD=0`` ignores the tone and returns the baseline limits.
+    """
+    if os.environ.get("LOCI_SLOW_NEUROMOD", "1").strip() == "0":
+        state = {}
     tone = _clamp(float((state or {}).get("routing_tone", 0.0)), -_TONE_LIMIT, _TONE_LIMIT, name="routing_tone")
     # Positive tone nudges semantic exploration (Qdrant), negative tone nudges memory recall.
     qdrant_factor = _clamp(1.0 + 0.5 * tone, 0.7, 1.4, name="qdrant_factor")

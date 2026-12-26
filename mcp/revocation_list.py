@@ -8,24 +8,32 @@ test suites pin the same golden vector).
 
 Read-only over the memory dir. The one file written is
 ``<memory dir>/../instrumentation/revoked.json``, replaced atomically.
+
+The server calls :func:`request_rebuild` after a retract, restore or resolve.
 """
 from __future__ import annotations
 
 import argparse
 import hashlib
 import json
+import logging
 import os
 import sys
 import tempfile
+import threading
+import time
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Optional
+from typing import Callable, Optional
 
 from inv_store import _read_jsonl
 from recall_filter import build_recall_filter
 
+logger = logging.getLogger("loci-mcp.revocation_list")
+
 SCHEMA = 1
 TEXT_HASH_CHARS = 200
+REBUILD_DEBOUNCE_S = 5.0
 
 
 class MemoryDirUnreadable(Exception):
@@ -102,6 +110,69 @@ def write(memory_dir, now: Optional[datetime] = None) -> tuple[Path, dict]:
         if os.path.exists(tmp):
             os.unlink(tmp)
     return out, data
+
+
+def _spawn_daemon(target: Callable[[], None]) -> None:
+    threading.Thread(target=target, name="revocation-list-rebuild", daemon=True).start()
+
+
+class DebouncedRebuild:
+    """Rebuild the list off the caller's thread, once per burst of requests.
+
+    The first request after a quiet period schedules a build ``delay_s`` later and
+    requests until then join it, so a steady stream cannot postpone it for ever. A
+    request that arrives while a build is running gets a build of its own. A build
+    still pending at process exit is lost; the periodic builder covers it.
+    """
+
+    def __init__(self, delay_s: float = REBUILD_DEBOUNCE_S, *, clock=time.monotonic,
+                 sleep=time.sleep, spawn=_spawn_daemon) -> None:
+        self._delay_s = delay_s
+        self._clock = clock
+        self._sleep = sleep
+        self._spawn = spawn
+        self._lock = threading.Lock()
+        self._due: dict[str, float] = {}      # memory dir -> when to build it
+        self._running = False
+
+    def request(self, memory_dir) -> None:
+        """Ask for a rebuild. Never raises and never builds on the calling thread."""
+        with self._lock:
+            self._due.setdefault(str(memory_dir), self._clock() + self._delay_s)
+            if self._running:
+                return
+            self._running = True
+        try:
+            self._spawn(self._drain)
+        except Exception as exc:  # noqa: BLE001 — a tool call must not fail over this
+            logger.warning("revocation list: rebuild thread not started: %r", exc)
+            with self._lock:
+                self._running = False
+
+    def _drain(self) -> None:
+        while True:
+            with self._lock:
+                if not self._due:
+                    self._running = False
+                    return
+                memory_dir, due = min(self._due.items(), key=lambda item: item[1])
+                wait = due - self._clock()
+                if wait <= 0:
+                    del self._due[memory_dir]     # a request from here on builds again
+            if wait > 0:
+                self._sleep(wait)
+                continue
+            try:
+                write(memory_dir)
+            except Exception as exc:  # noqa: BLE001 — the old list stays
+                logger.warning("revocation list: rebuild failed, the old list stays: %r", exc)
+
+
+_rebuilder = DebouncedRebuild()
+
+
+def request_rebuild(memory_dir) -> None:
+    _rebuilder.request(memory_dir)
 
 
 def main(argv: Optional[list[str]] = None) -> int:

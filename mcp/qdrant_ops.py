@@ -17,10 +17,14 @@ import re
 import socket
 import threading
 import time
+from pathlib import Path
 from typing import Optional
 from urllib.parse import urlparse
 
+import inv_store
+import legacy_env
 import llm_gateway
+import recall_filter
 from inv_store import _CONFIDENCE_RANK
 from retry_latch import RetryLatch
 from quarantine import names_quarantine
@@ -704,6 +708,46 @@ def _valid_point_id(point_id) -> bool:
     return _POINT_ID_UUID_RE.fullmatch(point_id) is not None
 
 
+def _overlay_revocation(point_id: str, payload: dict) -> dict:
+    """``payload`` with the canonical logs' retraction and resolution state laid over it.
+
+    An upsert replaces the whole payload, so re-indexing a finding from its
+    ``findings.jsonl`` row would drop the ``retracted`` / ``resolution`` flags that
+    index-side filters read. A finding the logs say nothing about is unchanged.
+    Read-only (never creates an investigation directory) and fail-open.
+    ``LOCI_UPSERT_OVERLAY=0`` disables.
+    """
+    inv = str(payload.get("investigation_id") or "")
+    if not inv or os.environ.get("LOCI_UPSERT_OVERLAY", "1").strip() == "0":
+        return payload
+    try:
+        # A script that never called inv_store.register() still has a store on disk.
+        root = Path(inv_store._root() if inv_store._get_memory_dir else legacy_env.memory_dir())
+        inv_path = recall_filter._safe_child(root, inv)
+        if inv_path is None:
+            return payload
+        fid = str(point_id)
+        out = dict(payload)
+        # The fold behind inv_store._load_retracted_ids, kept as events for the timestamp.
+        events = inv_store._retraction_events(inv_path / "retractions.jsonl").get(fid)
+        if events:
+            ts, active = events[-1]
+            if active:
+                out["retracted"], out["retracted_at"] = True, ts
+            else:
+                out.pop("retracted", None)
+                out.pop("retracted_at", None)
+        resolution = recall_filter._final_resolutions(inv_path).get(fid)
+        # "open" only overwrites a value already there: an open finding gains no key.
+        if resolution and (resolution != "open" or "resolution" in out):
+            out["resolution"] = resolution
+        return out
+    except Exception as exc:
+        logger.warning("Qdrant upsert: retraction/resolution overlay failed for %s in %r: %r",
+                       point_id, inv, exc)
+        return payload
+
+
 def _qdrant_upsert(point_id: str, text: str, payload: dict) -> bool:
     """Store a point with dense + sparse vectors. Fails silently.
 
@@ -731,6 +775,7 @@ def _qdrant_upsert(point_id: str, text: str, payload: dict) -> bool:
         payload = {**payload, "agent_id": _agent_id}
     if _namespace and "namespace" not in payload:
         payload = {**payload, "namespace": _namespace}
+    payload = _overlay_revocation(point_id, payload)  # last: the embed calls above can take seconds
     try:
         from qdrant_client.models import PointStruct
         vector_dict: dict = {"dense": dense_vec}
@@ -834,12 +879,15 @@ def _qdrant_similarity_search(
     min_confidence: Optional[str] = None,
     rerank_top_k: Optional[int] = None,
     conn: Optional[tuple] = None,
+    exclude_sources: Optional[list] = None,
 ) -> dict:
     """Hybrid dense + sparse retrieval with optional cross-encoder reranking.
 
     ``conn`` is a ``(client, collection)`` pair to search through instead of
     ``_get_qdrant()``; a read-only caller passes ``_qdrant_client_readonly()``
     so searching never reconfigures the collection or runs the startup purge.
+
+    ``exclude_sources`` drops points whose ``source`` is listed, inside Qdrant.
 
     Two-stage pipeline (per arXiv production recommendations):
     Stage 1 — bi-encoder: retrieve ``limit * 5`` candidates fast via RRF fusion.
@@ -874,7 +922,12 @@ def _qdrant_similarity_search(
         from qdrant_client.models import MatchAny
         allowed = [c for c, rank in _CONFIDENCE_RANK.items() if rank >= _CONFIDENCE_RANK[min_confidence]]
         must_conditions.append(FieldCondition(key="confidence", match=MatchAny(any=allowed)))
-    search_filter = Filter(must=must_conditions) if must_conditions else None
+    must_not_conditions = []
+    if exclude_sources:
+        from qdrant_client.models import MatchAny
+        must_not_conditions.append(FieldCondition(key="source", match=MatchAny(any=list(exclude_sources))))
+    search_filter = (Filter(must=must_conditions or None, must_not=must_not_conditions or None)
+                     if must_conditions or must_not_conditions else None)
 
     dense_vec = _embed(query)
     if dense_vec is None:
