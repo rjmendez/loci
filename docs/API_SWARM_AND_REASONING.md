@@ -360,21 +360,32 @@ reflection_loop_tick(
     store_item_findings: bool = True,
     enable_llm_triage: bool = False,
     max_llm_items: int = 3,
+    verbose: bool = False,
+    store_item_rows: bool = False,
 ) -> str
 ```
 
 **Purpose**
 
-Processes a small bounded batch from the reflection queue and optionally stores findings
-through `investigation_store`.
+Processes a small bounded batch from the reflection queue, counts recurring structured errors
+and, when asked, stores per-item findings through `investigation_store`.
 
 **What it does**
 
 - pops up to `max_items` highest-priority queued artifacts
 - parses them deterministically by default
 - optionally does bounded local-model semantic triage for error/warning-heavy items
-- stores per-item findings plus batch summaries
-- requeues dropped/unprocessable items and records gap findings when storing is enabled
+- counts structured errors (failed tool results, level-labelled log records) per distinct session
+  in `reflection_signatures.json` under the instrumentation directory; 3 sessions in 14 days open
+  one `gap` in `loci-loop-gaps` (at most 3 per tick, 10 per day, 50 open)
+- names a failed Claude Code tool result by its first line that says what failed, passing over
+  `Exit code N`, traceback headers and frames, and listings; one with no such line opens no gap
+- follows each gap after it is resolved `fixed`: 3 later sessions with the signature mark it
+  `regressed` (new gap), 20 sessions using the same tool or source without it `verified_quiet`,
+  fewer than that after 28 days `unobserved`
+- with `store_item_rows=True`, stores per-item findings, batch summaries and requeue gap rows
+- tries a dropped/unprocessable item 3 times in all, and requeues nothing onto a queue of 5000
+- stores nothing and leaves the queue alone when the signature ledger is unreadable
 
 **Parameters**
 
@@ -382,7 +393,9 @@ through `investigation_store`.
 |---|---|
 | `max_items` | Batch size, clamped to `1..20`. |
 | `max_lines_per_file` | Per-file parsing bound, clamped to `50..20000`. |
-| `store_item_findings` | If false, acts like a preview pass and does not retire items into `processed`. |
+| `store_item_findings` | If false, acts like a preview pass: stores nothing and does not retire items into `processed`. |
+| `store_item_rows` | If true, also stores the per-item, batch and requeue rows. Off by default. |
+| `verbose` | Return the signature-observation maps whole instead of as counts. |
 | `enable_llm_triage` | Enables bounded advisory semantic triage on items with visible errors/warnings. |
 | `max_llm_items` | Budget for advisory LLM triage calls, clamped to `0..20`. |
 

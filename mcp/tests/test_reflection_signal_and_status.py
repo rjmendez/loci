@@ -48,7 +48,7 @@ class _TickBase(unittest.TestCase):
         for p in patches:
             p.start()
             self.addCleanup(p.stop)
-        server.reflection_loop_tick(max_items=len(summaries), max_lines_per_file=100, store_item_findings=True)
+        server.reflection_loop_tick(max_items=len(summaries), max_lines_per_file=100, store_item_findings=True, store_item_rows=True)
         return [c for c in stored if c["finding_type"] == "observed"], state
 
 
