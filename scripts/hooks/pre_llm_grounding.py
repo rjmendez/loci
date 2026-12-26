@@ -76,6 +76,7 @@ except Exception:
 
 # Not guarded: a hook deployed without its revocation rules must not search unfiltered.
 import revocation
+import log_lock
 
 # Spreading activation enrichment (SA-RAG, arxiv 2512.15922).
 _SA_MODULE = None
@@ -683,25 +684,30 @@ def _rotate_log(path: Path) -> None:
 
 
 def _append_log_row(path: Path, row: dict) -> None:
-    """Append one row with a single non-blocking write. Every error is swallowed."""
+    """Append one row, one writer at a time (log_lock.py says why). Nothing is raised."""
     try:
         line = (json.dumps(row, separators=(",", ":")) + "\n").encode("utf-8")
         path.parent.mkdir(parents=True, exist_ok=True)
-        try:
-            size = path.stat().st_size
-            if size and size + len(line) > USE_LOG_MAX_BYTES:
-                _rotate_log(path)
-        except OSError:
-            pass    # no file yet, or a reader holds one open: append anyway
-        flags = (os.O_WRONLY | os.O_APPEND | os.O_CREAT
-                 | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0))
-        fd = os.open(path, flags, 0o666)
-        try:
-            os.write(fd, line)
-        finally:
-            os.close(fd)
-    except Exception:
-        pass
+        with log_lock.held(path):
+            try:
+                size = path.stat().st_size
+                if size and size + len(line) > USE_LOG_MAX_BYTES:
+                    _rotate_log(path)
+            except OSError:
+                pass    # no file yet, or a reader holds one open: append anyway
+            flags = (os.O_WRONLY | os.O_APPEND | os.O_CREAT
+                     | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0))
+            fd = os.open(path, flags, 0o666)
+            try:
+                os.write(fd, line)
+            finally:
+                os.close(fd)
+    except Exception as error:
+        try:    # stderr may be on the same full disk
+            print(f"pre_llm_grounding: injection log row not written ({type(error).__name__})",
+                  file=sys.stderr)
+        except Exception:
+            pass
 
 
 def _log_number(value) -> Optional[float]:

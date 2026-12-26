@@ -31,6 +31,8 @@ try:
     from legacy_env import memory_dir as _legacy_memory_dir
 except Exception:
     _legacy_memory_dir = None
+# The injection log has more than one writer.
+import log_lock
 
 
 _SURROGATE = re.compile("[\ud800-\udfff]")
@@ -730,11 +732,13 @@ def record_references(session_id: str, transcript_path: str) -> int:
     if rows:
         data = "".join(json.dumps(r, separators=(",", ":")) + "\n" for r in rows).encode("utf-8")
         flags = os.O_WRONLY | os.O_APPEND | os.O_CREAT | getattr(os, "O_BINARY", 0)
-        fd = os.open(os.path.join(INSTRUMENTATION_DIR, HOOK_LOG_NAME), flags, 0o666)
-        try:
-            os.write(fd, data)
-        finally:
-            os.close(fd)
+        log = os.path.join(INSTRUMENTATION_DIR, HOOK_LOG_NAME)
+        with log_lock.held(log):
+            fd = os.open(log, flags, 0o666)
+            try:
+                os.write(fd, data)
+            finally:
+                os.close(fd)
     fd, tmp = tempfile.mkstemp(dir=offsets, prefix=session + ".", suffix=".tmp")
     with os.fdopen(fd, "w", encoding="utf-8") as fh:
         json.dump({"offset": offset, "seen": sorted(seen)}, fh)

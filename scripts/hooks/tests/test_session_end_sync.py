@@ -27,6 +27,9 @@ import os
 import pathlib
 import sqlite3
 import sys
+import threading
+import types
+import time
 import urllib.error
 from unittest import mock
 
@@ -1894,6 +1897,36 @@ def test_a_second_stop_adds_nothing_and_new_bytes_are_scanned_once(tagged):
     _write_jsonl(transcript, [_says("f:5c9cdbd5", ts="2026-12-26T11:00:09Z")])
     assert mod.record_references(SESSION, str(transcript)) == 1
     assert _referenced(tmp_path)[-1]["event_id"] == "e2"
+
+
+def test_the_referenced_row_waits_for_the_log_lock(tagged, monkeypatch):
+    mod, tmp_path, _ = tagged
+    monkeypatch.setattr(mod.log_lock, "LOG_LOCK_WAIT_S", 30.0)
+    monkeypatch.setattr(mod.log_lock, "LOG_LOCK_STALE_S", 30.0)
+    transcript = tmp_path / "t.jsonl"
+    _write_jsonl(_log(tmp_path), [_injection("e1", [FINDING])])
+    _write_jsonl(transcript, [_says("f:5c9cdbd5")])
+    lock = _log(tmp_path).with_name("memory_use_hook.jsonl.excl")
+    lock.touch()
+    waiting = threading.Event()     # set once the writer has found the lock held
+
+    def sleep(seconds):
+        waiting.set()
+        time.sleep(seconds)
+
+    monkeypatch.setattr(mod.log_lock, "time",
+                        types.SimpleNamespace(monotonic=time.monotonic, sleep=sleep))
+    added = []
+    writer = threading.Thread(
+        target=lambda: added.append(mod.record_references(SESSION, str(transcript))))
+    writer.start()
+    assert waiting.wait(10)
+    assert _referenced(tmp_path) == []
+    lock.unlink()
+    writer.join(10)
+    assert added == [1]
+    assert _brief(_referenced(tmp_path)) == [(SESSION_HASH, FINDING, "e1", "assistant_text")]
+    assert not lock.exists()
 
 
 def test_already_scanned_bytes_are_not_read_again(tagged):
