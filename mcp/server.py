@@ -1572,7 +1572,7 @@ def _reflection_text_of(value: Any) -> str:
 # either: a traceback header, an ``ls -l`` listing, a bare number. Kept as a signature, each such line gathers
 # unrelated commands under one key.
 _REFLECTION_UNNAMING_LINE_RE = re.compile(
-    r"^\s*(?:exit code -?\d+|\((?:bash|powershell)[^)]*no output\b.*|total \d+[kmg]?|[-dlbcps][-rwxsst]{9}[.+@]?\s.*)"
+    r"^\s*(?:exit code -?\d+|\((?:bash|powershell)[^)]*no output\)|\((?:bash|powershell) returned no output\. .*\)|total \d+[kmg]?|[-dlbcps][-rwxsst]{9}[.+@]?\s.*)"
     r"\s*$", re.I)
 _REFLECTION_TRACEBACK_RE = re.compile(r"^\s*traceback \(most recent call last\):\s*$", re.I)
 

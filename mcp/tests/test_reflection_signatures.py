@@ -264,15 +264,18 @@ NO_OUTPUT_NOTICE = ("(Bash returned no output. A program that `timeout` stops ca
                     "yet written out. `python -u` writes at once.)")
 
 
-@pytest.mark.parametrize("result", [
-    f"Exit code 124\n\n\n{NO_OUTPUT_NOTICE}",
-    "Exit code 1\n(PowerShell completed with no output)",
-])
-def test_a_no_output_notice_names_no_failure(loop, result):
-    loop.transcript("a", errors=[("Bash", result)])
+def test_a_no_output_notice_names_no_failure(loop):
+    loop.transcript("a", errors=[("Bash", f"Exit code 124\n\n\n{NO_OUTPUT_NOTICE}")])
     loop.run()
 
     assert loop.ledger()["signatures"] == {}
+
+
+def test_a_diagnostic_that_only_mentions_no_output_is_still_a_failure(loop):
+    loop.transcript("a", errors=[("PowerShell", "Exit code 1\n(PowerShell error: no output file was created)")])
+    loop.run()
+
+    assert loop.entry()["canon"] == "(powershell error: no output file was created)"
 
 
 def test_output_printed_beside_a_no_output_notice_still_names_the_failure(loop):
