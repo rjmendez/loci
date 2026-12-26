@@ -94,6 +94,20 @@ at = 2026-12-21T18:21:00Z
 image = "sha256:65b933161e7a"
 evidence = "server_logs: listening 18:21:00.16Z; image checked live on 2026-12-21 after the WSL restart"
 
+# What was done about a worse verdict. A build judged worse for a kind of task is not the baseline of a later
+# build for that kind unless every worse measure of it has a response with action "accepted". Any action answers
+# the verdict (it leaves `unanswered_worse` and its gap in loci-loop-gaps is resolved). Add one [[response]] per
+# worse (build, measure, kind), by PR:
+#
+#   [[response]]
+#   build = "<name from [images]>"
+#   measure = "<scorecard measure>"
+#   kind = "<mode>:<binary|source|varied|free>:<coverage|plain>"     # "all" for tasks_dead and llm_failed
+#   action = "reverted"                                            # or "fixed_forward" or "accepted"
+#   ref = "<commit, PR or record>"
+#   why = "<one line>"
+#   at = 2026-12-26T12:00:00Z
+
 # What a build is expected to move, written down before its look is filled. `expect` is lower or higher (every
 # measure is better when lower). An entry never makes a verdict: the JSON section `loop` sets it beside one.
 [[change]]

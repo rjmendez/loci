@@ -112,7 +112,7 @@ class ReflectionLoopTests(unittest.TestCase):
             server, "REFLECTION_SIGNATURE_OBSERVE_LIMIT", 1
         ):
             result = json.loads(
-                server.reflection_loop_tick(max_items=2, max_lines_per_file=200, store_item_findings=True)
+                server.reflection_loop_tick(max_items=2, max_lines_per_file=200, store_item_findings=True, store_item_rows=True)
             )
 
         self.assertEqual(result["processed_items"], 2)
@@ -249,7 +249,7 @@ class ReflectionLoopTests(unittest.TestCase):
             ), patch.object(
                 server, "investigation_store", side_effect=fake_store
             ), patch.dict(os.environ, env):
-                server.reflection_loop_tick(max_items=2, max_lines_per_file=100, store_item_findings=True)
+                server.reflection_loop_tick(max_items=2, max_lines_per_file=100, store_item_findings=True, store_item_rows=True)
             return [c for c in stored_calls if c["finding_type"] == "observed"]
 
         # Default: the same sentence every tick is not a memory. The totals are kept as counters.
@@ -298,7 +298,7 @@ class ReflectionLoopTests(unittest.TestCase):
             server.reflection_loop_tick(
                 max_items=1,
                 max_lines_per_file=100,
-                store_item_findings=True,
+                store_item_findings=True, store_item_rows=True,
                 enable_llm_triage=True,
                 max_llm_items=1,
             )
@@ -356,7 +356,7 @@ class ReflectionLoopTests(unittest.TestCase):
             server.reflection_loop_tick(
                 max_items=1,
                 max_lines_per_file=100,
-                store_item_findings=True,
+                store_item_findings=True, store_item_rows=True,
                 enable_llm_triage=True,
                 max_llm_items=1,
             )
@@ -430,7 +430,7 @@ class ReflectionLoopTests(unittest.TestCase):
             server.reflection_loop_tick(
                 max_items=3,
                 max_lines_per_file=100,
-                store_item_findings=True,
+                store_item_findings=True, store_item_rows=True,
                 enable_llm_triage=True,
                 max_llm_items=2,
             )
@@ -494,7 +494,7 @@ class ReflectionLoopTests(unittest.TestCase):
                 server.reflection_loop_tick(
                     max_items=1,
                     max_lines_per_file=100,
-                    store_item_findings=True,
+                    store_item_findings=True, store_item_rows=True,
                     verbose=True,  # the default view is counts-only; this test pins the whole stats dict
                 )
             )

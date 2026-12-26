@@ -106,6 +106,17 @@
 [memory]
 # dir = "/absolute/path/to/curated/MEMORY.md/dir"
 
+[hooks]
+# Only for scripts/hooks/run_hook_windows.py: Claude Code on Windows, hook scripts installed in a WSL home.
+# The WSL home as Windows sees it. Env LOCI_HOOK_WSL_HOME wins. Unset: every hook reports grounding unavailable.
+# wsl_home = '\\wsl.localhost\<distro>\home\<user>'
+
+[hooks.env]
+# Environment for the hook scripts that differs per machine. A variable already set in the
+# environment wins; values here win over the wrapper's own defaults (HERMES_HOME, the endpoints).
+# HERMES_PROFILE = "<profile>"
+# HOOK_RECALL_MIN_SCORE = "0.70"
+
 [audit]
 # Applied by `scripts/loci_groom.py audit_retention --apply` (dry run without --apply).
 # Receipts cited by a finding's metadata.receipt_ids are never dropped.

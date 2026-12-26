@@ -99,7 +99,7 @@ class ReflectionSourcesTests(unittest.TestCase):
     def _tick_all(self):
         outs = []
         for _ in range(10):
-            raw = server.reflection_loop_tick(max_items=20, max_lines_per_file=500)
+            raw = server.reflection_loop_tick(max_items=20, max_lines_per_file=500, store_item_rows=True)
             outs.append(raw)
             if json.loads(raw).get("remaining_queue", 0) == 0:
                 break
@@ -219,7 +219,7 @@ class ReflectionSourcesTests(unittest.TestCase):
     def test_llm_triage_stays_opt_in(self):
         self._seed()
         with patch.object(server, "_reflection_llm_triage_metadata") as triage:
-            server.reflection_loop_tick(max_items=20)
+            server.reflection_loop_tick(max_items=20, store_item_rows=True)
         triage.assert_not_called()
 
 

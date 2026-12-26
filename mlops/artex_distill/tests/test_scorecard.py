@@ -15,6 +15,10 @@ Proving mutations: every branch named below was changed, the named test went red
   * compare: no limit on looks; builds in the wrong order; outage tasks kept; baseline is just the one before
                                                               -> the tests named after each
   * loop: an expectation read as a result, or registered late -> the test_loop_* tests
+  * compare: no skip of a worse build; a response of any action makes it eligible; one accepted measure accepts
+    all; the skip ignores the kind; the fallback is just the one before; looks of this pass not skipped
+                                                              -> the tests under "worse builds"
+  * unanswered_worse, hold_gaps: each branch                  -> the tests under "worse builds"
   * merge, _append_jsonl, _read_jsonl, _good_*                -> the test_history_* and test_damaged_* tests
   * windows, plan, store_args, write                          -> the tests under "Loci"
   * run: files written in a dry run, exit 0 on a failed store, remembered starts or the oldest log row not used,
@@ -306,6 +310,7 @@ def test_shipped_builds_file():
     assert by_start[1797814414.0] == "sha256:6eb9b68ce019"
     assert by_start[1797872310.0] == "sha256:65b933161e7a"     # 2026-12-21T16:58:30Z
     assert (names["sha256:1f7de0bdebfd"], names["sha256:6eb9b68ce019"]) == ("batch-96f3c0c", "pre-batch")
+    assert [r for r in S.load_responses(CONFIG_DIR / "scorecard_builds.toml") if r["build"] not in names] == []
     got = [(names[c["build"]], c["measure"], c["expect"]) for c in S.load_changes(CONFIG_DIR / "scorecard_builds.toml")]
     assert got[:3] == [("batch-cdc3a88", "facts_unrecorded", "lower"), ("batch-cdc3a88", "intents_repeat", "lower"),
                        ("batch-cdc3a88", "prove_goal_refused", "lower")]
@@ -580,6 +585,227 @@ def test_larger_tasks_alone_are_no_change():
         return hits
     assert called((20, 0.25), (80, 0.25)) == 6
     assert called((20, 0.5), (80, 0.0)) == 190                 # the twin: half the rate is found
+
+
+# ------------------------------------------------------------------ worse builds are no baseline
+
+C, D = "sha256:" + "c" * 12, "sha256:" + "d" * 12
+BIN = "goal:binary:plain"
+NAMES = {A: "alpha", B: "beta", C: "gamma"}
+
+
+def _builds(a=2, b=15, c=15, kind=KIND, start=0, counts=(6, 6, 6), measure="tool_errors"):
+    """Builds A, B, C in turn; by default B is worse than A and C equals B."""
+    return [row(start + 100 * n + i, build, kind=kind, **{measure: (bad + i % 2, 20)})
+            for n, (build, bad, count) in enumerate(zip((A, B, C), (a, b, c), counts)) for i in range(count)]
+
+
+def _response(build=B, action="accepted", kind=KIND, measure="tool_errors"):
+    return {"build": build, "measure": measure, "kind": kind, "action": action, "ref": "PR 1", "why": "w", "at": 1.0}
+
+
+def _against(looks, new=C, kind=KIND, measure="tool_errors"):
+    (c,) = [c for c in looks if c["new"] == new and c["kind"] == kind]
+    return c["old"], c["state"], c["measures"][measure]["verdict"]
+
+
+def _taken(new, verdict=S.WORSE, old=D, kind=KIND):
+    """A recorded look."""
+    return {"schema": S.SCHEMA, "kind": kind, "old": old, "new": new, "filled": 1.0,
+            "measures": {"tool_errors": {"verdict": verdict}}}
+
+
+def test_a_worse_build_is_not_the_next_baseline():
+    looks = S.compare(_builds(), CFG, [A, B, C])
+    assert _against(looks, B) == (A, "judged", S.WORSE)
+    assert _against(looks) == (A, "judged", S.WORSE)            # not (B, no difference): B does not become the norm
+    accepted = S.compare(_builds(), CFG, [A, B, C], responses=[_response()])
+    assert _against(accepted) == (B, "judged", "no_difference_shown")
+    assert _against(accepted, B) == (A, "judged", S.WORSE)
+
+
+@pytest.mark.parametrize("action", ["reverted", "fixed_forward"])
+def test_only_accepted_makes_a_worse_build_a_baseline(action):
+    looks = S.compare(_builds(), CFG, [A, B, C], responses=[_response(action=action)])
+    assert _against(looks) == (A, "judged", S.WORSE)
+
+
+@pytest.mark.parametrize("other", [{"build": A}, {"kind": BIN}, {"measure": "goals_not_met"}])
+def test_an_accepted_response_to_something_else_changes_nothing(other):
+    looks = S.compare(_builds(), CFG, [A, B, C], responses=[dict(_response(), **other)])
+    assert _against(looks)[0] == A
+    assert _against(S.compare(_builds(), CFG, [A, B, C], responses=[_response()]))[0] == B
+
+
+def test_every_worse_measure_of_a_build_has_to_be_accepted():
+    rows = _builds()
+    for r in rows:
+        r["m"]["goals_not_met"] = list(r["m"]["tool_errors"])
+    both = [_response(), _response(measure="goals_not_met")]
+    assert _against(S.compare(rows, CFG, [A, B, C]), B, measure="goals_not_met") == (A, "judged", S.WORSE)
+    assert [_against(S.compare(rows, CFG, [A, B, C], responses=both[n:]))[0] for n in (2, 1, 0)] == [A, A, B]
+
+
+def test_only_the_worse_kind_is_skipped():
+    rows = sorted([*_builds(), *_builds(8, 8, 8, kind=BIN, start=20)], key=lambda r: r["finished"])
+    looks = S.compare(rows, CFG, [A, B, C])
+    assert _against(looks) == (A, "judged", S.WORSE)
+    assert _against(looks, kind=BIN) == (B, "judged", "no_difference_shown")
+
+
+def test_a_recorded_worse_verdict_bars_the_build_and_records_stay_as_they_are():
+    rows = _builds()
+    assert _against(S.compare(rows, CFG, [A, B, C], [_taken(B, old=A)]))[0] == A
+    assert _against(S.compare(rows, CFG, [A, B, C], [_taken(B, S.BETTER, old=A)]))[0] == B
+    # a look of C taken against B before the skip existed, and the worse one of B: repeated, not taken again
+    records = [_taken(B, old=A), _taken(C, "no_difference_shown", old=B)]
+    before = copy.deepcopy(records)
+    got = [c for c in S.compare(rows, CFG, [A, B, C], records) if c["kind"] == KIND]
+    assert got == [dict(r, state="judged", recorded=True) for r in before]
+    assert records == before
+
+
+def test_with_every_earlier_build_worse_the_look_waits():
+    rows, records = _builds(), [_taken(A), _taken(B, old=A)]
+    (look,) = [c for c in S.compare(rows, CFG, [A, B, C], records) if c["new"] == C and c["kind"] == KIND]
+    assert (look["old"], look["state"], look["reason"], look["recorded"]) == (
+        None, "waiting", "no_eligible_baseline", False)
+    assert look["tasks"] == [[], [200, 201, 202, 203, 204, 205]]
+    assert look["measures"]["tool_errors"] == {"verdict": "not_enough_data", "tasks": [0, 6], "samples": [0, 120]}
+    shown = S.report(rows, CFG, [], NAMES, [look], [])["compare"]["results"]
+    assert [(c["old"], c["new"]) for c in shown] == [(None, "gamma")]
+    looks = S.compare(rows, CFG, [A, B, C], records, [_response(A)])
+    assert _against(looks) == (A, "judged", S.WORSE)
+    assert all("reason" not in c for c in looks)
+
+
+def test_the_fallback_baseline_skips_a_worse_build_too():
+    rows, records = _builds(counts=(3, 3, 6)), [_taken(B, old=A)]      # no earlier build has 6 tasks
+    assert _against(S.compare(rows, CFG, [A, B, C], records))[:2] == (A, "waiting")
+    assert _against(S.compare(rows, CFG, [A, B, C], records, [_response()]))[:2] == (B, "waiting")
+
+
+def test_the_skip_can_be_turned_off():
+    looks = S.compare(_builds(), CFG, [A, B, C], skip_worse=False)
+    assert _against(looks) == (B, "judged", "no_difference_shown")
+    assert [c["old"] for c in S.compare(_builds(), CFG, [A, B, C], [_taken(A), _taken(B, old=A)], skip_worse=False)
+            if c["new"] == C and c["kind"] == KIND] == [B]
+
+
+def _worse(build, against, filled, measure="tool_errors", kind=KIND):
+    return {"build": build, "kind": kind, "measure": measure, "against": against, "filled": filled}
+
+
+def test_unanswered_worse_lists_every_worse_verdict_without_a_response():
+    looks = S.compare(_builds(), CFG, [A, B, C])
+    both = [_worse("beta", "alpha", 105.0), _worse("gamma", "alpha", 205.0)]
+    assert S.unanswered_worse(looks, [], NAMES) == both
+    assert S.unanswered_worse(looks[::-1], [], NAMES) == both                   # oldest first
+    for action in S.ACTIONS:
+        assert S.unanswered_worse(looks, [_response(action=action)], NAMES) == both[1:]
+    assert S.unanswered_worse(looks, [_response(kind=BIN), _response(measure="goals_not_met")], NAMES) == both
+    assert S.unanswered_worse(S.compare(_builds(8, 8, 8), CFG, [A, B, C]), [], NAMES) == []
+
+
+GAPS = "loci-loop-gaps"
+STARTED = [("start", GAPS, S.GAPS_TITLE), ("export", GAPS)]
+
+
+def _held(open=0, resolve=0, failed=0):
+    return {"open": open, "resolve": resolve, "failed": failed}
+
+
+def test_each_unanswered_verdict_holds_one_open_gap():
+    fake, looks = Loci(), S.compare(_builds(), CFG, [A, B, C])
+    assert S.hold_gaps(fake, looks, [], NAMES) == _held(open=2)
+    assert fake.calls == [*STARTED, ("store", "fid-001"), ("store", "fid-002")]
+    p = _look(_builds()[:12], order=(A, B))["measures"]["tool_errors"]["p"]
+    assert fake.stores[0] == {
+        "investigation_id": GAPS, "finding_type": "gap", "source": "artex-scorecard-v1", "confidence": "high",
+        "tags": "artex,metric-artex-unanswered-worse", "code_refs": [], "evidence_provenance_tier": "model_asserted",
+        "text": "[ARTEX scorecard] beta is worse than alpha in tool_errors for goal:source:plain tasks "
+                f"(0.125 -> 0.775, p {p}) and no [[response]] in scorecard_builds.toml answers it. Add one with "
+                "build, measure, kind, action (reverted, fixed_forward or accepted), ref, why and at.",
+        "metadata": {"kind": "unanswered_worse", "schema": S.SCHEMA, "gap_key": f"{B}|{KIND}|tool_errors",
+                     "build": B, "against": A, "task_kind": KIND, "measure": "tool_errors", "filled": 105.0}}
+    fake.reset_calls()
+    assert S.hold_gaps(fake, looks, [], NAMES) == _held()
+    assert fake.calls == STARTED
+    assert S.plan([], CFG, fake.export(GAPS)) == ([], {})       # a gap is no finding of a measure
+    fake.reset_calls()
+    answer = [_response(action="fixed_forward")]
+    assert S.hold_gaps(fake, looks, answer, NAMES) == _held(resolve=1)
+    assert fake.resolves == [("fid-001", "fixed", "scorecard-v1: fixed_forward: PR 1")]
+    assert S.hold_gaps(fake, looks, answer, NAMES) == _held()
+    assert fake.stores == []
+
+
+@pytest.mark.parametrize("how, again", [("wontfix", 0), ("intentional", 0), ("superseded", 0), ("retracted", 0),
+                                        ("fixed", 1)])
+def test_a_gap_a_person_closed(how, again):
+    fake, looks = Loci(), S.compare(_builds()[:12], CFG, [A, B])
+    assert S.hold_gaps(fake, looks, [], NAMES) == _held(open=1)
+    fake.person("fid-001", how)
+    assert S.hold_gaps(fake, looks, [], NAMES) == _held(open=again)            # "fixed" with no response is not
+
+
+def test_gap_failures_are_counted(capsys):
+    looks = S.compare(_builds(), CFG, [A, B, C])
+    fake = Loci()
+    fake.down = ("tool_errors",)
+    assert S.hold_gaps(fake, looks, [], NAMES) == _held(failed=2)
+    fake.down = ()
+    assert S.hold_gaps(fake, looks, [], NAMES) == _held(open=2)
+
+    class NoStart(Loci):
+        def start(self, inv, title):
+            raise LociError("loci investigation_start: ConnectError")
+    down = NoStart()
+    assert S.hold_gaps(down, looks, [], NAMES) == _held(failed=1)
+    assert down.calls == []
+    assert capsys.readouterr().err == "artex_distill: loci investigation_start: ConnectError; no gap was held\n"
+
+
+RESPONSE = """[images]
+"sha256:1f7de0bdebfd" = "x"
+[[response]]
+build = "x"
+measure = "intents_repeat"
+kind = "goal:source:plain"
+action = "accepted"
+ref = "PR 9"
+why = "the new rule counts more"
+at = 1970-01-01T00:01:00Z
+"""
+
+
+def test_responses_are_read(tmp_path):
+    p = tmp_path / "b.toml"
+    across = RESPONSE[RESPONSE.index("[[response]]"):].replace("intents_repeat", "tasks_dead").replace(
+        "goal:source:plain", "all").replace("accepted", "reverted")
+    p.write_text(RESPONSE + across, encoding="utf-8")
+    first = {"build": "sha256:1f7de0bdebfd", "measure": "intents_repeat", "kind": "goal:source:plain",
+             "action": "accepted", "ref": "PR 9", "why": "the new rule counts more", "at": 60.0}
+    assert S.load_responses(p) == [first, dict(first, measure="tasks_dead", kind="all", action="reverted")]
+    p.write_text("[images]\n", encoding="utf-8")
+    assert S.load_responses(p) == []
+
+
+@pytest.mark.parametrize("old, new, message", [
+    ('build = "x"', 'build = "y"', r"response 1: build must be a name from \[images\]"),
+    ('"intents_repeat"', '"speed"', "measure must be a scorecard measure"),
+    ('"accepted"', '"ignored"', "action one of"),
+    ('"goal:source:plain"', '"goal:sorce:plain"', "kind of intents_repeat must be a task kind"),
+    ('"goal:source:plain"', '"all"', "kind of intents_repeat must be a task kind"),
+    ('"intents_repeat"', '"llm_failed"', 'kind of llm_failed is "all"'),
+    ('ref = "PR 9"', "", "ref, why and at"), ('why = "the new rule counts more"', 'why = ""', "ref, why and at"),
+    ("00:01:00Z", "00:01:00", r"at \(a time with an offset\)")])
+def test_response_errors(tmp_path, old, new, message):
+    p = tmp_path / "b.toml"
+    assert RESPONSE.count(old) == 1
+    p.write_text(RESPONSE.replace(old, new), encoding="utf-8")
+    with pytest.raises(ArtexDistillError, match=message):
+        S.load_responses(p)
 
 
 # ------------------------------------------------------------------ the loop
@@ -1117,7 +1343,7 @@ def test_change_errors(tmp_path, old, new, message):
 
 # ------------------------------------------------------------------ command
 
-def _cli(monkeypatch, tmp_path, fake, *args, panel=True, edit=None):
+def _cli(monkeypatch, tmp_path, fake, *args, panel=True, edit=None, extra=""):
     tb = tables()
     # two more finished tasks like task 7, so the window has enough of them
     for n in (1, 2):
@@ -1139,7 +1365,7 @@ def _cli(monkeypatch, tmp_path, fake, *args, panel=True, edit=None):
     monkeypatch.setattr(cli, "subprocess_runner", run)
     monkeypatch.setattr(cli, "make_loci_client", lambda: fake)
     builds = tmp_path / "builds.toml"
-    builds.write_text(f'[images]\n"{A}" = "alpha"\n', encoding="utf-8")
+    builds.write_text(f'[images]\n"{A}" = "alpha"\n{extra}', encoding="utf-8")
     return cli.main(["scorecard", "--data-dir", str(tmp_path / "d"), "--builds", str(builds),
                      "--investigation", INV, *args])
 
@@ -1292,3 +1518,57 @@ def test_cli_keeps_a_verdict_and_never_tests_again(monkeypatch, tmp_path, capsys
     # no start of B is known, so it is the older one
     assert [(c["old"], c["new"], c["recorded"], c["measures"]["tool_errors"]["old"]) for c in got] == [
         (B, "alpha", True, 0.125)]
+
+
+def _small(tmp_path):
+    """The shipped config with 6 tasks a side."""
+    text = (CONFIG_DIR / "scorecard.toml").read_text(encoding="utf-8")
+    small = tmp_path / "small.toml"
+    small.write_text(text.replace("tasks_per_build = 8", "tasks_per_build = 6"), encoding="utf-8")
+    return "--config", str(small)
+
+
+def test_cli_lists_an_unanswered_worse_verdict_and_holds_its_gap(monkeypatch, tmp_path, capsys):
+    monkeypatch.delenv(S.SKIP_ENV, raising=False)
+    S._append_jsonl(tmp_path / "d" / "scorecard" / "history.jsonl", _sides(15, 2))     # alpha is worse than B
+    args, fake = _small(tmp_path), Loci()
+
+    def run(*more, **kw):
+        assert _cli(monkeypatch, tmp_path, fake, *args, *more, **kw) == 0
+        return json.loads(capsys.readouterr().out)
+    want = [_worse("alpha", B, 6.0)]
+    dry = run()
+    assert (dry["unanswered_worse"], "worse_gaps" in dry) == (want, False)
+    assert [c for c in fake.calls if c[0] == "start"] == []
+    out = run("--write")
+    assert (out["unanswered_worse"], out["worse_gaps"]) == (want, _held(open=1))
+    assert [s["investigation_id"] for s in fake.stores if "gap_key" in s["metadata"]] == [GAPS]
+    out = run("--write")
+    assert (out["unanswered_worse"], out["worse_gaps"]) == (want, _held())
+    answer = ('[[response]]\nbuild = "alpha"\nmeasure = "tool_errors"\nkind = "goal:source:plain"\n'
+              'action = "fixed_forward"\nref = "PR 2"\nwhy = "w"\nat = 2026-12-26T00:00:00Z\n')
+    out = run("--write", extra=answer)
+    assert (out["unanswered_worse"], out["worse_gaps"]) == ([], _held(resolve=1))
+
+
+def test_cli_exit_code_reports_a_gap_that_was_not_held(monkeypatch, tmp_path, capsys):
+    S._append_jsonl(tmp_path / "d" / "scorecard" / "history.jsonl", _sides(15, 2))
+    args, fake = _small(tmp_path), Loci()
+    fake.down = ("tool_errors",)                                # refuses the gap; no finding is of this measure
+    assert _cli(monkeypatch, tmp_path, fake, "--write", *args) == 2
+    out = json.loads(capsys.readouterr().out)
+    assert (out["worse_gaps"], out["loci"]["write"]) == (_held(failed=1), dict(NOTHING, open=1))
+
+
+@pytest.mark.parametrize("env, against", [(None, B), ("1", B), ("0", C)])
+def test_cli_environment_turns_the_skip_off(monkeypatch, tmp_path, capsys, env, against):
+    monkeypatch.delenv(S.SKIP_ENV, raising=False)
+    if env is not None:
+        monkeypatch.setenv("LOCI_SCORECARD_SKIP_WORSE_BASELINE", env)
+    # B and C have no known start, so both are older than alpha: B, C (worse than B), alpha (equal to C)
+    rows = [row(100 * n + i, build, tool_errors=(bad + i % 2, 20))
+            for n, (build, bad) in enumerate(((B, 2), (C, 15), (A, 15))) for i in range(1, 7)]
+    S._append_jsonl(tmp_path / "d" / "scorecard" / "history.jsonl", rows)
+    assert _cli(monkeypatch, tmp_path, Loci(), *_small(tmp_path)) == 0
+    out = json.loads(capsys.readouterr().out)
+    assert [c["old"] for c in out["compare"]["results"] if c["new"] == "alpha" and c["kind"] == KIND] == [against]
