@@ -3352,6 +3352,24 @@ def test_a_live_holder_of_the_same_os_is_never_broken(tmp_path, monkeypatch, whi
 
 
 @pytest.mark.parametrize("which", ["hook", "wrapper"])
+def test_a_lock_that_cannot_be_opened_is_retried(tmp_path, monkeypatch, which):
+    owner, write = _writer(which, monkeypatch)
+    _limits(monkeypatch, owner, 30.0, 30.0)
+    waiting = _sleeps(monkeypatch, owner)
+    log, _ = _log_and_lock(tmp_path)
+    refused = log.with_name("memory_use_hook.jsonl.lock")
+    refused.mkdir()             # opening it fails until it is gone
+    writer = threading.Thread(target=write, args=(log,))
+    writer.start()
+    assert waiting.wait(10)
+    assert not log.exists()
+    refused.rmdir()
+    writer.join(10)
+    assert len(log.read_bytes().splitlines()) == 1
+    assert _names(log) == RELEASED
+
+
+@pytest.mark.parametrize("which", ["hook", "wrapper"])
 def test_a_lock_left_by_a_dead_writer_is_broken(tmp_path, monkeypatch, which):
     owner, write = _writer(which, monkeypatch)
     _limits(monkeypatch, owner, 30.0, 0.3)

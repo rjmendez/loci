@@ -37,17 +37,17 @@ def _os_lock(fd: int) -> None:
 
 def _lock_os(path: str, deadline: float):
     """The open, locked file at ``path``, or None if it was not had by ``deadline``."""
-    try:
-        fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o666)
-    except OSError:
-        return None
+    fd = None
     while True:
         try:
+            if fd is None:    # a refused open can be momentary on Windows: retry it too
+                fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o666)
             _os_lock(fd)
             return fd
         except OSError:
             if time.monotonic() >= deadline:
-                os.close(fd)
+                if fd is not None:
+                    os.close(fd)
                 return None
             time.sleep(random.uniform(0.001, 0.005))
 
