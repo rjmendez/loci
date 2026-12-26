@@ -165,6 +165,15 @@ class TestSlowNeuromodulationLayer(unittest.TestCase):
         self.assertEqual(captured["mnemo_top_k"], 48)   # base 40 * 1.2
         self.assertEqual(captured["qdrant_limit"], 24)  # base 30 * 0.8
 
+    def test_the_switch_returns_the_baseline_limits(self):
+        state = {"routing_tone": -0.4}
+        with mock.patch.dict("os.environ", {"LOCI_SLOW_NEUROMOD": "0"}):
+            off = slow_neuromod.routing_policy(state, mnemo_top_k=20, qdrant_limit=30)
+        with mock.patch.dict("os.environ", {"LOCI_SLOW_NEUROMOD": "1"}):
+            on = slow_neuromod.routing_policy(state, mnemo_top_k=20, qdrant_limit=30)
+        self.assertEqual(off, {"routing_tone": 0.0, "mnemo_top_k": 20, "qdrant_limit": 30})
+        self.assertEqual(on, {"routing_tone": -0.4, "mnemo_top_k": 24, "qdrant_limit": 24})
+
     def test_memory_consolidate_applies_slow_threshold(self):
         class _FakeMnemo:
             def __init__(self):
