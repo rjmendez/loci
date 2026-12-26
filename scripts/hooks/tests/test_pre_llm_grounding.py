@@ -92,8 +92,7 @@ def write_list(tmp_path, ids=None, texts=(), age_h=1.0):
     return memory
 
 
-@pytest.fixture
-def fresh_list(hook, tmp_path):
+def use_fresh_list(hook, tmp_path):
     """An empty, current revocation list, so id-less hits render normally."""
     hook.REVOCATION_LIST_PATH = hook.revocation.list_path(str(write_list(tmp_path)))
 
@@ -1460,7 +1459,8 @@ def test_main_dual_failure_still_appends_rules(hook):
     assert ctx.endswith("\n\nACTIVE RULES FILES:\n[rules/x.md]: A")
 
 
-def test_main_beam_fallback_path_labels_source(hook, fresh_list):
+def test_main_beam_fallback_path_labels_source(hook, tmp_path):
+    use_fresh_list(hook, tmp_path)
     hook._embed = lambda t: None
     hook._beam_fallback = lambda q: [{"collection": "mnemosyne_beam", "score": 0.7,
                                       "importance": 0.5, "fused": 0.35,
@@ -1662,7 +1662,8 @@ def _mn_hit(content, mid=None, score=0.9):
             "importance": 0.9, "fused": score * 0.9, "content": content, "payload": p}
 
 
-def test_sa_seeds_come_only_from_mnemosyne_hits_with_ids(hook, fresh_list):
+def test_sa_seeds_come_only_from_mnemosyne_hits_with_ids(hook, tmp_path):
+    use_fresh_list(hook, tmp_path)
     calls = _sa_setup(hook, [_mn_hit("seeded", mid="m-1", score=0.91),
                              _mn_hit("no id here")],
                       [{"content": "linked memory", "activation": 0.4, "importance": 0.6}])
@@ -1715,11 +1716,12 @@ def test_sa_exception_is_swallowed(hook):
     assert "seeded" in context_of(out)
 
 
-def test_sa_hits_compete_for_the_top_k_when_the_pool_is_full(hook, fresh_list):
+def test_sa_hits_compete_for_the_top_k_when_the_pool_is_full(hook, tmp_path):
     """SA results join the candidate pool BEFORE the RECALL_TOP_K selection. When
     the vector search already returned K usable hits -- the normal case -- a
     strongly activated SA memory must still be able to take a slot, instead of
     being appended after selection and cut off by _format_results."""
+    use_fresh_list(hook, tmp_path)
     pool = [_mn_hit("first finding", mid="m-1", score=0.9),
             _mn_hit("second finding", score=0.89),
             _mn_hit("third finding", score=0.88)]
@@ -1856,7 +1858,8 @@ def test_subagent_embed_failure_with_empty_beam_reports_unavailable(hook):
         "[WARNING: memory grounding unavailable in subagent context")
 
 
-def test_subagent_falls_back_to_beam_when_embedding_fails(hook, fresh_list):
+def test_subagent_falls_back_to_beam_when_embedding_fails(hook, tmp_path):
+    use_fresh_list(hook, tmp_path)
     hook._embed = lambda t: None
     hook._beam_fallback = lambda q: [{"collection": "mnemosyne_beam", "score": 0.6,
                                       "importance": 0.5, "fused": 0.3,
