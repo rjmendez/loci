@@ -43,6 +43,7 @@ class LociError(ArtexDistillError):
 
 
 class LociClient(Protocol):
+    def start(self, inv: str, title: str) -> None: ...
     def export(self, inv: str) -> dict: ...
     def store(self, **kwargs: Any) -> str: ...
     def resolve(self, inv: str, fid: str, resolution: str, note: str) -> None: ...
@@ -158,6 +159,12 @@ class McpHttpClient:
         if not isinstance(out, dict) or "error" in out:
             raise LociError(f"loci {tool}: error response")
         return out
+
+    def start(self, inv: str, title: str) -> None:
+        """Create the investigation; an existing one is returned unchanged by the server."""
+        out = self._call("investigation_start", {"investigation_id": inv, "title": title})
+        if out.get("status") not in ("created", "resumed"):
+            raise LociError("loci investigation_start: not started")
 
     def export(self, inv: str) -> dict:
         b = self._call("investigation_export", {"investigation_id": inv}).get("bundle")

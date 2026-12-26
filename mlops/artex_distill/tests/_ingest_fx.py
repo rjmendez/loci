@@ -126,6 +126,9 @@ class FakeLoci:
         self.calls, self.stores, self.resolves = [], [], []
         self.drop_resolves = False
 
+    def start(self, inv, title):
+        self.calls.append(("start", inv, title))
+
     def export(self, inv):
         self.calls.append(("export", inv))
         return {"schema_version": "1.1", "findings": copy.deepcopy(self.findings),
