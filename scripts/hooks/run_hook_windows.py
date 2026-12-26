@@ -19,6 +19,7 @@ adds a hook_unreachable row to that hook's injection log (HOOK_USE_LOG=0 to not)
 """
 import json
 import os
+import random
 import subprocess
 import sys
 import time
@@ -28,11 +29,13 @@ from pathlib import Path
 
 USAGE = "usage: run_hook_windows.py <script.py> [subagent]"
 
-# The hook's injection log; same path, size and rotation as in pre_llm_grounding.py.
+# The hook's injection log; same path, size, rotation and lock as in pre_llm_grounding.py.
 # This file is installed alone, so it cannot import them.
 LOGGED_SCRIPT = "pre_llm_grounding.py"
 USE_LOG_MAX_BYTES = 8 * 1024 * 1024
 USE_LOG_KEEP = 4
+LOG_LOCK_WAIT_S = 2.0
+LOG_LOCK_STALE_S = 1.0
 
 
 def _table(parent: dict, name: str) -> dict:
@@ -75,6 +78,42 @@ def hook_env(config: dict, wsl_home: str) -> dict:
     return env
 
 
+def _lock_log(lock: Path) -> bool:
+    """As in pre_llm_grounding.py, which says why: the two must exclude each other."""
+    deadline = time.monotonic() + LOG_LOCK_WAIT_S
+    seen, since = None, 0.0
+    while True:
+        try:
+            os.close(os.open(lock, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o666))
+            return True
+        except OSError:
+            pass    # held, or just released: PermissionError on Windows, ENOENT on 9p
+        now = time.monotonic()
+        if now >= deadline:
+            return False
+        try:
+            stat = os.stat(lock)
+            holder = (stat.st_ino, stat.st_mtime_ns)
+            if holder != seen:
+                seen, since = holder, now
+            elif now - since >= LOG_LOCK_STALE_S:
+                os.unlink(lock)
+        except OSError:
+            seen = None
+        time.sleep(random.uniform(0.001, 0.005))
+
+
+def _unlock_log(lock: Path) -> None:
+    for _ in range(50):
+        try:
+            os.unlink(lock)
+            return
+        except FileNotFoundError:
+            return
+        except OSError:
+            time.sleep(0.002)    # Windows: a waiter has it open this instant
+
+
 def log_unreachable(env: dict, subagent: bool) -> None:
     """One injection-log row for a turn the hook never ran. Every error is swallowed."""
     try:
@@ -91,25 +130,31 @@ def log_unreachable(env: dict, subagent: bool) -> None:
             "host_event": "SubagentStart" if subagent else "UserPromptSubmit",
         }, separators=(",", ":")) + "\n").encode("utf-8")
         path.parent.mkdir(parents=True, exist_ok=True)
+        lock = path.with_name(path.name + ".excl")
+        locked = _lock_log(lock)
         try:
-            size = path.stat().st_size
-            if size and size + len(line) > USE_LOG_MAX_BYTES:
-                for n in range(USE_LOG_KEEP - 1, 0, -1):
-                    older = path.with_name(f"{path.name}.{n}")
-                    if older.exists():
-                        os.replace(older, path.with_name(f"{path.name}.{n + 1}"))
-                os.replace(path, path.with_name(f"{path.name}.1"))
-        except OSError:
-            pass    # no file yet, or a reader holds one open: append anyway
-        flags = (os.O_WRONLY | os.O_APPEND | os.O_CREAT
-                 | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0))
-        fd = os.open(path, flags, 0o666)
-        try:
-            os.write(fd, line)
+            try:
+                size = path.stat().st_size
+                if size and size + len(line) > USE_LOG_MAX_BYTES:
+                    for n in range(USE_LOG_KEEP - 1, 0, -1):
+                        older = path.with_name(f"{path.name}.{n}")
+                        if older.exists():
+                            os.replace(older, path.with_name(f"{path.name}.{n + 1}"))
+                    os.replace(path, path.with_name(f"{path.name}.1"))
+            except OSError:
+                pass    # no file yet, or a reader holds one open: append anyway
+            flags = (os.O_WRONLY | os.O_APPEND | os.O_CREAT
+                     | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0))
+            fd = os.open(path, flags, 0o666)
+            try:
+                os.write(fd, line)
+            finally:
+                os.close(fd)
         finally:
-            os.close(fd)
-    except Exception:
-        pass
+            if locked:
+                _unlock_log(lock)
+    except Exception as error:
+        print(f"run_hook: injection log row not written ({type(error).__name__})", file=sys.stderr)
 
 
 def warn_unavailable(subagent: bool, reason: str, note: str) -> int:

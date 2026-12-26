@@ -226,7 +226,10 @@ def test_an_unwritable_log_still_fails_open(tmp_path):
     proc = _run(tmp_path, HOOK)
     assert proc.returncode == 0
     assert json.loads(proc.stdout) == _warning("UserPromptSubmit", NO_HOME)
-    assert proc.stderr.strip() == "run_hook: no WSL home configured, failing open"
+    error = "PermissionError" if os.name == "nt" else "IsADirectoryError"
+    assert proc.stderr.splitlines() == [
+        f"run_hook: injection log row not written ({error})",
+        "run_hook: no WSL home configured, failing open"]
 
 
 def test_the_wrapper_rotates_past_8_mib_and_keeps_4(tmp_path):

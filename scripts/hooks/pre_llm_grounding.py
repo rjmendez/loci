@@ -45,6 +45,7 @@ import hashlib
 import json
 import math
 import os
+import random
 import re
 import sys
 import tempfile
@@ -227,6 +228,8 @@ USE_LOG_PATH = (Path(_MEMORY_DIR).parent / "instrumentation" / "memory_use_hook.
 USE_LOG_MAX_BYTES = 8 * 1024 * 1024
 USE_LOG_KEEP = 4                # rotated files kept beside the live one
 USE_LOG_MAX_CANDIDATES = 16
+LOG_LOCK_WAIT_S = 2.0           # longest wait for the log lock, then the row is appended without it
+LOG_LOCK_STALE_S = 1.0          # a lock file that stays the same this long was left by a dead process
 
 # Must sum to 1.0.
 RANKER_W_RELEVANCE = _env_num("HOOK_RANKER_W_RELEVANCE", 0.50)
@@ -595,26 +598,79 @@ def _rotate_log(path: Path) -> None:
     os.replace(path, path.with_name(f"{path.name}.1"))
 
 
+def _lock_log(lock: Path) -> bool:
+    """Create ``lock`` exclusively; False if that failed for LOG_LOCK_WAIT_S.
+
+    A lock file, not flock or msvcrt: exclusive create is honoured between Windows and
+    WSL processes on a Windows drive (9p). A lock is stale when the same file has been
+    seen for LOG_LOCK_STALE_S; its mtime is never compared with this clock, which can
+    drift between WSL and Windows.
+    """
+    deadline = time.monotonic() + LOG_LOCK_WAIT_S
+    seen, since = None, 0.0
+    while True:
+        try:
+            os.close(os.open(lock, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o666))
+            return True
+        except OSError:
+            pass    # held, or just released: PermissionError on Windows, ENOENT on 9p
+        now = time.monotonic()
+        if now >= deadline:
+            return False
+        try:
+            stat = os.stat(lock)
+            holder = (stat.st_ino, stat.st_mtime_ns)
+            if holder != seen:
+                seen, since = holder, now
+            elif now - since >= LOG_LOCK_STALE_S:
+                os.unlink(lock)
+        except OSError:
+            seen = None
+        time.sleep(random.uniform(0.001, 0.005))
+
+
+def _unlock_log(lock: Path) -> None:
+    for _ in range(50):
+        try:
+            os.unlink(lock)
+            return
+        except FileNotFoundError:
+            return
+        except OSError:
+            time.sleep(0.002)    # Windows: a waiter has it open this instant
+
+
 def _append_log_row(path: Path, row: dict) -> None:
-    """Append one row with a single non-blocking write. Every error is swallowed."""
+    """Append one row, one hook at a time. Nothing is raised.
+
+    O_APPEND alone loses rows when hooks run at once: Windows Python and WSL on a
+    Windows drive both seek and then write, so two writers use the same offset.
+    """
     try:
         line = (json.dumps(row, separators=(",", ":")) + "\n").encode("utf-8")
         path.parent.mkdir(parents=True, exist_ok=True)
+        lock = path.with_name(path.name + ".excl")
+        locked = _lock_log(lock)
         try:
-            size = path.stat().st_size
-            if size and size + len(line) > USE_LOG_MAX_BYTES:
-                _rotate_log(path)
-        except OSError:
-            pass    # no file yet, or a reader holds one open: append anyway
-        flags = (os.O_WRONLY | os.O_APPEND | os.O_CREAT
-                 | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0))
-        fd = os.open(path, flags, 0o666)
-        try:
-            os.write(fd, line)
+            try:
+                size = path.stat().st_size
+                if size and size + len(line) > USE_LOG_MAX_BYTES:
+                    _rotate_log(path)
+            except OSError:
+                pass    # no file yet, or a reader holds one open: append anyway
+            flags = (os.O_WRONLY | os.O_APPEND | os.O_CREAT
+                     | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0))
+            fd = os.open(path, flags, 0o666)
+            try:
+                os.write(fd, line)
+            finally:
+                os.close(fd)
         finally:
-            os.close(fd)
-    except Exception:
-        pass
+            if locked:
+                _unlock_log(lock)
+    except Exception as error:
+        print(f"pre_llm_grounding: injection log row not written ({type(error).__name__})",
+              file=sys.stderr)
 
 
 def _log_number(value) -> Optional[float]:

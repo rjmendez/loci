@@ -3011,3 +3011,124 @@ def test_log_rotates_past_8_mib_and_keeps_4(tmp_path):
     assert {p.name: p.read_bytes() for p in path.parent.iterdir()} == {
         name: b'{"n":7}\n', f"{name}.1": b'{"n":6}\n', f"{name}.2": b'{"n":5}\n',
         f"{name}.3": b'{"n":4}\n', f"{name}.4": b'{"n":3}\n'}
+
+
+# -- concurrent writers --------------------------------------------------------
+# Both modules that append to the injection log: the hook, and the Windows wrapper,
+# which is installed alone and so carries its own copy of the lock.
+
+WRAPPER_PATH = HOOK_PATH.with_name("run_hook_windows.py")
+
+
+def _writer(which):
+    """(module, write one row to ``log``) for the hook or the wrapper."""
+    if which == "hook":
+        module = load_hook()
+        return module, lambda log: module._append_log_row(log, {"event": "turn_end"})
+    spec = importlib.util.spec_from_file_location("_run_hook_windows_uut", WRAPPER_PATH)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module, lambda log: module.log_unreachable(
+        {"LOCI_MEMORY_DIR": str(log.parent.parent / "memory-sessions")}, False)
+
+
+def _log_and_lock(tmp_path):
+    log = tmp_path / "instrumentation" / "memory_use_hook.jsonl"
+    log.parent.mkdir()
+    return log, log.with_name("memory_use_hook.jsonl.excl")
+
+
+@pytest.mark.parametrize("which", ["hook", "wrapper"])
+def test_a_writer_waits_for_the_lock_holder(tmp_path, which):
+    module, write = _writer(which)
+    module.LOG_LOCK_WAIT_S = module.LOG_LOCK_STALE_S = 30.0
+    log, lock = _log_and_lock(tmp_path)
+    lock.touch()
+    writer = threading.Thread(target=write, args=(log,))
+    writer.start()
+    writer.join(0.5)
+    assert writer.is_alive()
+    assert not log.exists()
+    lock.unlink()
+    writer.join(10)
+    assert not writer.is_alive()
+    assert len(log.read_bytes().splitlines()) == 1
+    assert [p.name for p in log.parent.iterdir()] == ["memory_use_hook.jsonl"]
+
+
+@pytest.mark.parametrize("which", ["hook", "wrapper"])
+def test_a_lock_left_by_a_dead_writer_is_broken(tmp_path, which):
+    module, write = _writer(which)
+    assert (module.LOG_LOCK_WAIT_S, module.LOG_LOCK_STALE_S) == (2.0, 1.0)
+    module.LOG_LOCK_WAIT_S, module.LOG_LOCK_STALE_S = 30.0, 0.3
+    log, lock = _log_and_lock(tmp_path)
+    lock.touch()
+    os.utime(lock, (0, 0))      # its age on the clock is not what makes it stale
+    began = time.monotonic()
+    write(log)
+    assert 0.3 <= time.monotonic() - began < 10
+    assert len(log.read_bytes().splitlines()) == 1
+    assert [p.name for p in log.parent.iterdir()] == ["memory_use_hook.jsonl"]
+
+
+@pytest.mark.parametrize("which", ["hook", "wrapper"])
+def test_a_lock_never_released_delays_the_row_but_keeps_it(tmp_path, which):
+    module, write = _writer(which)
+    module.LOG_LOCK_WAIT_S, module.LOG_LOCK_STALE_S = 0.3, 30.0
+    log, lock = _log_and_lock(tmp_path)
+    lock.touch()
+    began = time.monotonic()
+    write(log)
+    assert 0.3 <= time.monotonic() - began < 10
+    assert len(log.read_bytes().splitlines()) == 1
+    assert lock.exists()        # another writer's lock is not removed on giving up
+
+
+@pytest.mark.parametrize("which,line", [
+    ("hook", "pre_llm_grounding: injection log row not written ("),
+    ("wrapper", "run_hook: injection log row not written ("),
+])
+def test_a_failed_append_is_reported_and_releases_the_lock(tmp_path, capsys, which, line):
+    module, write = _writer(which)
+    log, lock = _log_and_lock(tmp_path)
+    log.mkdir()                 # opening it for writing fails
+    write(log)
+    error = "PermissionError" if os.name == "nt" else "IsADirectoryError"
+    assert capsys.readouterr().err == f"{line}{error})\n"
+    assert not lock.exists()
+
+
+_STORM = """
+import importlib.util, sys, time
+from pathlib import Path
+spec = importlib.util.spec_from_file_location("uut", sys.argv[1])
+hook = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(hook)
+print("ready", flush=True)
+sys.stdin.readline()
+for n in range(25):
+    hook._append_log_row(Path(sys.argv[2]), {"worker": int(sys.argv[3]), "n": n, "pad": "x" * 300})
+"""
+
+
+def test_hooks_appending_at_once_lose_no_row(tmp_path):
+    """Red without the lock on Windows and on a 9p mount; O_APPEND alone is atomic on ext4."""
+    log, _ = _log_and_lock(tmp_path)
+    env = {k: os.environ[k] for k in ("PATH", "SYSTEMROOT", "TEMP", "TMP") if k in os.environ}
+    env.update(BASE_ENV, USERPROFILE=BASE_ENV["HOME"])
+    workers = [subprocess.Popen(
+        [sys.executable, "-I", "-c", _STORM, str(HOOK_PATH), str(log), str(w)], env=env,
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) for w in range(12)]
+    try:
+        assert [w.stdout.readline() for w in workers] == ["ready\n"] * 12
+        for worker in workers:
+            worker.stdin.write("go\n")
+            worker.stdin.flush()
+        assert [w.wait(timeout=60) for w in workers] == [0] * 12
+    finally:
+        for worker in workers:
+            worker.kill()
+            worker.communicate()
+    rows = [json.loads(line) for line in log.read_bytes().splitlines()]
+    assert sorted((r["worker"], r["n"]) for r in rows) == [
+        (w, n) for w in range(12) for n in range(25)]
