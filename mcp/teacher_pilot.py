@@ -4,6 +4,9 @@
 The other components want other shapes; this module converts, nothing more. Pure functions take injected
 text/judge/teacher callables; the CLI wires the live ones (Qdrant payload text, local judge, ``teacher_call``).
 
+These adapters are not wired: no server tool, loop or scheduled task in this repo runs them; they are
+run by hand for a pilot.
+
     python mcp/teacher_pilot.py distill-rows  --gold G --out rows.jsonl
     python mcp/teacher_pilot.py calibration   --gold G --judge-out judge.jsonl --gold-out gold.jsonl [--limit N]
     python mcp/teacher_pilot.py query-expand  --gold G --max-usd X [--limit N]

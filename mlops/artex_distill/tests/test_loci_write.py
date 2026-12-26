@@ -477,3 +477,23 @@ def test_mcp_client_never_prints_auth(tmp_path, monkeypatch, capsys):
     assert (rc, err, json.loads(out)["plan"]) == (0, "", {"store": 3, "skip_noop": 0, "supersede": 0, "reconcile": 0})
     assert seen == [("http://loci.invalid:9/mcp", {"Authorization": f"Bearer {F.MARKER}-tok"}, 30.0)]
     assert calls == [("investigation_export", {"investigation_id": INV})]
+
+
+@pytest.mark.parametrize("status", ["created", "resumed"])
+def test_mcp_client_starts_an_investigation(tmp_path, status):
+    calls, answers = [], [{"status": status, "manifest": {}}, {"status": "odd"}]
+
+    class Session:
+        async def call_tool(self, tool, args):
+            calls.append((tool, args))
+            return SimpleNamespace(isError=False, content=[SimpleNamespace(text=json.dumps(answers.pop(0)))])
+
+    @asynccontextmanager
+    async def ok(url, headers, timeout):
+        yield Session()
+
+    client = W.McpHttpClient(config_path=_claude_json(tmp_path), session_factory=ok)
+    assert client.start("loci-loop-gaps", "a title") is None
+    assert calls == [("investigation_start", {"investigation_id": "loci-loop-gaps", "title": "a title"})]
+    with pytest.raises(W.LociError, match="loci investigation_start: not started"):
+        client.start("loci-loop-gaps", "a title")

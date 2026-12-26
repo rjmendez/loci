@@ -1,0 +1,122 @@
+"""Launch a grounding hook from Windows: run_hook_windows.py <script.py> [subagent]
+
+For a host where Claude Code runs on Windows, the hook scripts are installed in a
+WSL home, and the backends listen on Windows loopback (unreachable from WSL). This
+runs the script with Windows Python, reaching it over the UNC share. Install it
+with scripts/install_live_hooks.py --wrapper-dest.
+
+Settings, from ~/.loci/backends.toml (see backends.toml.example):
+  [hooks] wsl_home   the WSL home as Windows sees it (env LOCI_HOOK_WSL_HOME wins)
+  [hooks.env]        per-machine environment for the hook scripts
+  [ollama], [qdrant] endpoints
+
+A variable already set in the environment is never overwritten; [hooks.env] wins
+over the defaults set here.
+
+No WSL home, or a script that cannot be reached, is not an error: the wrapper
+prints a warning as hook context and exits 0.
+"""
+import json
+import os
+import subprocess
+import sys
+import time
+import tomllib
+from pathlib import Path
+
+USAGE = "usage: run_hook_windows.py <script.py> [subagent]"
+
+
+def _table(parent: dict, name: str) -> dict:
+    value = parent.get(name)
+    return value if isinstance(value, dict) else {}
+
+
+def load_config() -> dict:
+    try:
+        return tomllib.loads((Path.home() / ".loci" / "backends.toml").read_text("utf-8"))
+    except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError):
+        return {}  # fail open: the hook reports grounding unavailable
+
+
+def hook_env(config: dict, wsl_home: str) -> dict:
+    env = dict(os.environ)
+    ollama, qdrant = _table(config, "ollama"), _table(config, "qdrant")
+    values = {
+        "OLLAMA_BASE_URL": ollama.get("url"),
+        "QDRANT_URL": qdrant.get("url"),
+        "QDRANT_API_KEY": qdrant.get("api_key"),
+        "HERMES_HOME": os.path.join(wsl_home, ".hermes"),
+        # Meant to make "~" in the hook scripts the WSL home. Windows normally sets
+        # USERPROFILE already, and then this has no effect.
+        "USERPROFILE": wsl_home,
+        # The wiring-obligation check reads the live server's investigation store,
+        # which is under the Windows home, not the WSL one.
+        "LOCI_MEMORY_DIR": str(Path.home() / ".loci" / "memory-sessions"),
+    }
+    for name, value in _table(_table(config, "hooks"), "env").items():
+        if isinstance(value, bool):
+            values[name] = "true" if value else "false"
+        elif isinstance(value, (str, int, float)):
+            values[name] = str(value)
+        else:
+            print(f"run_hook: [hooks.env] {name} is not a scalar, ignored", file=sys.stderr)
+    for name, value in values.items():
+        if value and not env.get(name):
+            env[name] = value
+    return env
+
+
+def warn_unavailable(subagent: bool, reason: str, note: str) -> int:
+    print(json.dumps({"hookSpecificOutput": {
+        "hookEventName": "SubagentStart" if subagent else "UserPromptSubmit",
+        "additionalContext": (
+            "[WARNING: memory grounding UNAVAILABLE this turn \u2014 " + reason + ". "
+            "Do NOT rely on parametric memory for cross-file references, API names, field names, "
+            "or import paths. Read the relevant files before using any name.]"
+        ),
+    }}))
+    print("run_hook: " + note, file=sys.stderr)
+    return 0
+
+
+def main(argv: list[str]) -> int:
+    if len(argv) not in (1, 2) or (len(argv) == 2 and argv[1] != "subagent"):
+        print(USAGE, file=sys.stderr)
+        return 1
+    subagent = len(argv) == 2
+
+    config = load_config()
+    wsl_home = os.environ.get("LOCI_HOOK_WSL_HOME") or _table(config, "hooks").get("wsl_home")
+    if not isinstance(wsl_home, str) or not wsl_home:
+        return warn_unavailable(
+            subagent,
+            "no WSL home is configured (set LOCI_HOOK_WSL_HOME or [hooks] wsl_home in ~/.loci/backends.toml)",
+            "no WSL home configured, failing open",
+        )
+
+    env = hook_env(config, wsl_home)
+    if subagent:
+        env["HERMES_SUBAGENT"] = "1"
+    script = os.path.join(wsl_home, ".claude", "hooks", argv[0])
+
+    # The scripts live behind the \\wsl.localhost share, which is briefly unavailable while the
+    # distro starts or the provider initialises. Python exits 2 for a missing script, and the host
+    # reads exit 2 from a UserPromptSubmit hook as "block this prompt". Retry briefly, then fail
+    # open with a visible warning, the same as the script does when its own backends are down.
+    for _ in range(4):
+        if os.path.isfile(script):
+            break
+        time.sleep(0.5)
+    else:
+        return warn_unavailable(
+            subagent,
+            "the hook script is unreachable at " + script + " (WSL share not mounted?)",
+            "script unreachable, failing open: " + script,
+        )
+
+    return subprocess.run([sys.executable, "-I", script], env=env).returncode
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

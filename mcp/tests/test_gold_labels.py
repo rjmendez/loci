@@ -38,6 +38,7 @@ def env(monkeypatch, tmp_path):
         if k.startswith(("LOCI_TEACHER_", "LOCI_GOLD_")):
             monkeypatch.delenv(k)
     monkeypatch.setattr(backends, "_CONFIG_PATH", str(tmp_path / "backends.toml"))
+    monkeypatch.setenv("LOCI_TEACHER_MONTH_TOTAL", "0")   # spend from the ledger rows; see test_teacher_month_total.py
     backends._config_cache_clear()
     T.cache_clear()
     T._reservations.clear()
@@ -243,6 +244,25 @@ def test_guard_refusal_stops_cleanly_counts_and_sends_nothing(env):
     configure(env, enabled=True)                                         # positive twin, same inputs
     rep2, gw2, _ = build(env, qs("a", "b"), {"grp-a": [1], "grp-b": [1], "grp-d": [1]}, out=out)
     assert len(gw2.calls) == 4 and rep2["stopped"] is None and rep2["refusals"] == {}
+
+
+@pytest.mark.parametrize("reason", ["ledger_total_missing", "ledger_total_unreadable", "ledger_gap"])
+def test_month_total_reason_without_a_decision_is_still_a_stop(reason):
+    asked = []
+
+    def call_for(why):
+        def call(role, prompt, max_tokens, purpose):
+            asked.append(role)
+            return {"ok": False, "reason": why}
+        return call
+
+    run = G._Run(call_for(reason), None)
+    assert run.ask("label_a", "p", 1, "t") is None
+    assert (run.refusals, run.errors, run.stop) == ({reason: 1}, {}, reason)
+    other = G._Run(call_for("empty_response"), None)        # twin: not a guard reason
+    assert other.ask("label_a", "p", 1, "t") is None
+    assert (other.refusals, other.errors, other.stop) == ({}, {"empty_response": 1}, None)
+    assert asked == ["label_a", "label_a"]
 
 
 def test_per_call_cap_refusal_is_reported_not_swallowed(env):

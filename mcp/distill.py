@@ -3,6 +3,9 @@
 Pure and offline: no model call, no GPU, no write outside the export dir. Promotion is a manual step;
 ``decide`` only returns a decision with reasons. Criteria are data (a JSON file), never code constants.
 
+Promotion is not wired: nothing in this repo runs ``gate``/``decide`` on a schedule or acts on its result,
+and a "promote" changes no model or config.
+
 Row formats (JSONL):
   gold / teacher:  {"query_id"|"id", "claim", "evidence", "label"|"gold_correct" (0/1/bool), ["teacher_label"]}
   Gold wins over a teacher label for the same query id. Splits are by query id, so one query never

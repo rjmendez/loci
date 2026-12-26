@@ -53,6 +53,10 @@ guard has, and `monthly_usd_cap` is enforced against it alone. Compare
 stale price table or ledger problem: fix it before raising a cap. A cap set in the provider Console
 is a second brake, set it at or just above `monthly_usd_cap`.
 
+The ledger rotates well inside a month, so seed the month total once (`teacher.py ledger-init
+--month-usd X`, month-to-date from `status` or the Console, whichever is higher) and schedule
+`teacher.py ledger-fold` hourly. See "Month total" in `docs/teacher.md`.
+
 ## First live pilot
 
 Run from the repo root with `PYTHONPATH` set to it. The owner runs these, with the caps above.

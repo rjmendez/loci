@@ -216,7 +216,8 @@ pre_llm_grounding.py (v3)
     │       (HOOK_MMR_LAMBDA controls relevance-vs-diversity trade-off;
     │        HOOK_PHERO_EPSILON controls random exploration probability)
     ├── 9. Stigmergic pheromone deposit on the selected loci_memory points
-    │       (fire-and-forget; only that collection has payloads we own)
+    │       (off unless HOOK_PHERO_DEPOSIT > 0; only that collection has
+    │       payloads we own)
     ├── 10. Optional spreading activation enrichment (SA-RAG, arxiv 2512.15922)
     │       Seeds from mnemosyne hits carrying mnemosyne_id;
     │       result DISCARDED if SA took > HOOK_SA_TIMEOUT_MS, or skipped when
@@ -259,12 +260,30 @@ writes the tool audit log.
 | `HOOK_SA_ENABLED` | `true` | Enable spreading activation enrichment |
 | `HOOK_SA_TIMEOUT_MS` | `25` | SA budget in ms; result discarded if exceeded |
 | `HOOK_MMR_LAMBDA` | `0.75` | MMR relevance weight (1.0 = pure relevance) |
-| `HOOK_PHERO_BETA` | `0.08` | Pheromone score boost coefficient |
+| `HOOK_PHERO_BETA` | `0` | Pheromone score boost coefficient (`0.08` turns it on) |
 | `HOOK_PHERO_HALFLIFE_H` | `24` | Pheromone evaporation half-life (hours) |
-| `HOOK_PHERO_DEPOSIT` | `1.0` | Pheromone deposited per retrieval |
+| `HOOK_PHERO_DEPOSIT` | `0` | Pheromone deposited per retrieval; `0` writes nothing (`1.0` turns it on) |
 | `HOOK_PHERO_EPSILON` | `0.05` | ε-exploration probability |
 | `HOOK_RULES_DIR` | `<profile>/rules` | Rules summary appended to the injected block |
 | `HOOK_BLOCK_MODE` | `0` | `pre_tool_grounding.py`: block on detection instead of audit |
+| `HOOK_REVOCATION_FILTER` | `1` | `0` turns off the retracted/superseded Qdrant filter and the revocation list |
+| `HOOK_EXCLUDE_SOURCES` | `reflection_loop_tick,litellm` | `loci_memory` sources never injected; empty excludes none |
+| `HOOK_EXCLUDE_SOURCES_MNEMOSYNE` | `loci-mcp` | The same for the `mnemosyne` collection |
+| `HOOK_INJECT_MODE` | `advisory` | `off` searches nothing and injects no memory lines |
+| `HOOK_RECENT_TTL_S` | `1800` | A hit is not repeated to the same session for this long; `0` repeats it |
+| `HOOK_GROUND_AUTOMATED` | _(unset)_ | Set to ground peer messages, task notifications and system notices too |
+| `HOOK_FALLBACK_TIMEOUT` | `3.0` | Bound on the BeamMemory fallback (s) |
+
+### Revocation
+
+A retracted or superseded finding is kept out of the block twice. The search itself
+carries a `must_not` filter on the payload flags; a rejected filter counts as a failed
+collection and is never retried without it. Then `scripts/hooks/revocation.py` checks
+each hit against `<LOCI_MEMORY_DIR>/../instrumentation/revoked.json`, which
+`scripts/build_revocation_list.py --memory-dir <dir>` writes from the append-only logs.
+A hit with an id is matched by id; a Mnemosyne hit, which has none, by a hash of its
+text. When the list is missing or older than 48 h those hits are labelled
+`retraction status unknown`.
 
 > `GROUNDING_EXTRA_COLLECTIONS` is read independently by the grounding hook.
 > `EXTRA_RAG_COLLECTIONS` is a separate variable read by `a2a_server/server.py`

@@ -17,6 +17,9 @@ ALERT_AFTER failed passes in a row one Windows Application warning is logged (so
 source is already registered, and registering a new one needs elevation). A warning that could not be logged is
 recorded as ``"alert": "failed"`` and tried again on the next failed pass. The state is saved as ``"pending"``
 before the warning is sent, so a state file that cannot be written stops the pass, not its memory of a warning.
+The same warning is used for a worse scorecard verdict unanswered for over 48 h (the scorecard step's
+``unanswered_worse``): once per verdict, kept in ``worse_alerted``; one that could not be logged is recorded as
+``"worse_alert": "failed"`` and tried again on the next pass. It does not fail the pass.
 Exit codes: 0 every step passed or another pass is running, 1 a step failed.
 """
 from __future__ import annotations
@@ -35,6 +38,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 STATE_DIR = Path.home() / ".loci"
 ALERT_AFTER = 3
+WORSE_ALERT_AFTER_S = 48 * 3600
 REPLACE_TRIES, REPLACE_WAIT = 10, 0.5
 Steps = Sequence[tuple[str, list[str], int]]
 
@@ -70,8 +74,10 @@ def _result(out: dict):
     """What the health file keeps of a step's output: counts only."""
     if "dispositions" in out:                                   # next-slate
         return {k: out.get(k) for k in ("written", "dir", "dispositions")}
-    if isinstance(out.get("loci"), dict):                       # scorecard
-        return {"write": out["loci"].get("write"), "warnings": out.get("warnings")}
+    loci, worse = out.get("loci"), out.get("unanswered_worse")
+    if isinstance(loci, dict) or worse:                         # scorecard; worse verdicts count with Loci down too
+        return {"write": loci.get("write") if isinstance(loci, dict) else None, "warnings": out.get("warnings"),
+                **({"unanswered_worse": worse} if worse else {})}
     return out.get("write") or out.get("counts")
 
 
@@ -128,6 +134,31 @@ def _previous(health: Path) -> tuple[int, str | None, str | None]:
         return 0, None, None
 
 
+def _told(health: Path) -> list[str]:
+    """The worse verdicts an earlier pass has warned about; a missing or odd file counts as none."""
+    try:
+        told = json.loads(health.read_text(encoding="utf-8")).get("worse_alerted")
+    except (OSError, ValueError, AttributeError):
+        return []
+    return [k for k in told if isinstance(k, str)] if isinstance(told, list) else []
+
+
+def _worse(done: dict, told: list[str], now: float) -> tuple[list[str], dict[str, str], list[str]]:
+    """(warned keys still unanswered, {key: line} of every overdue verdict, overdue keys not yet warned about).
+
+    A pass whose scorecard step gave no result says nothing about what is answered: ``told`` is kept."""
+    result = done.get("scorecard", {}).get("result")
+    if not isinstance(result, dict):
+        return told, {}, []
+    listed, overdue = set(), {}
+    for w in result.get("unanswered_worse") or []:
+        key = f"{w['build']}|{w['kind']}|{w['measure']}"
+        listed.add(key)
+        if now - w["filled"] > WORSE_ALERT_AFTER_S:
+            overdue[key] = f"{w['build']} {w['measure']} ({w['kind']})"
+    return [k for k in told if k in listed], overdue, [k for k in overdue if k not in told]
+
+
 def _save(health: Path, state: dict) -> None:
     """Replace the file; on Windows that fails while a reader has it open, so try for about five seconds."""
     tmp = health.with_suffix(".tmp")
@@ -143,7 +174,7 @@ def _save(health: Path, state: dict) -> None:
 
 
 def run_pass(steps: Steps, state_dir: Path, alert: Callable[[str], bool] = warn,
-             skip: Callable[[str], str | None] = lambda name: None) -> int:
+             skip: Callable[[str], str | None] = lambda name: None, clock: Callable[[], float] = time.time) -> int:
     """``skip`` is asked just before each step; its answer is the reason not to run it."""
     lock = _lock(state_dir / "artex_ingest.lock")
     if lock is None:
@@ -152,6 +183,7 @@ def run_pass(steps: Steps, state_dir: Path, alert: Callable[[str], bool] = warn,
     with lock:
         health = state_dir / "artex_ingest_health.json"
         fails, last_ok, alerted = _previous(health)
+        told = _told(health)
         started = dt.datetime.now().isoformat(timespec="seconds")
         done = {}
         for name, cmd, timeout in steps:
@@ -162,10 +194,20 @@ def run_pass(steps: Steps, state_dir: Path, alert: Callable[[str], bool] = warn,
         due = fails >= ALERT_AFTER and alerted != "logged"
         now = {"ok": not bad, "started": started, "finished": dt.datetime.now().isoformat(timespec="seconds"),
                "last_ok": last_ok, "failures_in_a_row": fails, "alert": "pending" if due else alerted, "steps": done}
+        told, overdue, new = _worse(done, told, clock())
+        if told:
+            now["worse_alerted"] = told
         _save(health, now)
         if due:
             said = alert(f"ARTEX to Loci ingest failed {fails} passes in a row ({', '.join(bad)}); last ok {last_ok}")
             now["alert"] = "logged" if said else "failed"
+            _save(health, now)
+        if new:
+            if alert(f"ARTEX scorecard: {len(overdue)} worse verdict(s) unanswered for over 48 h: "
+                     f"{'; '.join(overdue.values())}"):
+                now["worse_alerted"] = sorted([*told, *new])
+            else:
+                now["worse_alert"] = "failed"
             _save(health, now)
         print(json.dumps(now))
         return 1 if bad else 0
