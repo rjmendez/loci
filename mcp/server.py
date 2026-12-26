@@ -270,6 +270,8 @@ from inv_store import (  # noqa: E402,F401
     _distinctive_entity_set, _CONFIDENCE_TO_NUMERIC, _node_numeric_confidence,
     StoreBusyError, _locked_file,
 )
+import recall_filter  # noqa: E402
+import revocation_list  # noqa: E402
 from recall_filter import build_recall_filter  # noqa: E402
 from provenance_firewall import (  # noqa: E402
     DETERMINISTIC_DERIVED,
@@ -4661,7 +4663,10 @@ def finding_resolve(
         note: Optional free-text note explaining the resolution.
 
     Returns:
-        JSON: {"resolved": true, "finding_id": ..., "resolution": ...}
+        JSON: {"resolved": true, "finding_id": ..., "resolution": ...,
+        "index_payload": "ok" | "missing" | "unavailable" | "failed"}
+        ``index_payload`` says whether the finding's index point carries the new
+        resolution; the resolution is recorded whatever it says.
         On error: {"error": "<message>"}
     """
     manifest = _load_manifest(investigation_id)
@@ -4704,11 +4709,47 @@ def finding_resolve(
         "finding_id": str(finding_id),
         "resolution": res,
     })
+    index_payload = _qdrant_set_resolution(str(finding_id), res, record["ts"])
+    _request_revocation_rebuild()
     return json.dumps({
         "resolved": True,
         "finding_id": str(finding_id),
         "resolution": res,
+        "index_payload": index_payload,
     }, indent=2)
+
+
+def _point_is_missing(exc: Exception) -> bool:
+    text = str(exc).lower()
+    return "not found" in text or "no point" in text or "404" in text
+
+
+def _qdrant_set_resolution(finding_id: str, resolution: str, ts: str) -> str:
+    """Mirror a finding's resolution onto its index point. Soft.
+
+    Returns ``ok``, ``missing`` (no point for the finding), ``unavailable`` (no
+    client) or ``failed``. Never raises: finding_updates.jsonl is the record.
+    """
+    try:
+        client, col = _get_qdrant()
+        if client is None:
+            return "unavailable"
+        client.set_payload(collection_name=col, payload={"resolution": resolution, "resolved_at": ts},
+                           points=[finding_id], wait=True)
+    except Exception as exc:
+        if _point_is_missing(exc):
+            return "missing"
+        logger.warning("resolution not propagated to the Qdrant point of %s: %r", finding_id, exc)
+        return "failed"
+    return "ok"
+
+
+def _request_revocation_rebuild() -> None:
+    """Schedule a rebuild of revoked.json after a change to what is revoked. Fail-open."""
+    try:
+        revocation_list.request_rebuild(MEMORY_DIR)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("revocation list rebuild not scheduled: %r", exc)
 
 
 def _procedure_success_rate(success_count: int, attempt_count: int) -> float | None:
@@ -6029,12 +6070,67 @@ def _search_annotate_rows(rows: list[dict]) -> None:
                 r["stale"] = _st
 
 
+_DEFAULT_RECALL_EXCLUDE_SOURCES = "reflection_loop_tick,litellm"
+
+
+def _recall_excluded_sources(include_self_reflection: bool) -> list[str]:
+    """Row ``source`` values the recall tools drop: ``LOCI_RECALL_EXCLUDE_SOURCES``,
+    comma separated; an empty string excludes nothing."""
+    if include_self_reflection:
+        return []
+    raw = os.environ.get("LOCI_RECALL_EXCLUDE_SOURCES", _DEFAULT_RECALL_EXCLUDE_SOURCES)
+    return [s.strip() for s in raw.split(",") if s.strip()]
+
+
+def _is_self_reflection(row: dict, sources: list[str], scope_investigation_id: Optional[str] = None) -> bool:
+    """True for an excluded-source row. A call scoped to the row's investigation keeps it."""
+    if str(row.get("source") or "") not in sources:
+        return False
+    return not (scope_investigation_id and str(row.get("investigation_id") or "") == scope_investigation_id)
+
+
+def _split_self_reflection(rows: list[dict], sources: list[str],
+                           scope_investigation_id: Optional[str] = None) -> tuple[list[dict], set[str]]:
+    """Return ``(kept, distinct excluded finding keys)``."""
+    kept: list[dict] = []
+    excluded: set[str] = set()
+    for row in rows:
+        if _is_self_reflection(row, sources, scope_investigation_id):
+            excluded.add(recall_filter.RecallFilter.finding_key(row))
+        else:
+            kept.append(row)
+    return kept, excluded
+
+
+def _source_exclusion_filter(sources: list[str]):
+    from qdrant_client.models import Filter, FieldCondition, MatchAny
+    return Filter(must_not=[FieldCondition(key="source", match=MatchAny(any=list(sources)))])
+
+
+def _search_row_is_superseded(row: dict) -> bool:
+    """The logs' last word on the row's finding, else the row's own ``resolution``."""
+    inv = str(row.get("investigation_id") or "")
+    fid = recall_filter.RecallFilter.row_finding_id(row)
+    if inv and fid:
+        try:
+            inv_path = recall_filter._safe_child(MEMORY_DIR, inv)
+            logged = recall_filter._final_resolutions(inv_path).get(fid) if inv_path else None
+        except Exception as exc:  # fail-open: an unreadable dir must not fail the search
+            logger.debug("superseded check failed for %s in %r: %r", fid, inv, exc)
+            logged = None
+        if logged:
+            return logged == "superseded"
+    return str(row.get("resolution") or "").lower() == "superseded"
+
+
 def _search_empty_response(
     qdrant: dict,
     mnemo_enabled: bool,
     excluded_retracted: int = 0,
     include_retracted: bool = False,
     retraction_filter: Optional[dict] = None,
+    excluded_superseded: int = 0,
+    excluded_self_reflection: int = 0,
 ) -> str:
     """Build the JSON payload for an empty investigation_search result set.
 
@@ -6044,6 +6140,8 @@ def _search_empty_response(
     """
     qdrant_avail = bool(os.environ.get("QDRANT_URL", ""))
     honesty = {
+        "excluded_superseded": excluded_superseded,
+        "excluded_self_reflection": excluded_self_reflection,
         "excluded_retracted": excluded_retracted,
         "include_retracted": include_retracted,
         "retraction_filter": retraction_filter or {"status": "ok"},
@@ -6064,6 +6162,8 @@ def _search_empty_response(
         mode = "rag_degraded"
     elif excluded_retracted:
         mode = "all_retracted"
+    elif excluded_superseded or excluded_self_reflection:
+        mode = "all_excluded"
     else:
         mode = "no_matches"
     payload = {
@@ -6093,6 +6193,8 @@ def investigation_search(
     min_confidence: str = "low",
     resolution: Optional[str] = None,
     requesting_agent_id: Optional[str] = None,
+    include_superseded: bool = False,
+    include_self_reflection: bool = False,
 ) -> str:
     """
     Search findings by similarity.
@@ -6115,6 +6217,14 @@ def investigation_search(
                     open/fixed/intentional/wontfix/superseded, only findings in that
                     resolution state are returned. Omit (default) to return all.
                     Each result row surfaces its ``resolution`` (absent -> "open").
+        include_superseded: With ``resolution`` unset, superseded findings are dropped
+                    and counted under ``excluded_superseded``; True keeps them.
+                    ``resolution="superseded"`` returns them either way.
+        include_self_reflection: Keep rows whose ``source`` is in
+                    ``LOCI_RECALL_EXCLUDE_SOURCES`` (default the reflection loop and
+                    LiteLLM model output). They are otherwise dropped and counted
+                    under ``excluded_self_reflection``, except rows of the
+                    investigation the search is scoped to.
         requesting_agent_id: Optional agent_id of the caller. Rows from an
                     investigation with a non-empty ACL that the caller is neither
                     owner nor member of are dropped and counted under
@@ -6149,6 +6259,10 @@ def investigation_search(
     )
 
     _excluded_retracted: set[str] = set()  # distinct findings, not duplicate rows
+    _excluded_superseded: set[str] = set()
+    _excluded_reflection: set[str] = set()
+    _drop_superseded = resolution is None and not include_superseded
+    _excluded_sources = _recall_excluded_sources(include_self_reflection)
 
     _, recall_fn = _get_mnemo_funcs()
     mnemo_enabled = recall_fn is not None
@@ -6189,6 +6303,12 @@ def investigation_search(
         if _acl_denied(str(row.get("investigation_id") or "")):
             _excluded_acl["n"] += 1
             return
+        if _is_self_reflection(row, _excluded_sources, investigation_id):
+            _excluded_reflection.add(recall_filter.RecallFilter.finding_key(row))
+            return
+        if _drop_superseded and _search_row_is_superseded(row):
+            _excluded_superseded.add(recall_filter.RecallFilter.finding_key(row))
+            return
         key = "|".join([
             str(row.get("investigation_id", "")),
             str(row.get("record_type", "")),
@@ -6218,6 +6338,22 @@ def investigation_search(
                 _add_row(row)
                 if len(deduped) >= limit:
                     break
+            # Dropped rows took result slots: ask once more with those sources filtered
+            # inside Qdrant, so the exclusion does not also shorten the answer.
+            if len(deduped) < limit and any(
+                    _is_self_reflection(r, _excluded_sources, investigation_id) for r in qdrant.get("results", [])):
+                refill = _qdrant_similarity_search(
+                    query,
+                    investigation_id=investigation_id,
+                    limit=int(_route_mod.get("qdrant_limit", _base_qdrant_limit)),
+                    rerank_top_k=limit,
+                    min_confidence=min_confidence if min_confidence != "low" else None,
+                    exclude_sources=_excluded_sources,
+                )
+                for row in refill.get("results", []) if refill.get("ok") else []:
+                    if len(deduped) >= limit:
+                        break
+                    _add_row(row)
 
     deduped = _search_apply_confidence_floor(deduped, min_confidence)
 
@@ -6241,7 +6377,8 @@ def investigation_search(
     _rfilter_status = _rfilter.status() if _rfilter is not None else {"status": "ok"}
     if not deduped:
         empty = _search_empty_response(
-            qdrant, mnemo_enabled, len(_excluded_retracted), include_retracted, _rfilter_status
+            qdrant, mnemo_enabled, len(_excluded_retracted), include_retracted, _rfilter_status,
+            len(_excluded_superseded), len(_excluded_reflection),
         )
         if _excluded_acl["n"]:
             # Everything matched was withheld by an ACL; say so rather than "no matches".
@@ -6266,6 +6403,8 @@ def investigation_search(
         "mode": mode,
         "results": deduped[: max(1, min(limit, 200))],
         "excluded_retracted": len(_excluded_retracted),
+        "excluded_superseded": len(_excluded_superseded),
+        "excluded_self_reflection": len(_excluded_reflection),
         **({"excluded_acl": _excluded_acl["n"]} if _excluded_acl["n"] else {}),
         "include_retracted": include_retracted,
         "retraction_filter": _rfilter_status,
@@ -8775,8 +8914,7 @@ def _qdrant_set_retracted(finding_ids: list[str], *, retracted: bool, ts: str) -
             client.set_payload(collection_name=col, payload=payload, points=[fid], wait=True)
             out["updated"] += 1
         except Exception as exc:
-            text = str(exc).lower()
-            if "not found" in text or "no point" in text or "404" in text:
+            if _point_is_missing(exc):
                 out["missing"] += 1
                 continue
             # Anything else (unreachable, timeout, auth) will fail for the rest
@@ -8964,6 +9102,7 @@ def memory_retract(
         logger.info("memory_retract busy for %s/%s: %s", investigation_id, target, exc)
         return _busy_result(exc, investigation_id=investigation_id, target=str(target).strip())
 
+    _request_revocation_rebuild()
     quarantine_recorded = _retract_quarantine_verdict(seeds, seed_anchor, reason, contaminated_ids)
 
     _event_log_append({
@@ -9077,6 +9216,7 @@ def memory_restore(
         logger.info("memory_restore busy for %s/%s: %s", investigation_id, target_fid, exc)
         return _busy_result(exc, investigation_id=investigation_id, finding_id=target_fid)
 
+    _request_revocation_rebuild()
     return json.dumps({
         "finding_id": target_fid,
         "restored": True,
@@ -10209,6 +10349,36 @@ def _rag_search_collections(collections, search_queries, limit, agent_filter, er
     return list(best.values())
 
 
+def _rag_refill(kept, collections, search_queries, limit, sources, exclude_types, errors) -> list[dict]:
+    """``kept`` plus, for each of ``collections`` (those that lost rows) left short of
+    ``limit``, a second search that filters ``sources`` inside Qdrant, so dropping them
+    does not also shorten the context."""
+    from qdrant_client.models import Filter, FieldCondition, MatchAny
+
+    out = list(kept)
+    seen = {(r.get("origin"), r.get("id")) for r in out}
+    for col in collections:
+        if sum(1 for r in out if r.get("origin") == col) >= limit:
+            continue
+        query_filter = _source_exclusion_filter(sources)
+        if col == "agent_core_chunks" and exclude_types:
+            query_filter = Filter(must_not=list(query_filter.must_not) + [
+                FieldCondition(key="type", match=MatchAny(any=exclude_types))])
+        for sq in search_queries:
+            try:
+                hits = _qdrant_search_collection(sq, collection_name=col, limit=limit, query_filter=query_filter)
+            except Exception as exc:
+                errors.append(f"{col}: {exc}")
+                logger.warning("rag_context_search: refill of collection %s failed: %s", col, exc)
+                continue
+            for h in _split_self_reflection(hits, sources)[0]:
+                key = (h.get("origin"), h.get("id"))
+                if key not in seen:
+                    seen.add(key)
+                    out.append(h)
+    return out
+
+
 def _rag_apply_decay(results: list[dict]) -> None:
     """Rescore findings in place with Ebbinghaus exponential time decay.
 
@@ -10345,6 +10515,7 @@ def rag_context_search(
     expand_query: Optional[bool] = None,
     mode: Literal["normal", "compact"] = "normal",
     requesting_agent_id: Optional[str] = None,
+    include_self_reflection: bool = False,
 ) -> str:
     """
     Run hybrid RAG over Qdrant and return prompt-ready cited context.
@@ -10391,11 +10562,14 @@ def rag_context_search(
             from an investigation whose ACL the caller cannot read are dropped
             and counted in ``excluded_acl``. The caller is the transport-bound
             identity (or this process); this argument can only narrow it.
+        include_self_reflection: Keep hits whose ``source`` is in
+            ``LOCI_RECALL_EXCLUDE_SOURCES`` (default the reflection loop and
+            LiteLLM model output); otherwise they are dropped and counted.
 
     Returns:
         JSON ``{query, context, sources, total_chars, truncated, result_count,
         mode, collections_searched, qdrant_available, excluded_retracted,
-        excluded_acl}``.
+        excluded_self_reflection, excluded_acl}``.
     """
     if not query or not query.strip():
         return json.dumps({"error": "query must not be empty", "results": [], "query": query})
@@ -10454,6 +10628,15 @@ def rag_context_search(
         # Expansion only widens the candidate pool; the cross-encoder re-ranks against the ORIGINAL query.
         all_results.extend(_rag_search_collections(_collections, search_queries, limit, _agent_filter, errors))
 
+        _excluded_sources = _recall_excluded_sources(include_self_reflection)
+        _dropped_from = {r.get("origin") for r in all_results if _is_self_reflection(r, _excluded_sources)}
+        all_results, _rag_self_excluded = _split_self_reflection(all_results, _excluded_sources)
+        _rag_refill_errors: list[str] = []
+        if _rag_self_excluded:
+            all_results = _rag_refill(all_results, [c for c in _collections if c in _dropped_from],
+                                      search_queries, limit, _excluded_sources, exclude_types,
+                                      _rag_refill_errors)
+
         # memory_retract keeps the finding's Qdrant point: drop retracted hits by id
         # before ranking, access tracking and assembly; mark superseded ones.
         _rfilter = build_recall_filter(
@@ -10500,6 +10683,9 @@ def rag_context_search(
     ctx["collections_searched"] = _collections
     ctx["collections_failed"] = sorted(_failed_cols)
     ctx["excluded_retracted"] = len(_rag_excluded)
+    ctx["excluded_self_reflection"] = len(_rag_self_excluded)
+    if _rag_refill_errors:
+        ctx["refill_errors"] = _rag_refill_errors
     ctx["excluded_acl"] = _rag_acl_excluded
     if _rag_quarantined:
         ctx["excluded_quarantine"] = _rag_quarantined
@@ -10541,6 +10727,22 @@ def _surface_query_filter(investigation_id: Optional[str]) -> Optional[object]:
             "- search will NOT be scoped: %r", investigation_id, exc,
         )
         return None
+
+
+def _surface_refill(kept: list[dict], context: str, limit: int, sources: list[str]) -> list[dict]:
+    """``kept`` plus a second search with ``sources`` filtered inside Qdrant. Fail-open.
+
+    Only reached when rows were dropped, which a call scoped to one investigation
+    never does (its own rows are kept), so this search is unscoped.
+    """
+    try:
+        hits = _qdrant_search_collection(context, collection_name=QDRANT_COLLECTION_PREFIX,
+                                         limit=limit, query_filter=_source_exclusion_filter(sources))
+    except Exception as exc:
+        logger.warning("memory_surface: refill search failed: %s", exc)
+        return kept
+    seen = {r.get("id") for r in kept}
+    return kept + [h for h in _split_self_reflection(hits, sources)[0] if h.get("id") not in seen]
 
 
 def _surface_apply_decay(rows: list[dict]) -> None:
@@ -10749,6 +10951,7 @@ def memory_surface(
     context: str,
     investigation_id: Optional[str] = None,
     top_k: int = 5,
+    include_self_reflection: bool = False,
 ) -> str:
     """
     Proactively surface prior findings most relevant to the agent's current working context.
@@ -10763,6 +10966,10 @@ def memory_surface(
         context:          A paragraph describing the agent's current working context.
         investigation_id: Optional — if provided, restrict results to this investigation.
         top_k:            How many surfaced results to return (default 5).
+        include_self_reflection: Keep hits whose ``source`` is in
+                          ``LOCI_RECALL_EXCLUDE_SOURCES`` (default the reflection loop
+                          and LiteLLM model output). Otherwise they are dropped and
+                          counted, except rows of ``investigation_id``.
 
     Returns:
         JSON with {surfaced: [{finding_id, text, source, relevance_note, score,
@@ -10843,6 +11050,11 @@ def memory_surface(
                 "count": 0,
             })
 
+        _excluded_sources = _recall_excluded_sources(include_self_reflection)
+        candidates, _surface_self_excluded = _split_self_reflection(candidates, _excluded_sources, investigation_id)
+        if _surface_self_excluded and len(candidates) < fetch_limit:
+            candidates = _surface_refill(candidates, context, fetch_limit, _excluded_sources)
+
         # Retracted findings keep their Qdrant point: drop them by id here.
         _rfilter = build_recall_filter(
             MEMORY_DIR,
@@ -10906,6 +11118,7 @@ def memory_surface(
             "context_used": context[:200] if len(context) > 200 else context,
             "count": len(surfaced),
             "excluded_retracted": len(_surface_excluded),
+            "excluded_self_reflection": len(_surface_self_excluded),
             "excluded_acl": _surface_acl_excluded,
             "retraction_filter": _rfilter.status(),
         }, indent=2)

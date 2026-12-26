@@ -25,6 +25,7 @@ from inv_store import (
     _inv_dir,
     _load_manifest,
     _load_manifest_fresh,
+    _load_resolution_overrides,
     _load_retracted_ids,
     _locked_file,
     StoreBusyError,
@@ -35,6 +36,7 @@ from inv_store import (
     _validated_investigation_id,
     _node_numeric_confidence,
     _NEUTRAL_NUMERIC_CONFIDENCE,
+    _RESOLUTION_STATES,
 )
 from provenance_firewall import _asserted_raw_tier, normalize_provenance_tier, provenance_fields
 from quarantine import is_quarantine, names_quarantine
@@ -1018,12 +1020,20 @@ def _index_only_hint(investigation_id: str) -> dict:
         return {}
 
 
+def _in_resolution(findings: list, investigation_id: str, resolution: str) -> list:
+    """Findings whose effective resolution (append-log override, else stored, else open) matches."""
+    overrides = _load_resolution_overrides(investigation_id)
+    return [f for f in findings
+            if str(overrides.get(str(f.get("id", ""))) or f.get("resolution") or "open").lower() == resolution]
+
+
 def investigation_load(
     investigation_id: str,
     last_n_findings: int = 20,
     include_retracted: bool = False,
     requesting_agent_id: Optional[str] = None,
     fidelity: str = "full",
+    resolution: Optional[str] = None,
 ) -> str:
     """
     Load an investigation manifest plus a recent-finding view for resuming work.
@@ -1055,6 +1065,10 @@ def investigation_load(
                   "summary" — manifest plus ``summary_l1`` and ``summary_l2``
                               instead of the full finding list.
                   "brief"   — manifest plus ``summary_l2`` only.
+        resolution: Optional lifecycle filter: open, fixed, intentional, wontfix
+                    or superseded. Applied before the window, so the findings,
+                    counts and invariants all describe findings in that state.
+                    Omit to load every state. No effect on ``brief``.
 
     Returns:
         JSON with the manifest, total-finding counts, and the view selected by
@@ -1064,6 +1078,9 @@ def investigation_load(
         the window was partial; its presence is the signal that the list is not
         complete.
     """
+    resolution = str(resolution).lower() if resolution else None
+    if resolution is not None and resolution not in _RESOLUTION_STATES:
+        return json.dumps({"error": "resolution must be one of: open, fixed, intentional, wontfix, superseded"})
     manifest = _load_manifest(investigation_id)
     if not manifest:
         out = {
@@ -1097,9 +1114,12 @@ def investigation_load(
             kept = [f for f in findings if str(f.get("id", "")) not in retracted]
             excluded_retracted = len(findings) - len(kept)
             findings = kept
+        if resolution is not None:
+            findings = _in_resolution(findings, investigation_id, resolution)
         return json.dumps({
             "manifest": manifest,
             "fidelity": "summary",
+            **({"resolution_filter": resolution} if resolution else {}),
             "total_findings": len(findings),
             "summary_l1": summary_l1,
             "summary_l2": summary_l2,
@@ -1132,6 +1152,9 @@ def investigation_load(
             or f.get("authored_by", "") in acl_set
         ]
 
+    if resolution is not None:
+        findings = _in_resolution(findings, investigation_id, resolution)
+
     recent, findings_omitted = _select_findings(findings, last_n_findings)
     # Append-log overrides win, else stored/default "open"; findings without these fields read open and not-stale.
     _apply_lifecycle(recent, investigation_id)
@@ -1139,6 +1162,7 @@ def investigation_load(
     payload = {
         "manifest": manifest,
         "fidelity": "full",
+        **({"resolution_filter": resolution} if resolution else {}),
         "total_findings": len(findings),
         "recent_findings": [_wrap_finding_text(f) for f in recent],
         # Computed over every finding that survived filtering, not over the
