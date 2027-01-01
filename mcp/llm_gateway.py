@@ -197,16 +197,21 @@ def chat(target: Target, prompt: str, *, max_tokens: Optional[int] = None, tempe
     """One single-turn completion. Raises on any failure.
 
     After a fallback ``response.raw["loci_fallback_model"]`` names the Ollama tag that answered."""
-    extra: dict = {}
-    if json_mode:
-        extra["response_format"] = {"type": "json_object"}
-    if think is False:
-        extra["reasoning_effort"] = "none"     # what Ollama's /v1 takes for think=False
-    if keep_alive is not None:
-        extra["keep_alive"] = keep_alive
-    response, fallback_model = _send(target, lambda t: litellm_client.call_litellm_proxy(
-        t.model, [{"role": "user", "content": prompt}], max_tokens=max_tokens, temperature=temperature,
-        metadata=t.metadata, extra_body=extra, base_url=t.base, api_key=t.api_key, timeout=timeout))
+    def complete(t: Target):
+        extra: dict = {}
+        if json_mode:
+            extra["response_format"] = {"type": "json_object"}
+        # Recompute for each attempt so an Ollama fallback keeps its own options.
+        if not (t.proxied and t.model in ("dory-chips-q4", "dory-chips-bf16")):
+            if think is False:
+                extra["reasoning_effort"] = "none"
+            if keep_alive is not None:
+                extra["keep_alive"] = keep_alive
+        return litellm_client.call_litellm_proxy(
+            t.model, [{"role": "user", "content": prompt}], max_tokens=max_tokens, temperature=temperature,
+            metadata=t.metadata, extra_body=extra, base_url=t.base, api_key=t.api_key, timeout=timeout)
+
+    response, fallback_model = _send(target, complete)
     if fallback_model:
         response.raw["loci_fallback_model"] = fallback_model
     return response

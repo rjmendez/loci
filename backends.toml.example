@@ -37,6 +37,7 @@
 # go to the proxy and any other model (an Ollama tag) still goes to Ollama. Listing a name in `local_models` states
 # that it never reaches a cloud model: do not list a group with a cloud fallback.
 [llm]
+# Optional local Dory CHiPS generation profiles: docs/DORY.md
 # url = "http://127.0.0.1:4000"       # env LOCI_LITELLM_PROXY_URL wins
 # api_key = "..."                     # env LOCI_LITELLM_API_KEY wins
 # local_models = ["loci-local", "embedding"]

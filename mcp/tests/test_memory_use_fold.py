@@ -1235,15 +1235,18 @@ def test_without_injection_rows_the_last_prior_is_left_to_age(store):
     assert _prior(store)["ids"] == {}
 
 
-def test_the_hook_reads_the_prior_the_fold_wrote(store):
+def test_the_hook_reads_the_prior_the_fold_wrote(store, monkeypatch):
     store.findings("f1")
     store.hook(turn("e1", 2 * DAY, [item("f1")]))
     store.use(cited(DAY, ["f1"]))
     store.recent_turn()
-    run(store, now=datetime.now(timezone.utc))
+    # The events, fold and hook must share the fixture clock.
+    run(store, now=NOW)
     fitted = _prior(store)["ids"]
     with fold.installed_hook(HOOK_PATH, store.memory) as hook:
+        monkeypatch.setattr(hook, "time", SimpleNamespace(time=NOW.timestamp))
         priors, status = hook._load_use_prior()
+    assert fitted == {"f1": {"uses": 1, "injections": 1}}
     assert status == "ok"
     assert priors == {fid: (v["uses"], v["injections"]) for fid, v in fitted.items()}
 

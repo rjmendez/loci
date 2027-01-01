@@ -1,0 +1,12 @@
+# Merge the desired entries into the proxy's existing model_list.
+model_list:
+  - model_name: dory-chips-q4
+    litellm_params:
+      model: openai/dory-chips-q4
+      api_base: http://127.0.0.1:8081/v1
+      api_key: local-only
+  - model_name: dory-chips-bf16
+    litellm_params:
+      model: openai/dory-chips-bf16
+      api_base: http://127.0.0.1:8082/v1
+      api_key: local-only
