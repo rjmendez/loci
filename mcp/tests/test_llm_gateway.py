@@ -156,3 +156,19 @@ def test_health_reports_the_configured_proxy(monkeypatch, reply, status):
     assert [f for f in out.get("failures", []) if f.startswith("llm_proxy")] == (
         [] if status == "ok" else ["llm_proxy: unreachable"])
     assert PROXY + "/health/liveliness" in [c["url"] for c in fake.calls]
+
+
+@pytest.mark.parametrize("model", ["dory-chips-q4", "dory-chips-bf16"])
+def test_dory_proxy_preserves_json_without_ollama_options(monkeypatch, model):
+    monkeypatch.setenv("LOCI_LITELLM_PROXY_URL", PROXY)
+    monkeypatch.setenv("LOCI_LLM_LOCAL_MODELS", f"loci-local,embedding,{model}")
+    monkeypatch.setenv("LOCI_LLM_MODEL_GEN", model)
+    fake = FakeOpenAI(monkeypatch, chat_reply("{}"))
+    G.chat(G.chat_target(G.role_model("gen"), OLLAMA), "p", think=False, keep_alive="30m", json_mode=True)
+    assert fake.calls[0]["url"] == "http://proxy:4000/v1/chat/completions"
+    assert fake.calls[0]["body"] == {
+        "model": model, "messages": [{"role": "user", "content": "p"}],
+        "metadata": {"loci_internal_call": True}, "response_format": {"type": "json_object"},
+    }
+    assert G.role_model("embed") == "embedding"
+    assert G.role_model("verify") == "loci-local"
